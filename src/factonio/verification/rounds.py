@@ -221,6 +221,7 @@ class RoundRecord:
     workstream: str
     parent: Optional[str] = None
     linked_change: Optional[int] = None
+    seq: int = 0
 
 
 @dataclass(frozen=True)

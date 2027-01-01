@@ -57,7 +57,7 @@ from .findings_ledger import (
 )
 from .land_gate import SPECIALIST_VERDICTS
 from .panel import (
-    card_targets, classify_phase_from_card, parse_json_dict, parse_unit_slug,
+    card_targets, classify_phase_from_card, parse_unit_slug,
 )
 from .panel_parts.stamps import REPO_LINE_RE, SELECTED_FINDINGS_LABEL, card_header_block
 from .pause import round_card_ids, round_lane_ids
@@ -117,19 +117,29 @@ def assessment_idempotency_key(workstream: str, unit: Optional[str], newest_buil
     return f"retry-assessment:{workstream}:{unit or '-'}:{newest_build_id}"
 
 
-def newest_assessment(tasks: Any, unit: Optional[str]) -> Optional[dict[str, Any]]:
-    """The Unit's newest assessment Card (archived too) in Kanban Card order, else ``None``."""
-    cards = [t for t in tasks if isinstance(t, Mapping) and classify_phase_from_card(t) == ASSESS_PHASE
-             and parse_unit_slug(t.get("body")) == unit] if isinstance(tasks, (list, tuple)) else []
-    ordered = board_order(cards)
-    return ordered[-1] if ordered else None
+def assessment_data(card: Mapping[str, Any], meta: dict[str, Any], restricted: list[str] | None) -> dict[str, Any]:
+    """Freeze the worker's assignment and only the checked public fields of the report."""
+    from ..foundation.vocabulary import barrier_text, hidden_names
 
+    body = card["body"]
+    repo, stream, unit = assessment_stamps(body)
+    ids = ledger_open_code_ids(body)
+    failures = assessment_handoff_failures(meta, ids)
+    if failures:
+        raise ValueError("; ".join(failures))
+    if not repo or not stream or stream != card["workstream"]:
+        raise ValueError("The assessment needs a Repository and its assigned Workstream.")
+    hidden = hidden_names(meta, restricted)
 
-def assessment_metadata(runs: Any, run_id: Optional[int] = None) -> dict[str, Any]:
-    """The completion metadata of an assessment Card: its newest run's (``run_id``: that run's), ``{}`` without one."""
-    rows = [r for r in runs if isinstance(r, Mapping) and run_id in (None, r.get("id"))] \
-        if isinstance(runs, (list, tuple)) else []
-    return parse_json_dict(rows[-1].get("metadata")) if rows else {}
+    def public(value: str) -> str:
+        return barrier_text(value, hidden)
+
+    inventory = [dict(finding_ids=[public(i) for i in item["finding_ids"]], **{k: public(item[k]) for k in INVENTORY_FIELDS})
+                 for item in meta.get("inventory") or []]
+    result = dict(outcome=meta["outcome"], why=public(meta["why"]), recommendation=public(meta["recommendation"]), inventory=inventory)
+    return dict(kind="assessment", card_id=card["id"], run_id=card["current_run_id"], unit=unit, repository=repo,
+                created_at=card["created_at"], seq=card["seq"], builds=previous_builds(body), repeated=parse_repeated_blockers(body),
+                open_ids=ids, result=result)
 
 
 def newest_run_id(runs: Any) -> Optional[int]:
@@ -176,7 +186,7 @@ def answered(events: Sequence[Any], kind: str) -> list[dict[str, Any]]:
         end = ends.get(requests[e.id], {})
         out.append({**question.data["facts"], "id": e.id, "at": e.at, "workstream": e.stream,
                     "repo": question.data["repo"], "choice": e.data["option"], "why": e.data["note"],
-                    "outcome": end.get("outcome"), "started": end.get("result", {}).get("card_id")})
+                    "action": requests[e.id], "outcome": end.get("outcome"), "started": end.get("result", {}).get("card_id")})
     return out
 
 
@@ -189,13 +199,8 @@ def governing_decision(events: Sequence[Any], unit: Optional[str], *, card_id: O
 
 
 def decided_assessment(decision: Optional[Mapping[str, Any]], runs: Mapping[str, Any]) -> dict[str, Any]:
-    """The `assessment_metadata` ``decision`` was made on: a reviewed one's pinned run, never a later one."""
-    return assessment_metadata(runs.get(decision["assessment_card_id"]), decision.get("run_id")) if decision else {}
-
-
-def _assessment_card(tasks: Sequence[Any], card_id: str) -> Optional[Mapping[str, Any]]:
-    card = next((t for t in tasks if isinstance(t, Mapping) and str(t.get("id")) == card_id), None)
-    return card if card is not None and classify_phase_from_card(card) == ASSESS_PHASE else None
+    """Only a decision bound to an assessment carries a result."""
+    return dict(decision["result"]) if decision else {}
 
 
 def bound_amendments(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], workstream: str,
@@ -213,9 +218,8 @@ def bound_amendments(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]]
 
 def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], workstream: str,
                    unit: Optional[str]) -> bool:
-    """Is one of ``decision``'s `bound_amendments` ``done``?"""
-    return any(str(t.get("status") or "").strip().lower() == "done"
-               for t in bound_amendments(tasks, decision, workstream, unit))
+    """Only the submission caused by the owner's action completes the amendment."""
+    return bool(decision and decision.get("amended") and (decision["workstream"], decision["unit"]) == (workstream, unit))
 
 
 def bound_decision(events: Sequence[Any], *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
@@ -224,14 +228,19 @@ def bound_decision(events: Sequence[Any], *, repo: Mapping[str, Any], workstream
     for row in reversed(answered(events, "retry_limit")):
         if (row["repo"], row["workstream"], row["unit"]) != (repo["slug"], workstream, unit):
             continue
-        card = _assessment_card(tasks, row["card_id"])
-        if not card or assessment_stamps(card.get("body")) != (repo["repo"], workstream, unit):
+        from ..ledger.observations import observations
+        event = next((e for e in observations(events, "assessment") if e.id == row.get("assessment")), None)
+        if not event or event.stream != workstream:
             continue
-        decision = dict(row, assessment_card_id=row["card_id"])
-        if row["outcome"] == "refused" or retry_choice_failures(
-                decided_assessment(decision, runs), ledger_open_code_ids(card.get("body")), decision["choice"]):
+        data = event.data
+        if (data["repository"], data["unit"], data["card_id"], data["run_id"], data["builds"][-1]) != (
+                repo["repo"], unit, row["card_id"], row["run_id"], row["build"]):
+            continue
+        if row["outcome"] == "refused" or retry_choice_failures(data["result"], data["open_ids"], row["choice"]):
             return None
-        return decision
+        submitted = any(e.type == "plan.submitted" and e.actor == "worker" and e.data["card_id"] == row["started"]
+                        and e.cause == row["action"] for e in events)
+        return dict(row, assessment_card_id=row["card_id"], result=data["result"], amended=submitted)
     return None
 
 
@@ -461,15 +470,20 @@ def stamp_repeated_blockers(body: Any, repeats: Sequence[str]) -> str:
     return stamped
 
 
-def assesses_build(card: Optional[Mapping[str, Any]], build_id: str) -> bool:
-    """Is ``build_id`` the newest Build the assessment Card's trusted header was created for?"""
-    return card is not None and _PREVIOUS_BUILD_RE.findall(card_header_block(card.get("body")))[-1:] == [build_id]
+def previous_builds(body: Any) -> list[str]:
+    return _PREVIOUS_BUILD_RE.findall(card_header_block(body))
 
 
 def build_assessment(tasks: Any, unit: Optional[str], build_id: str) -> Optional[dict[str, Any]]:
-    """The Unit's newest assessment Card, archived too, when it was created for ``build_id``, else ``None``."""
-    card = newest_assessment(tasks, unit)
-    return card if assesses_build(card, build_id) else None
+    """An assessment result or its still outstanding assignment, never a finished Card."""
+    for card in reversed(board_order(tasks)):
+        if card.get("kind") == "assessment":
+            if card["unit"] == unit and card["builds"][-1] == build_id:
+                return card
+        elif card.get("status") != "done" and classify_phase_from_card(card) == ASSESS_PHASE:
+            if assessment_stamps(card.get("body"))[2] == unit and previous_builds(card.get("body"))[-1:] == [build_id]:
+                return card
+    return None
 
 
 def early_wait(tasks: Sequence[Any], unit: Optional[str], build_id: str, decision: Optional[Mapping[str, Any]],
@@ -480,9 +494,11 @@ def early_wait(tasks: Sequence[Any], unit: Optional[str], build_id: str, decisio
     one on an older Build's assessment does not. Until then the ids that Build's assessment (`build_assessment`) is
     stamped with keep it, whatever is reported later; without such a stamp, the ``repeats`` confirmed now.
     """
-    if decision is not None and assesses_build(_assessment_card(tasks, decision["assessment_card_id"]), build_id):
+    if decision is not None and decision.get("build") == build_id:
         return []
     card = build_assessment(tasks, unit, build_id)
+    if card and card.get("kind") == "assessment":
+        return list(card["repeated"] or repeats)
     return parse_repeated_blockers(card["body"] if card else None) or list(repeats)
 
 

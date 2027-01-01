@@ -162,6 +162,14 @@ def _pr_view(state: dict[str, Any], argv: list[str], opt: dict[str, str], fields
     return json.dumps(node(state, int(number)))
 
 
+def _pr_edit(state: dict[str, Any], argv: list[str], opt: dict[str, str], fields: dict[str, str]) -> str:
+    """Only what Factonio changes: the branch a pull request is made for."""
+    if opt.keys() - {"--repo", "--base"} or not _git(state["origin"], "rev-parse", "--verify", "--quiet", f"refs/heads/{opt['--base']}", check=False):
+        raise _Failed("pull request edit failed")
+    state["prs"][argv[2]]["base"] = opt["--base"]
+    return ""
+
+
 def _pr_close(state: dict[str, Any], argv: list[str], opt: dict[str, str], fields: dict[str, str]) -> str:
     state["prs"][argv[2]]["state"] = "CLOSED"
     return ""
@@ -178,7 +186,7 @@ def _rest(state: dict[str, Any], argv: list[str], opt: dict[str, str], fields: d
 
 
 COMMANDS: dict[tuple[str, ...], Any] = {
-    ("api", "graphql"): _graphql, ("pr", "create"): _pr_create, ("pr", "merge"): _pr_merge, ("pr", "close"): _pr_close,
+    ("api", "graphql"): _graphql, ("pr", "create"): _pr_create, ("pr", "merge"): _pr_merge, ("pr", "close"): _pr_close, ("pr", "edit"): _pr_edit,
     ("pr", "view"): _pr_view,
     ("pr", "list"): lambda state, argv, opt, fields: json.dumps(_listed(state, opt)),
     ("repo", "view"): lambda state, argv, opt, fields: json.dumps({

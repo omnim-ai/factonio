@@ -95,24 +95,6 @@ def refuse_problems(problems: list[str]) -> None:
         raise ValueError("; ".join(problems))
 
 
-def refuse_reserved(args: Mapping[str, Any]) -> None:
-    """Refuse a note that takes or supersedes a reserved system decision, however incomplete it is: such a call must not
-    read as one that only lacks a reason."""
-    from ..trail import get_decision, validate_user_decision
-
-    if isinstance(args.get("decision"), str):
-        try:
-            validate_user_decision(args["decision"])
-        except ValueError:  # its message repeats the submitted label
-            raise ValueError("decision is reserved for Factonio's own system transitions") from None
-    old = args.get("supersedes_id")
-    row = get_decision(old.strip()) if isinstance(old, str) and old.strip() else None
-    try:
-        validate_user_decision(row["decision"] if row else "")
-    except ValueError:
-        raise ValueError("supersedes_id references a reserved system decision and cannot be superseded") from None
-
-
 MODEL_ENTRY_SCHEMA: dict[str, Any] = {
     "anyOf": [
         {"type": "string", "description": "'provider/model' or 'model'."},

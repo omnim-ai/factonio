@@ -226,9 +226,11 @@ def _card_fields(q: Question) -> dict[str, Any]:
         return {}
     fields = {"card_id": data["facts"]["card_id"]}
     if data["kind"] == "merge_only" and q.end and q.end.type == "decision.made":
-        from ..trail import merge_only_rows
+        from ..ledger.merges import merge_history
         from ..verification.merge_only import admissions
-        fields["admitted_card_id"] = next((a.card_id for a in admissions(merge_only_rows()) if a.choice_id == q.end.id), None)
+        rows = merge_history([ledger.read(q.asked.stream)], repo=data["facts"]["repository"],
+                             change_id=data["facts"]["terms"]["change"]["change_id"])
+        fields["admitted_card_id"] = next((a.card_id for a in admissions(rows) if a.choice_id == q.end.id), None)
     return fields
 
 
@@ -309,7 +311,7 @@ def _check_repair(q: Question, *, local: bool) -> dict[str, Any]:
         live = data if current_limit(data["facts"], local=local) else None
         reason = "The Change, its base or its earlier Builds changed."
     elif data["kind"] == "worker_question":
-        facts = worker_facts(q.asked.stream, data["facts"]["card_id"])
+        facts = worker_facts(q.asked.stream, data["facts"]["card_id"], data["facts"]["board_mark"])
         live = _review_data(dict(data, repo=facts["slug"]), facts) if facts else None
         reason = "The Card no longer waits for this answer."
     elif data["kind"] in ("plan", "design"):

@@ -189,11 +189,17 @@ class TestWorkstreamClosureStatus(unittest.TestCase):
             _register(home)
             run_dir = get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS
             _seed([("t_def", "[define] [investigate] Why", WS, "done", None)], body="- Mode: `investigate`\n")
+            from factonio import ledger
+            from factonio.ledger.observations import handoff
+            from factonio.orchestrator.run_documents import record_request
+            record_request(WS, None, mode="investigate", repo=REPO, repository=REPO, title=WS, request="Why", card_id="t_def")
             st = workstream_closure_status(WS)
             self.assertEqual((st["mode"], st["closed"], st["report_exists"]), ("investigate", False, False))
             self.assertFalse(run_dir.exists())  # read-only: never creates the run directory
             run_dir.mkdir(parents=True)
             (run_dir / "investigation.md").write_text("# Root cause\n", encoding="utf-8")
+            self.assertFalse(workstream_closure_status(WS)["closed"])
+            ledger.append(WS, lambda events: handoff(events, dict(kind="report", card_id="t_def", root_cause="Found it.")))
             st = workstream_closure_status(WS)
             self.assertEqual((st["closed"], st["reason"]), (True, "investigation_complete"))
 

@@ -12,7 +12,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Pattern
 
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
 from ..verification.panel import (card_targets, local_target_from_metadata, parse_json_dict, parse_unit_slug,
-                                  parse_workstream_mode, recorded_change, unit_slug_anywhere)
+                                  recorded_change, unit_slug_anywhere)
 from ..verification.panel_parts.stamps import (REPO_LINE_RE, UNIT_BARE_RE, UNIT_STAMP_RE, card_header_block, classify_phase,
                                                has_pr_metadata, selected_finding_ids)
 from ..verification.review_correction import SEED_BRANCH_RE, parse_mandatory_findings
@@ -105,14 +105,6 @@ def target_run(runs: list[dict[str, Any]]) -> Optional[int]:
     ``None``."""
     return next((run["id"] for run in reversed(runs) if recorded_change([run]) is not None
                  or local_target_from_metadata(parse_json_dict(run.get("metadata"))) is not None), None)
-
-
-def workstream_mode_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]
-                         ) -> Optional[dict[str, Any]]:
-    """`parse_workstream_mode` parsed at most once per card per read (callers only read the result)."""
-    mode: Optional[dict[str, Any]] = _once(memo, ("mode", task["id"]), lambda: parse_workstream_mode(
-        task, runs, header=header_once(task, memo)))
-    return mode
 
 
 def with_units(rows: list[dict[str, Any]], memo: Optional[CardMemo]) -> list[dict[str, Any]]:

@@ -9,8 +9,8 @@ from typing import Any
 from .. import ledger
 from ..foundation.store_kanban import resolve_kanban_db_path
 from ..foundation.vocabulary import RESUME_WORKSTREAM_DECISION, WORKSTREAM_PAUSE_DECISIONS
-from ..trail import query_decisions_by_name
-from ..verification.pause import FORGE_DECISIONS, forge_operations, forge_window_start
+from ..ledger.moves import moves
+from ..verification.pause import forge_operations, forge_window_start
 
 
 def forge_rows(workstream: str, active_pause: str | None) -> list[dict[str, Any]]:
@@ -19,7 +19,7 @@ def forge_rows(workstream: str, active_pause: str | None) -> list[dict[str, Any]
 
     resumes = [row for row in pauses([workstream]) if row["decision"] == RESUME_WORKSTREAM_DECISION]
     since = forge_window_start(resumes, active_pause)
-    rows = [r for name in FORGE_DECISIONS if name not in ("publish_change", "land_change") for r in query_decisions_by_name(name, workstream=workstream)]
+    rows = moves([ledger.read(workstream)])
     from ..ledger.landings import landings
     rows.extend(r for r in [*publications(complete=True), *landings()] if r["workstream"] == workstream)
     return forge_operations(rows, since)
@@ -33,12 +33,15 @@ def pauses(names: list[str]) -> list[dict[str, Any]]:
     """Resolve board slugs locally; a relocated board never acquires an old hold."""
     result = []
     for event in ledger.commands(WORKSTREAM_PAUSE_DECISIONS, names):
+        released = event.data["kind"] == RESUME_WORKSTREAM_DECISION and any(
+            action.cause == event.id and end and end.data["outcome"] == "done"
+            for action, end in ledger.attempts(ledger.read(event.stream), "release_hold"))
         data = event.data
         board = os.path.realpath(resolve_kanban_db_path(data.get("board_name")))
         if board_stamp(board) != data.get("board_stamp"):
             raise ledger.LedgerUnavailable("Cannot identify the board that holds this pause. Please try again.")
         result.append({"id": event.id, "ts": event.at, "workstream": event.stream, "actor": event.actor,
-                       "decision": data["kind"], "why": data["note"], "result": data["result"],
+                       "decision": data["kind"], "why": data["note"], "result": ("resumed" if released else "resuming") if data["kind"] == "resume" else data["result"],
                        "evidence": {**data["evidence"], "board": board}})
     return result
 

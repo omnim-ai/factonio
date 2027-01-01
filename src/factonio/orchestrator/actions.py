@@ -153,6 +153,9 @@ def claimed(request: Event, *, board: str | None = None) -> dict[str, Any]:
     events = ledger.read(request.stream)
     if request not in ledger.outstanding(events):
         return {}
+    if request.data["kind"] in ("rebase", "restack"):
+        from ..repos import reconcile_move
+        return reconcile_move(request)
     if request.data["kind"] in ("review_cards", "specialist_card"):
         from .review_delivery import confirm_round
         return {"confirmed": confirm_round(request, board)}
@@ -296,6 +299,8 @@ def _drain(board: str | None, check_questions: Callable[[], None]) -> None:
         for key in _next_check.keys() - owed.keys():
             del _next_check[key]
         for key, request in owed.items():
+            if request.data["kind"] in ("release_hold", "close_change", "archive_workstream"):
+                continue  # only the caller can retry an interrupted command
             if time.monotonic() >= _next_check.get(key, 0):
                 if not run(request, board):
                     continue

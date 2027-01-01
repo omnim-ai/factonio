@@ -27,6 +27,7 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
+from tests._repo_fixtures import seed_mode as _accept_mode, seed_report as _report
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -850,7 +851,10 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
              "## Factonio Implementation Card\n\n" + mode_contract_section("refactor"))
         task(conn, "t_perf", "[implement] Speed", "ws-perf", "factonio:implement", now_ts - 400,
              "## Factonio Implementation Card\n\n" + mode_contract_section("perf"))
-        task(conn, "t_trail", "[define] Trail wins", "ws-trail", "factonio:define", now_ts - 300, "- Mode: `feature`\n")
+        task(conn, "t_trail", "[define] Start wins", "ws-trail", "factonio:define", now_ts - 300, "- Mode: `feature`\n")
+    for suffix, mode in (("inv", "investigate"), ("inv-tag", "investigate"), ("inv-hold", "investigate"),
+                         ("feat", "feature"), ("refactor", "refactor"), ("perf", "perf"), ("trail", "perf")):
+        _accept_mode("ws-" + suffix, mode, "t_" + suffix.replace("-", "_"))
 
 
 # Additive fail-closed enrichment: no registered repo and no merged `merge_pr` rows.
@@ -940,14 +944,14 @@ class TestWorkstreamModes(unittest.TestCase):
             self.assertEqual(set(ws), {"ws-legacy", "ws-inv", "ws-inv-tag", "ws-inv-hold", "ws-feat", "ws-refactor",
                                        "ws-perf", "ws-trail"})
             self.assertEqual(ws["ws-legacy"], _LEGACY_MODE)
-            # A card-stamped report path is never trusted or exposed: only runs/<workstream>/investigation.md counts.
+            # Neither a stamped path nor a file on its own constitutes a handoff.
             for t in ("ws-inv", "ws-inv-tag", "ws-inv-hold"):
                 self.assertEqual(ws[t], {"mode": "investigate", "read_only": True, "report_exists": False, **_UNENRICHED})
             fallback = runs_dir / "ws-inv-tag" / "investigation.md"
             self.assertEqual(ws["ws-feat"], {"mode": "feature", "read_only": False, "report_exists": False, **_UNENRICHED})
             self.assertEqual(ws["ws-refactor"]["mode"], "refactor")
             self.assertEqual(ws["ws-perf"]["mode"], "perf")
-            self.assertEqual(ws["ws-trail"]["mode"], "perf")  # trail.db wins over the card header
+            self.assertEqual(ws["ws-trail"]["mode"], "perf")  # the accepted mode wins over the Card header
             for t in ("ws-refactor", "ws-perf", "ws-trail"):
                 self.assertEqual((ws[t]["read_only"], ws[t]["report_exists"]), (False, False))
             by_id = {c["id"]: c for c in data["cards"]}
@@ -957,23 +961,22 @@ class TestWorkstreamModes(unittest.TestCase):
             self.assertEqual(by_id["t_trail"]["workstream_mode"], "perf")
             self.assertNotIn("holdout", json.dumps(data).lower())
             self.assertNotIn("should-not-leak", json.dumps(data))
-            # Read-only: the fallback report path is computed, never created.
             self.assertFalse(runs_dir.exists())
-
-            # An empty (but present) report is not ready.
             fallback.parent.mkdir(parents=True)
             fallback.write_text("", encoding="utf-8")
             self.assertFalse(metrics.thread_cards(home / "kanban.db", workstream="ws-inv-tag")["workstreams"]["ws-inv-tag"]
                              ["report_exists"])
             fallback.write_text("# Findings\n", encoding="utf-8")
+            self.assertFalse(metrics.thread_cards(home / "kanban.db", workstream="ws-inv-tag")["workstreams"]["ws-inv-tag"]["report_exists"])
+            _report("ws-inv-tag", "t_inv_tag")
             self.assertTrue(metrics.thread_cards(home / "kanban.db", workstream="ws-inv-tag")["workstreams"]["ws-inv-tag"]
                             ["report_exists"])
             (runs_dir / "ws-inv").mkdir()
             (runs_dir / "ws-inv" / "investigation.md").write_text("# Root cause\n", encoding="utf-8")
+            _report("ws-inv", "t_inv")
             inv = metrics.thread_cards(home / "kanban.db", workstream="ws-inv")["workstreams"]["ws-inv"]
             self.assertEqual((inv["report_exists"], inv["closed_reason"]), (True, "investigation_complete"))
 
-            # An explicitly queried workstream with no cards still gets a (legacy) entry.
             only = metrics.thread_cards(home / "kanban.db", workstream="ws-empty")
             self.assertEqual((only["cards"], only["workstreams"], only["arenas"]), ([], {"ws-empty": _LEGACY_MODE}, []))
 
@@ -1001,7 +1004,8 @@ class TestWorkstreamModes(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             now_ts = time.time()
             _seed_mode_cards(home / "kanban.db", now_ts, home / "nowhere.md")
-            trail.log_decision("start_workstream", workstream="ws-legacy", evidence={"mode": "quick"})
+            _accept_mode("ws-legacy", "quick", "t_legacy")
+            trail.log_decision("start_workstream", workstream="ws-legacy", evidence={"mode": "bug"})
             client = _api()
             body = client.get("/api/plugins/factonio/cards?workstream=ws-legacy").json()
             self.assertEqual(body["workstreams"], {"ws-legacy": {**_LEGACY_MODE, "mode": "quick"}})
@@ -1725,12 +1729,12 @@ def _cp_complete(task_id: str, verdict, **meta) -> None:
 
 
 def _trail_rows(decision: str) -> list[dict]:
+    from factonio.ledger import closures, publications
     from factonio.trail import query_decisions
 
     if decision == "publish_change":
-        from factonio.ledger.publications import publications
-        return publications()
-    return [r for r in query_decisions(limit=1000) if r["decision"] == decision]
+        return publications.publications()
+    return [r for r in (*closures.receipts(), *query_decisions(limit=1000)) if r["decision"] == decision]
 
 
 class TestLocalBranchVerificationStatus(unittest.TestCase):
@@ -2386,7 +2390,7 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
             self.assertEqual(again.status_code, 200, again.text)
             self.assertEqual((again.json()["already_archived"], again.json()["archived_count"]), (True, 0))
             rows = _trail_rows("archive_workstream")
-            self.assertEqual([(r["result"], r["actor"]) for r in rows], [("archived", "human"), ("refused", "human")])
+            self.assertEqual([(r["result"], r["actor"]) for r in rows], [("archived", "owner"), ("refused", "owner")])
 
     def test_corrupt_kanban_is_503_and_unchanged(self):
         with isolated_hermes_home(stores=True) as home:
@@ -3209,6 +3213,8 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                 {"id": "t_new", "workstream": "ws-inv", "skills": define, "title": "[define] follow-up",
                  "body": "Plain follow-up.\n", "created": now - 100},
             ], now)
+            _accept_mode("ws-inv", "investigate", "t_old")
+            _report("ws-inv", "t_old")
             pages = {limit: metrics.thread_cards(db, workstream="ws-inv", limit=limit) for limit in (1, 100)}
             self.assertEqual([c["id"] for c in pages[1]["cards"]], ["t_new"])
             self.assertEqual(len(pages[100]["cards"]), 2)
@@ -3223,8 +3229,8 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             pages = {limit: metrics.thread_cards(db, workstream="ws-inv", limit=limit) for limit in (1, 100)}
             ws = pages[1]["workstreams"]["ws-inv"]
             self.assertEqual(ws, pages[100]["workstreams"]["ws-inv"])
-            self.assertEqual((ws["mode"], ws["read_only"], ws["report_exists"]), ("feature", False, False))
-            self.assertFalse(ws["closed"])
+            self.assertEqual((ws["mode"], ws["read_only"], ws["report_exists"]), ("investigate", True, True))
+            self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "investigation_complete"))
 
     def test_retry_limit_from_body_repository_stamp_only(self):
         from factonio import metrics

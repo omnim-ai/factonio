@@ -229,7 +229,7 @@ def _require_fresh(target: ReviewTarget, found: RoundRecord, workstream: str) ->
     if target.change is None:
         return
     try:
-        stale = stale_for_reuse(target, found.decision_id)
+        stale = stale_for_reuse(target, found.seq)
     except (sqlite3.Error, OSError, ValueError) as exc:
         raise CardStateUnknown(f"the merge-only Build records cannot be read ({exc})", workstream) from None
     if stale:

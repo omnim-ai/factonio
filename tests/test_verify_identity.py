@@ -409,7 +409,16 @@ class TestVerifyIdentityCachedUi(unittest.TestCase):
                     self.assertEqual([again, after], [unknown] * 2)
                     self.assertEqual(len({unknown, ui, no_ui}), 3)
                 with self.subTest(rigor=shape["rigor"], cached=False, design=True):
+                    from hermes_cli import kanban_db as kb
+                    from hermes_cli.kanban_db_connect import connect_closing
+                    from tests._repo_fixtures import seed_design
+
                     _write(run_data_dir(WS), "design/DESIGN.md", "# Design\n")
+                    with connect_closing() as conn:
+                        card = kb.create_task(conn, title="[design] Screen", assignee="factonio", tenant=WS,
+                                              body=f"- Repository: `acme/svc`\n- Workstream: `{WS}`\n", skills=["factonio:design"])
+                    seed_design(card)
+                    _complete(card, None)
                     omitted, ui, no_ui = self._rounds(shape, head, "ui-false", (None, True), (True, True), (False, False))
                     self.assertEqual(omitted, ui, "design artifacts outrank the receipt")
                     self.assertNotEqual(no_ui, ui, "an explicit False outranks design artifacts")

@@ -21,7 +21,7 @@ from ..foundation.vocabulary import (
     PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS, scrub_loosening_hints, workstream_archived,
 )
 from ..foundation import host_bindings
-from ..trail import query_decisions_by_name
+from ..ledger.moves import moves
 from ..trail.pause import repo_slug as repo_slug
 from .pause_history import board_stamp, latest
 from ..trail.store import board_claim
@@ -60,10 +60,9 @@ def board_slug(db_path: str) -> Optional[str]:
     """The slug of the Hermes board whose `kanban.db` is ``db_path`` (a real path, as pause entries record it),
     ``None`` when no board resolves to it."""
     from hermes_cli.kanban_db import kanban_db_path
-    from hermes_cli.kanban_db_boards import list_boards
+    from ..foundation.store_kanban import board_slugs
 
-    slugs = (str(meta.get("slug") or "") for meta in list_boards())
-    return next((s for s in slugs if s and os.path.realpath(kanban_db_path(board=s)) == db_path), None)
+    return next((s for s in board_slugs() if os.path.realpath(kanban_db_path(board=s)) == db_path), None)
 
 
 def board_label(db_path: Any) -> str:
@@ -124,7 +123,8 @@ def archived(conn: sqlite3.Connection, workstream: str) -> bool:
     except (sqlite3.Error, OSError) as exc:
         raise CardStateUnknown(f"the board kanban.db is {sqlite_problem(exc)} ({exc})", workstream) from None
     keys = ("id", "assignee", "status", "workstream")
-    return workstream_archived(workstream, [dict(zip(keys, row, strict=True)) for row in rows])
+    from ..trail.pause import put_away
+    return put_away(workstream) or workstream_archived(workstream, [dict(zip(keys, row, strict=True)) for row in rows])
 
 
 def archived_refusal(conn: sqlite3.Connection, workstream: str) -> Optional[dict[str, Any]]:
@@ -232,6 +232,10 @@ def landed_changes(repo: str) -> list[dict[str, Any]]:
     return [_change_fact(r, repo, None) for r in landings(complete=True)]
 
 
+def closed_changes(repo: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [_change_fact(row, repo, None) for row in rows if row["evidence"].get("change_closed")]
+
+
 def published_changes(workstream: str, repo: str) -> list[dict[str, Any]]:
     """The Change each published local branch of ``workstream`` became, at the head it was published at (`is_landed`). A
     publication that recorded no Workstream counts too; its Repository, branch and head still have to match."""
@@ -244,7 +248,7 @@ def published_changes(workstream: str, repo: str) -> list[dict[str, Any]]:
 def sent_restacks(repo: str) -> list[dict[str, Any]]:
     """Every sent restack or base-only update of any Workstream (the owner CLI records them unscoped), matched to its Build
     by repository and target (`recorded_head`) or, base-only, by its Card (`published_build`)."""
-    rows = [(r, row_evidence(r)) for name in ("restack_change", "rebase_change") for r in query_decisions_by_name(name)
-            if r.get("result") in FORGE_DECISIONS[name] and not row_evidence(r).get("dry_run")]
+    rows = [(r, row_evidence(r)) for r in moves()
+            if r["result"] in FORGE_DECISIONS[r["decision"]] and row_evidence(r).get("pushed") is True]
     return [{**_change_fact(r, repo, ev.get("new_head_sha")), "head_branch": ev.get("head_branch"),
              "build_card_id": r.get("card_id") if r["decision"] == "rebase_change" else None} for r, ev in rows]

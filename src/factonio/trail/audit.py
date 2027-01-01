@@ -545,8 +545,9 @@ def _active_resolvers(conn: sqlite3.Connection, superseded: set[Any],
         built = [_resolver(raw) for raw in conn.execute(sql, _RESOLVER_PARAMS) if raw["id"] not in superseded]
     for r in built:
         index.setdefault(r.scope[0], []).append(r)
-    for receipt in (*facade()._publications(complete=True), *facade().landings(complete=True)):
-        if _evidence_pr_number(receipt["evidence"]):
+    closed = facade()._closures()
+    for receipt in (*facade()._publications(complete=True), *facade().landings(complete=True), *closed):
+        if receipt["decision"] == "archive_workstream" or _evidence_pr_number(receipt["evidence"]):
             r = _resolver(dict(receipt, _seq=receipt["seq"]), receipt)
             index.setdefault(r.scope[0], []).append(r)
             index[r.scope[0]].sort(key=lambda item: (item.ts, item.seq))

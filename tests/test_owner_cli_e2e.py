@@ -475,10 +475,10 @@ class TestOwnerContextCli(unittest.TestCase):
         with _hermes() as h:
             seed = ("from hermes_cli import kanban_db as kb\n"
                     "from hermes_cli.kanban_db_connect import connect_closing\n"
-                    "from factonio import trail\n"  # as `start` does: create the Trail, its entry precedes the Card
+                    "from factonio.orchestrator.run_documents import record_request\n"
                     "from factonio.trail.store import bootstrap_store\n"
                     "bootstrap_store()\n"
-                    "trail.log_decision('start_workstream', workstream='acme-ws', phase='build', result='spawned')\n"
+                    "record_request('acme-ws', None, mode=None, first_card=True, title='q', repo='', repository='', request='q')\n"
                     "with connect_closing() as c:\n"
                     "    print(kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws',"
                     " skills=['factonio:build']))\n")
@@ -546,7 +546,7 @@ class TestMergeOnlyLimitOwnerCli(unittest.TestCase):
             self.assertEqual((code, res["ok"], merge_only.answers(request_id)), (0, True, ["grant"]), res)
             terms = merge_only.limit_question(request_id).asked.data["facts"]["terms"]
             self.assertEqual((terms["old_head_sha"], terms["target_base_sha"]), (fx.ref("feat/unit"), fx.ref("main")))
-            self.assertFalse(any(r["evidence"]["choice_id"] for r in merge_only._trail_rows("spawn_build")))
+            self.assertEqual([r["evidence"]["choice_id"] for r in merge_only._merge_rows("spawn_build")], [None, None])
             for exact in (request_id, fx.ref("feat/unit")[:12], fx.ref("main")[:12], *terms["earlier_card_ids"]):
                 self.assertIn(exact, shown)
             self.assertEqual((fx.refs(), merge_only.cards(), merge_only.retries()), (refs, cards, retries))

@@ -91,7 +91,8 @@ class TestReviewRejectionByRepository(_Steps):
         from hermes_cli.kanban_db import SCHEMA_SQL
 
         from dashboard.plugin_api import router
-        from factonio.trail import capture_gate_snapshot, log_decision
+        from factonio.trail import capture_gate_snapshot
+        from tests._repo_fixtures import seed_build
 
         ws, repo, slug, unit, panel = ("omnim-ai-factonio-i583", "omnim-ai/factonio", "omnim-ai-factonio",
                                        "reuse-active-verify", "vp_cef2ca580a")
@@ -120,8 +121,8 @@ class TestReviewRejectionByRepository(_Steps):
                 body = (f"## Factonio Build Card\n- Repository: `{stamped}`\n- Workstream: `{ws}`\n"
                         f"- Unit: `{stamped_unit}`\n- Default branch: `main`\n")
                 card(cid, body, "build", at or clock[0], meta, status)
-                log_decision("spawn_build", workstream=ws, repo_slug=stamped.replace("/", "-"), card_id=cid,
-                             result="spawned", evidence={"unit": stamped_unit, "base_branch": "main", "parents": []})
+                seq = db.execute("SELECT rowid FROM tasks WHERE id=?", (cid,)).fetchone()[0]
+                seed_build(ws, cid, stamped_unit, repository=stamped, created=at or clock[0], seq=seq, handoff=meta)
 
             def finish(cid: str) -> None:
                 db.execute("UPDATE tasks SET status='blocked', result='stopped' WHERE id=?", (cid,))
@@ -181,6 +182,10 @@ class TestSpecialistRejectionByRepository(v2s._Home, _Steps):
             v2s.fx._fixtures()[1]._insert_cards(db, v2s.WS, [{"id": cid, "title": f"[build] {cid}", "status": status,
                                                               "skill": "factonio:build", "offset": offset[0],
                                                               "body": body}])
+            from tests._repo_fixtures import seed_build
+            with closing(sqlite3.connect(db)) as conn:
+                created, seq = conn.execute("SELECT created_at, rowid FROM tasks WHERE id=?", (cid,)).fetchone()
+            seed_build(v2s.WS, cid, stamped_unit, repository=stamped, created=int(created), seq=seq)
 
         def finish(cid: str) -> None:
             with closing(sqlite3.connect(db)) as conn:

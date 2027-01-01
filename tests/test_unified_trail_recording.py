@@ -139,6 +139,9 @@ def _gates() -> list[dict[str, Any]]:
 def _rows(decision: str) -> list[dict[str, Any]]:
     from factonio import trail
 
+    if decision == "restack_change":
+        from tests._repo_fixtures import _trail_rows
+        return list(reversed(_trail_rows(decision)))
     if decision == "land_change":
         return list(reversed(trail.landings()))
     return list(reversed([r for r in trail.query_decisions(limit=500) if r["decision"] == decision]))

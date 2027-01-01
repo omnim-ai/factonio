@@ -457,6 +457,11 @@ def _complete(task_id: str, verdict: Optional[str], *, check: bool = False, **me
         seed_check(_get_task(task_id).tenant, task_id, verdict, **meta)
     metadata = dict(meta) if verdict is None else {"verdict": verdict, **meta}
     with _no_plugin_scan(), connect_closing() as conn:
+        if "outcome" in metadata:
+            row = conn.execute("SELECT *, tenant AS workstream, rowid AS seq FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row and "factonio:assess" in (row["skills"] or ""):
+                run = conn.execute("SELECT coalesce(max(id), 0)+1 FROM task_runs").fetchone()[0]
+                seed_assessment(dict(row, current_run_id=run), metadata)
         assert kb.complete_task(conn, task_id, summary=f"verdict {verdict}", metadata=metadata), task_id
 
 
@@ -542,6 +547,39 @@ def seed_plan(stream: str, draft: dict[str, Any], *, repository: str = "acme/api
     event = governing_plan(ledger.read(stream)).submission
     assert event
     return contract_version_path(stream, event.data["documents"]["spec.md"])
+
+
+def seed_mode(stream: str, mode: str, card: str) -> None:
+    from factonio.orchestrator.run_documents import record_request
+
+    record_request(stream, None, repo="acme-api", repository="acme/api", mode=mode,
+                   request="Check the latency.", title=stream, skip_define=False, card_id=card)
+
+
+def seed_report(stream: str, card: str) -> None:
+    from factonio import ledger
+    from factonio.ledger.observations import handoff
+
+    ledger.append(stream, lambda events: handoff(events, dict(kind="report", card_id=card, root_cause="Latency.")))
+
+
+def seed_design(card: str) -> None:
+    from factonio.orchestrator.plan_design import record_design
+    from unittest.mock import patch
+    from factonio.orchestrator import plan_design
+
+    read = plan_design.read_task_row
+    def assigned(*args: Any) -> Any:
+        return dict(read(*args) or {}, current_run_id=1)
+    with patch.object(plan_design, "read_task_row", assigned):
+        record_design(card, 1)
+
+
+def seed_assessment(card: dict[str, Any], metadata: dict[str, Any], *, events: list[Any] | None = None) -> None:
+    from factonio.ledger.observations import handoff
+    from factonio.verification.retry_assessment import assessment_data
+    data = assessment_data(card, metadata, [])
+    _record(card["workstream"], events, lambda rows: handoff(rows, data))
 
 
 def seed_build(stream: str, card: str, unit: str | None, *, repository: str, created: int, seq: int,
@@ -926,9 +964,25 @@ def _task_count() -> int:
         return int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
 
 
+def seed_move(result: dict[str, Any], *, repo_slug: str, workstream: str | None, card_id: str | None = None,
+              actor: str | None = None, kind: str = "restack") -> str:
+    from factonio.repos.moves import request_move, settle
+
+    data = dict(result, ok=result.get("ok", True), verdict_continuous=result.get("verdict_continuous", False))
+    if data["verdict_continuous"]:
+        data.setdefault("before_patch_id", HEAD_SHA)
+        data.setdefault("after_patch_id", HEAD_SHA)
+    start = request_move(kind, dict(data, ok=False, pushed=False), slug=repo_slug, workstream=workstream,
+                         card_id=card_id, actor=actor)
+    return settle(start, data)
+
+
 def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any]]:
     from factonio.trail import query_decisions
 
+    if decision in ("restack_change", "rebase_change"):
+        from factonio.ledger.moves import moves
+        return [r for r in moves() if r["decision"] == decision and (workstream is None or r["workstream"] == workstream)]
     if decision == "mechanical_verify":
         from factonio.ledger import checks
         return [checks.summary(e) for e in reversed(checks.all_runs()) if workstream is None or e.stream == workstream]

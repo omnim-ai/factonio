@@ -506,7 +506,7 @@ _UNREAD: Any = object()  # the Change may be on a base the row does not name
 
 
 def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, Any], target: ReviewTarget) -> list[Any]:
-    """Every base one Trail ``row`` mentions for the numbered Change ``target``. Identity is the only filter (a
+    """Every base one recorded fact mentions for the numbered Change ``target``. Identity is the only filter (a
     ``spawn_build`` row must be ``build``'s own; a replayed key records its caller's route): how the row ended, its
     head and its age never dismiss it."""
     ev, decision = _mapping(row["evidence"]), row["decision"]
@@ -532,7 +532,7 @@ def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, 
 
 def base_record_ids(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget,
                     rows: Sequence[Mapping[str, Any]]) -> list[str]:
-    """The ids of the Trail ``rows`` (`BASE_DECISIONS`) that state or move the base of ``build``'s numbered Change
+    """The ids of the ledger entries (`BASE_DECISIONS`) that state or move the base of ``build``'s numbered Change
     ``target`` (none for a local branch). They tell a further move apart when `recorded_base` settles none before or after."""
     return [] if target.pr_number is None else [str(row["id"]) for row in rows
                                              if _row_bases(facts, row, build, target)]
@@ -541,7 +541,7 @@ def base_record_ids(facts: FindingFacts, build: Mapping[str, Any], target: Revie
 def recorded_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget,
                   rows: Sequence[Mapping[str, Any]]) -> Optional[str]:
     """The one base branch every record of ``build``'s numbered Change ``target`` states: its Card's stamp, its handoff and
-    the Trail ``rows`` (`BASE_DECISIONS`). ``None`` when they do not settle it (none states one, two disagree or a move
+    the ledger entries (`BASE_DECISIONS`). ``None`` when they do not settle it (none states one, two disagree or a move
     was not read back), whatever their order, age or outcome; ``ValueError`` when one is malformed."""
     said = [base for row in rows for base in _row_bases(facts, row, build, target)]
     said.append(completed_run(facts.runs, build)[1].get("base_branch"))

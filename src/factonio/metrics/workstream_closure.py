@@ -80,9 +80,15 @@ def workstream_closure(
     planned = delivery.required or ((None,) if mode == "quick" or marks.get("quick") is True else ())
     if planned and not delivery.waiting and not base["active_cards"] and all(delivery.units.get(u) for u in planned):
         return {**out, "closed": True, "reason": "planned_units_merged"}
-    if base["active_cards"] == 0 and done_row_current(_rows(cards), marks):
+    if not base["active_cards"] and done_row_current(_rows(cards), marks) and not manual_done_refusal([], owed_changes(delivery, cards)):
         return {**out, "closed": True, "reason": "marked_done"}
     return {**out, "closed": False, "reason": None, "waiting_reason": BETWEEN_UNITS if all_merged else None}
+
+
+def owed_changes(delivery: Delivery, cards: Any) -> list[dict[str, Any]]:
+    """What still has to end before the work can. A Build that handed nothing over owes nothing once its Card was put away."""
+    here = {c.get("id") for c in _rows(cards) if c.get("status") != "archived"}
+    return [change for change in delivery.changes if "unreported" not in change or change["unreported"] in here]
 
 
 def records_duplicate(meta: Mapping[str, Any]) -> bool:
@@ -92,22 +98,6 @@ def records_duplicate(meta: Mapping[str, Any]) -> bool:
             and isinstance(prior, str) and extract_pr_ref({}, [{"metadata": {"published_pr": prior}}]) is not None
             and isinstance(fix, str) and _REVISION_RE.fullmatch(fix) is not None
             and isinstance(verified, str) and _VERIFIED_AT_RE.fullmatch(verified) is not None)
-
-
-def _is_duplicate_side_card(row: Mapping[str, Any]) -> bool:
-    """Only a recorded duplicate with no delivery obligation can be set aside."""
-    admission = row.get("admission")
-    return (admission is not None and row.get("status") == "done" and bool(row.get("duplicate_of"))
-            and not row.get("handoff") and admission["unit"] is None and not admission["mandatory"])
-
-
-def duplicate_side_units(units: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]]) -> set[str]:
-    """Keys of the `workstream_projection` ``units`` that owe manual Done no Change: a lone Card's ``card:<id>``
-    fallback Unit (so a Card with no target) whose snapshot row (with its ``runs``, oldest first) is a recorded
-    duplicate. The record names prior work only: it settles no other Unit and is never a merge."""
-    proven = {f"card:{r.get('id')}" for r in rows if _is_duplicate_side_card(r)}
-    return {u["key"] for u in units if len(u["cards"]) == 1 and u["key"] in proven
-            and u["key"] == f"card:{u['cards'][0].get('id')}"}
 
 
 def manual_done_refusal(cards: Sequence[Mapping[str, Any]], units: Sequence[Mapping[str, Any]]
@@ -149,7 +139,8 @@ def manual_done_decision(inputs: Mapping[str, Any], units: Sequence[Mapping[str,
     if refusal is not None:
         return {**out, **refusal}
     marks = inputs.get("marks") or {}
-    if workstream_closure(**inputs)["closed"] is True:
+    # Automatic delivery is not a receipt for the owner's explicit command.
+    if done_in_force(inputs) and workstream_closure(**inputs)["closed"]:
         return {**out, "action": "already_done", "decision_id": done_in_force(inputs)}
     card_ids = sorted(c["id"] for c in cards if isinstance(c.get("id"), str))
     candidate = {**marks, "marked_done_at": now, "marked_done_id": None, "card_ids": card_ids}

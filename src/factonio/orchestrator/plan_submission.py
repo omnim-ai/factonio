@@ -19,6 +19,20 @@ from ..verification.plan_review import ASK, AUTO
 from .run_documents import board_id, store_contract
 
 
+def record_report(card: DefineCard, metadata: Any) -> None:
+    from ..foundation.vocabulary import barrier_text, hidden_names
+    from ..ledger.observations import handoff
+    from .guards import restricted_scenario_names
+
+    meta = metadata if isinstance(metadata, dict) else {}
+    cause = meta.get("root_cause", "")
+    if not isinstance(cause, str) or meta.get("report_path", str(card.primary_path)) != str(card.primary_path):
+        raise ValueError("Use the assigned report_path and give any root_cause as text.")
+    hidden = hidden_names(cause, restricted_scenario_names(card.workstream))
+    data = dict(kind="report", card_id=card.card_id, root_cause=barrier_text(cause, hidden))
+    ledger.append(card.workstream, lambda events: handoff(events, data))
+
+
 def submission_data(stream: str, request: str, card: str, run: int, text: str, definition: Definition,
                     policy: str) -> dict[str, Any]:
     views = {"spec.md": specification_view(definition), "acceptance.md": acceptance_view(definition)}

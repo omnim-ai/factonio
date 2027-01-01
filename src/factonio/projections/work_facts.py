@@ -97,6 +97,7 @@ def work_facts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], snapsh
     runs; ``settled``: at least one Unit started, and every started Unit and every other Change is confirmed merged or
     closed; ``unconfirmed``: a published Change whose state no forge read confirmed; ``planned``: `planned_entries`; ``cards``: `cards_digest`."""
     started = sum(1 for u in units if _is_started(u))
+    # A Change that somebody merged or closed on the forge is offered here. Marking it done looks again and records it.
     states = [(u["kind"], change_lifecycle(u, snapshots)) for u in units if _is_started(u) or u["kind"] in ("pr", "local")]
     return {"live": live_checks or any(c.get("status") not in INACTIVE_CARD_STATUSES for c in cards),
             "running": live_checks or any(c.get("status") == "running" for c in cards),

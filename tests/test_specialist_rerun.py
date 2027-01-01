@@ -328,9 +328,21 @@ class TestRerunCore(unittest.TestCase):
         self.assertEqual(rc.epoch_charges(records, WS, UNIT, did), 1)
 
     def test_a_recorded_repeated_blocker_is_waited_for_first_and_only_until_it_is_decided(self):
-        plain = _task("t_as", 3, phase="assess", body="- Previous Build Card: `t_b1` (x)\n")
-        told = {**plain, "body": ra.stamp_repeated_blockers(plain["body"], ["t_v#1"])}
-        build, decided = _task("t_b1", 1), {"id": "d_0123456789ab", "choice": "one_more", "assessment_card_id": "t_as"}
+        from factonio.ledger.observations import assessment_inputs
+        from tests._repo_fixtures import seed_assessment, seed_build
+
+        def assessed(repeats: list[str]) -> dict[str, Any]:
+            events: list[Any] = []
+            seed_build(WS, "t_b1", UNIT, repository="acme/api", created=1, seq=1, handoff={}, events=events)
+            body = f"- Repository: `acme/api`\n- Workstream: `{WS}`\n- Previous Build Card: `t_b1` (x)\n"
+            card = _task("t_as", 3, phase="assess", body=ra.stamp_repeated_blockers(body, repeats) if repeats else body)
+            seed_assessment(dict(card, seq=3, current_run_id=1), dict(outcome="spec_conflict", why="Conflict", recommendation="Amend"),
+                            events=events)
+            return assessment_inputs(events, [])[0]
+
+        plain, told = assessed([]), assessed(["t_v#1"])
+        build = _task("t_b1", 1)
+        decided = {"id": "d_0123456789ab", "choice": "one_more", "assessment_card_id": "t_as", "build": build["id"]}
 
         def of(card: Any, used: int, decision: Any = None, builds: Any = (build,)) -> sr.RerunAvailability:
             return sr.rerun_availability([build, card], UNIT, builds, {}, 2, decision, entry={"retries": used},

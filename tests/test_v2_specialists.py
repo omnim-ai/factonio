@@ -70,6 +70,12 @@ class _Home(unittest.TestCase):
         fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [_build()])
         _snapshot()
 
+    def _outside_round(self, stream: str, pr: int, ids: dict[str, str]) -> None:
+        # An accepted Workstream stays in global scope even without Cards. Put the other one away.
+        lg._round(POLICY, pr=pr, workstream=stream, ids=ids)
+        with contextlib.closing(sqlite3.connect(self.home / "kanban.db")) as conn, conn:
+            self.assertGreater(conn.execute("UPDATE tasks SET status='archived' WHERE tenant=?", (stream,)).rowcount, 0)
+
     def _client(self) -> Any:
         memo.clear()
         return fx._client()[1]
@@ -354,12 +360,16 @@ class TestWarmCache(_Home):
         _set_repo_field("acme-sample", specialist_reviewers=[])
         memo.clear()
         fx._grain_read()
-        # No live Cards of the other Workstream in this page's scope.
-        lg._round(POLICY, pr=22, workstream=self.OTHER_WS, ids={"sdk": "t_outside", "maint": "t_else"},
-                  verify_code_task_id="t_code", verify_behavior_task_id="t_behavior")
+        self._outside_round(self.OTHER_WS, 22, {"sdk": "t_outside", "maint": "t_else"})
+        from factonio.ledger import store
         with mock.patch.object(sg, "_worker_state", wraps=sg._worker_state) as cards, \
-                mock.patch.object(sg, "_Records", wraps=sg._Records) as rows:
+                mock.patch.object(sg, "_Records", wraps=sg._Records) as rows, \
+                mock.patch.object(store, "_history", wraps=store._history) as decoded:
             projected, views = fx._grain_read()
+            self.assertEqual(decoded.call_count, 1, "read the outside Workstream once for the new ledger snapshot")
+            decoded.reset_mock()
+            self.assertEqual(fx._grain_read(), ([], views))
+            decoded.assert_not_called()
         self.assertEqual((WS in projected, cards.call_count, rows.call_count), (False, 0, 0))
         self.assertIsNone(views[WS]["units"][0]["specialist_review"])
 
@@ -762,10 +772,11 @@ class TestColdBatch(_Home):
         with self._work() as work:
             projected, _ = fx._grain_read()
         self.assertEqual((len(projected), {k: v for k, v in work.items() if v}), (5, {}))
-        lg._round(POLICY, pr=62, ids={}, workstream="t-elsewhere", verify_code_task_id="t_code",
-                  verify_behavior_task_id="t_behavior")  # only the workstream on that Change gains a review
-        with self._work() as work:
+        self._outside_round("t-elsewhere", 62, {})  # only the Workstream on that Change gains a review
+        from factonio.ledger import store
+        with self._work() as work, mock.patch.object(store, "_history", wraps=store._history) as decoded:
             projected, views = fx._grain_read()
+        self.assertEqual(decoded.call_count, 1, "reuse the page history for the matching roster")
         self.assertEqual((projected, work["rounds"]), (["t-plain-2"], [[lg.REPO]]))
         self.assertEqual([n for n, v in views.items() if v["units"][0]["specialist_review"]], ["t-plain-2"])
 
@@ -1009,9 +1020,14 @@ class TestInbox(_Home):
     def test_a_running_build_retry_keeps_the_item_handled_and_disables_the_countersign(self):
         cards = _review.specialist_round(POLICY, reviewed_base_branch="main")
         lg._finish(cards["sdk"], "reject", "sdk")
-        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", WS, [{**_build(), "id": "t_retry",
-                                                                         "body": f"## Factonio Build Card\n- Repository: `{lg.REPO}`\n- Workstream: `{WS}`\n",
-                                                                         "status": "running", "offset": 9}])
+        from tests._repo_fixtures import seed_build
+        db = self.home / "kanban.db"
+        fx._fixtures()[1]._insert_cards(db, WS, [{"id": "t_retry", "title": "[build] Retry", "skill": "factonio:build",
+                                                  "body": f"## Factonio Build Card\n- Repository: `{lg.REPO}`\n- Workstream: `{WS}`\n",
+                                                  "status": "running", "offset": 1010}])
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            created, seq = conn.execute("SELECT created_at, rowid FROM tasks WHERE id='t_retry'").fetchone()
+        seed_build(WS, "t_retry", None, repository=lg.REPO, created=int(created), seq=seq)
         [item] = self._inbox()
         self.assertEqual((item["lane"], item["actions"][0]["enabled"]), ("handled", False))
 

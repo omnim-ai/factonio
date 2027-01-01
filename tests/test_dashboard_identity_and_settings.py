@@ -819,9 +819,9 @@ class TestReviewDecisionRoute(unittest.TestCase):
             self.forge.assert_not_called()
         self.accept(good)
 
-    def test_unavailable_trail_storage_is_503_before_any_forge_read(self):
+    def test_an_unavailable_ledger_is_503_before_any_forge_read(self):
         import shutil
-        from factonio import trail
+        from factonio.ledger.store import ledger_path
 
         good = self.seed()
         from factonio.ledger import LedgerUnavailable
@@ -830,12 +830,12 @@ class TestReviewDecisionRoute(unittest.TestCase):
                 unavailable = self.post(good)
                 self.assertEqual(unavailable.status_code, 503, unavailable.text)
                 self.forge.assert_not_called()
-        db = trail.trail_db_path()
+        db = ledger_path()
         for broken in ("directory", "corrupt"):
             for path in (db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
                 shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
             db.mkdir() if broken == "directory" else db.write_bytes(b"not a sqlite database" * 64)
-            with self.subTest(trail_db=broken):
+            with self.subTest(ledger=broken):
                 unavailable = self.post(good)
                 self.assertEqual(unavailable.status_code, 503, unavailable.text)
                 self.forge.assert_not_called()

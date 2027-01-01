@@ -16,7 +16,7 @@ from ..config.config import (
 )
 from ..verification.definition import Definition
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, board_generation, board_txn, check_card_creation, host_add_comment, open_board, open_board_ro,
+    KANBAN_WORKSTREAM_COLUMN, board_id, board_mark, board_txn, check_card_creation, continues_from, host_add_comment, open_board, open_board_ro,
     query_workstreams_cards, read_snapshot, resolve_kanban_db_path, resume_amendment,
 )
 from ..foundation.vocabulary import StateUnknown
@@ -70,13 +70,11 @@ def _delivery(repo: dict[str, Any], target: ReviewTarget) -> ReviewTarget:
 
 def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list[dict[str, Any]], runs: dict[str, Any],
                 spec: str, local: bool, known_head: str | None) -> dict[str, Any]:
-    card = rules.newest_assessment(tasks, unit)
-    if not card or card["status"] != "done":
+    card = next((t for t in reversed(tasks) if t.get("kind") == "assessment" and t["unit"] == unit), None)
+    if not card:
         raise Changed("The newest assessment is not finished.")
     card_id = card["id"]
-    meta = rules.assessment_metadata(runs.get(card_id))
-    ids = rules.ledger_open_code_ids(card["body"])
-    run = rules.newest_run_id(runs.get(card_id))
+    meta, ids, run = card["result"], card["open_ids"], card["run_id"]
     if run is None or rules.assessment_handoff_failures(meta, ids):
         raise Changed("The assessment no longer has a usable result.")
     records = read_retry_records(deciding=stream)
@@ -111,7 +109,7 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
             "build": build["id"], "route": route._asdict(), "target": live._asdict(), "reviewed": review["reviewed_head_sha"],
             "why": stored_text(meta["why"], "worker"), "recommendation": stored_text(meta["recommendation"], "worker"),
             "recommended": meta["outcome"], "listed": not rules.retry_choice_failures(meta, ids, "complete_fix"),
-            "context": _digest([card["body"], build["report_id"], facts.ledger, facts.rounds])}
+            "assessment": card["report_id"], "context": _digest([build["report_id"], facts.ledger, facts.rounds])}
 
 
 def _promise(repo: dict[str, Any], stream: str, tasks: list[dict[str, Any]], runs: dict[str, Any],
@@ -137,30 +135,37 @@ def _promise(repo: dict[str, Any], stream: str, tasks: list[dict[str, Any]], run
             "proposed": proposed, "before": original, "promise": shown}
 
 
+def _checked_mark(conn: sqlite3.Connection, mark: Any) -> Any:
+    if mark is not None and not continues_from(conn, mark):
+        raise Changed("The board no longer holds the history of this question.")
+    return mark if mark is not None else board_mark(conn)
+
+
 def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local: bool = False,
-               known_head: str | None = None) -> dict[str, Any]:
+               known_head: str | None = None, mark: list[Any] | None = None) -> dict[str, Any]:
     """The same read at handoff, before accepting an answer and inside the Card's commit fence."""
     try:
         db = resolve_kanban_db_path(None)
         with open_board_ro() as conn, read_snapshot(conn):
-            # SQLite backup can restore an older board in place. Its schema cookie changes even when the inode does not.
-            board = _digest([board_generation(db), conn.execute("PRAGMA schema_version").fetchone()[0]])
+            board = _checked_mark(conn, mark)
             status, groups, runs = query_workstreams_cards(db, workstreams=[stream], conn=conn, include_card_fields=True)
             if status != "ok":
                 raise StoreUnreadable("Cannot read the board.")
             tasks = groups.get(stream, [])
             block = current_block(conn, card_id) if kind == "promise_change" else None
-        # A Workstream can span several Repositories. Only the asking Card identifies this one.
-        body = next((t["body"] for t in tasks if t["id"] == card_id), None)
-        stamped = assessment_stamps(body)[0]
-        repo = facade().get_repo(stamped) if stamped else None
-        if not repo or repo["repo"] != stamped:
-            raise Changed("The Card no longer names one registered Repository.")
         from .. import ledger
+        from ..ledger.observations import assessment_inputs
         from ..ledger.plans import governing_plan
         from ..projections.plan_source import recorded_definition, recorded_document
         from .define_guardrails import read_definition
         events = ledger.read(stream)
+        tasks = assessment_inputs(events, tasks)
+        asking = next((t for t in tasks if t["id"] == card_id), {})
+        stamped = assessment_stamps(asking.get("body"))[0] if kind == "promise_change" else asking.get("repository")
+        repo = facade().get_repo(stamped) if stamped else None
+        if not repo or repo["repo"] != stamped:
+            raise Changed("The newest assessment is not finished." if not stamped and kind == "retry_limit" else
+                          "The question no longer names one registered Repository.")
         record = governing_plan(events)
         settings = _digest([repo, load_settings(use_root=True)])
         if kind == "promise_change":
@@ -186,7 +191,7 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
             data = _assessment(repo, stream, unit, joined, runs, token, local, known_head)
             # Even an identical Specification can answer a different plan request.
             data["submission"] = record.submission.id if record.submission else None
-        return dict(data, slug=repo["slug"], repository=stamped, settings=settings, request=token, board=board)
+        return dict(data, slug=repo["slug"], repository=stamped, settings=settings, request=token, board=board_id(), board_mark=board)
     except Changed:
         raise
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, ImportError) as exc:
@@ -230,7 +235,7 @@ def refreshed(q: Question, *, local: bool = False) -> tuple[dict[str, Any] | Non
     old, kind = data["facts"], data["kind"]
     try:
         facts = read_facts(q.asked.stream, kind, old["card_id"], old["unit"], local=local,
-                           known_head=old.get("target", {}).get("head_sha"))
+                           known_head=old.get("target", {}).get("head_sha"), mark=old["board_mark"])
     except Changed as exc:
         return None, str(exc)
     if old == facts:
@@ -252,6 +257,12 @@ class Repair:
         self.label = self.q.option(self.choice)["label"]
         self.card_id = self.facts["card_id"]
         self.key = f"decision:{request.id}"
+        # A board restored to the instant of the question still passes its history check.
+        # A Build already observed for this answer must never be created a second time.
+        attempts = {e.id for e in events if e.type == "attempt.started" and e.cause == self.decision.id}
+        requests = {e.id for e in events if e.type == "action.requested" and e.cause in attempts and e.data["kind"] == "build_card"}
+        self.observed = next((e.data["receipt"]["build_card_id"] for e in events if e.type == "observation.recorded"
+                              and e.cause in requests and e.data["kind"] == "build_card"), None)
         self.result: dict[str, Any] = {}
         self.question: dict[str, Any] | None = None
 
@@ -262,6 +273,9 @@ class Repair:
     def look(self) -> str:
         promise = self.request.data["kind"] == "promise_change"
         with open_board_ro() as conn:
+            if board_id() != self.facts["board"] or not continues_from(conn, self.facts["board_mark"]):
+                self.result = {"error": "The board of this decision changed."}
+                return "refused"
             if promise:
                 row = conn.execute("SELECT c.task_id, t.status FROM task_comments c JOIN tasks t ON t.id=c.task_id "
                                    "WHERE c.task_id=? AND c.author=? AND c.body=?",
@@ -271,6 +285,10 @@ class Repair:
             else:
                 row = conn.execute(f"SELECT id FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN}=? AND idempotency_key=?",
                                    (self.stream, self.key)).fetchone()
+            if self.observed and (not row or row[0] != self.observed):
+                self.question, _ = refreshed(self.q)
+                self.result = {"error": f"Build Card {self.observed} is missing. No second Build was started."}
+                return "refused"
             if row:
                 self.result = {"card_id": row[0]}
                 return "done"

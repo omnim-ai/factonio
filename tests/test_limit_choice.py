@@ -265,15 +265,15 @@ class TestItHoldsWhenThingsGoWrong(LimitCase):
             w.tick()
         self.assertEqual(self.pressed(w, w.offers(j.id, "limit")["another approach"], NOTE)[0], 201)
 
-    def test_a_hermes_update_that_changes_the_board_asks_again_and_loses_nothing(self) -> None:
+    def test_a_hermes_update_that_changes_the_board_keeps_the_question_and_loses_nothing(self) -> None:
+        """It is the same board with the same history. Nobody has to answer twice."""
         w, j = self.at_limit()
         old, before = w.offers(j.id, "limit")["another approach"], self.cards(j)
         _host(lambda kb, conn: conn.execute("CREATE INDEX idx_from_an_update ON tasks(title)"))
         for _ in range(3):
             w.tick()
         self.assertEqual([about for _, about in w.waiting()].count("limit"), 1, "one question, not one per turn")
-        self.assertEqual((self.pressed(w, old, NOTE)[0], self.cards(j)), (409, before))
-        self.assertEqual(self.pressed(w, w.offers(j.id, "limit")["another approach"], NOTE)[0], 201)
+        self.assertEqual(self.pressed(w, old, NOTE)[0], 201)
         w.tick()
         self.assertEqual(len(self.cards(j)), len(before) + 1)
 

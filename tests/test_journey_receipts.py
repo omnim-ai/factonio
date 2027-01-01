@@ -912,10 +912,12 @@ class TestJourneyAcceptanceMechanicalVerification(unittest.TestCase):
         from factonio.ledger.questions import NoteNeeded, all_questions
         from factonio.orchestrator.decisions import decide
         from factonio.verification.decision_host import Caller
+        from tests._repo_fixtures import seed_mode
         from tests.test_v2_foundation import _card
 
         with isolated_hermes_home() as home:
             _card(home, "t_review", WORKSTREAM)
+            seed_mode(WORKSTREAM, "quick", "t_review")
             _, base, head = self._relaxed(home)
             self.assertEqual(self._run(head)["status"], "fail")
             [q] = all_questions()
@@ -937,10 +939,12 @@ class TestJourneyAcceptanceMechanicalVerification(unittest.TestCase):
         from factonio.orchestrator.mechanical_verify import mechanical_verify_sections
 
         with isolated_hermes_home() as home:
+            from tests._repo_fixtures import seed_mode
             from tests.test_v2_foundation import _card
             from factonio.ledger.questions import all_questions
 
             _card(home, "t_review", WORKSTREAM)
+            seed_mode(WORKSTREAM, "quick", "t_review")
             repo, base, head = self._relaxed(home)
             before = self._run(head)
             [question] = all_questions()

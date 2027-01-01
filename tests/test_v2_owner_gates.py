@@ -990,9 +990,12 @@ class TestMergeOnlyGate(_Case):
                 with admitted, mock.patch.object(plan_design, "design_for_build", side_effect=error):
                     self.refused(self.post(fx, offer), status, code)
             design = DesignFacts("t_d", "done", "define", None, (), version=None, follows_define=True, key="0" * 12)
+            directory = plan_design._directory(WS, design.key)
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "DESIGN.md").write_text("A design")
             for failure, unknown in ((PermissionError(13, "x"), True), (FileNotFoundError(), False), (NotRegularFile(), False)):
                 with mock.patch.object(plan_design, "read_confined", side_effect=failure), self.assertRaises(PlanRefused) as got:
-                    plan_design._design_dir(WS, design)
+                    plan_design._files(WS, design)
                 self.assertEqual(isinstance(got.exception, PlanUnavailable), unknown)
             self.assertEqual([e for e in ledger.read(WS) if e.type == "decision.made"], [])
 

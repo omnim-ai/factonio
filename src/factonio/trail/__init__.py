@@ -76,6 +76,8 @@ if TYPE_CHECKING:
     )
     from ..ledger.checks import all_runs, checked_streams, runs, summary
     from ..ledger.publications import publications as publications
+    from ..ledger.closures import receipts
+    _closures = receipts
     from ..ledger.landings import landings as landings
     from .audit import audit_trail_evidence as audit_trail_evidence, evidence_object as evidence_object
     from .decisions import (
@@ -108,14 +110,8 @@ if TYPE_CHECKING:
         workstream_repos_from_trail as workstream_repos_from_trail,
         workstream_repos_on_conn as workstream_repos_on_conn,
     )
-    from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
-    from .reserved_rows import (
-        decision_seq as decision_seq,
-        keyed_decision as keyed_decision,
-        merge_only_card_ids as merge_only_card_ids,
-        merge_only_rows as merge_only_rows,
-        merge_only_rows_on as merge_only_rows_on,
-    )
+    from .closure_marks import workstream_closure_marks
+    from .reserved_rows import keyed_decision as keyed_decision
     from .gate_snapshots import (
         MAX_GATE_CHECKS as MAX_GATE_CHECKS,
         PENDING_TTL_S as PENDING_TTL_S,
@@ -220,6 +216,7 @@ else:
         "..ledger.checks": "all_runs checked_streams runs summary _checked_streams=checked_streams _check_runs=runs _all_check_runs=all_runs "
         "_check_summary=summary",
         "..ledger.publications": "publications _publications=publications",
+        "..ledger.closures": "receipts _closures=receipts",
         "..ledger.landings": "landings",
         ".audit": "audit_trail_evidence evidence_object",
         ".decisions": "MAX_QUERY_CHARS DecisionNotFoundError IdempotencyConflictError RESERVED_SYSTEM_DECISIONS "
@@ -229,8 +226,8 @@ else:
         "query_decisions_by_name_safe query_decisions_in_append_order query_decisions_safe "
         "record_transition summarize_trail trail_payload validate_user_decision workstream_modes_from_trail workstream_repos_on_conn "
         "workstream_repos_from_trail",
-        ".closure_marks": "workstream_closure_marks_from_trail",
-        ".reserved_rows": "decision_seq keyed_decision merge_only_card_ids merge_only_rows merge_only_rows_on",
+        ".closure_marks": "workstream_closure_marks",
+        ".reserved_rows": "keyed_decision",
         ".gate_snapshots": "MAX_GATE_CHECKS PENDING_TTL_S TERMINAL_TTL_S capture_gate_snapshot gate_snapshot_tokens "
         "gate_snapshots_dir is_gate_snapshot_due public_gate_snapshot read_gate_snapshot "
         "read_gate_snapshots_for_targets write_gate_snapshot",
@@ -332,12 +329,8 @@ __all__ = [
     "trail_writable",
     "validate_user_decision",
     "workstream_column",
-    "workstream_closure_marks_from_trail",
-    "decision_seq",
+    "workstream_closure_marks",
     "keyed_decision",
-    "merge_only_card_ids",
-    "merge_only_rows",
-    "merge_only_rows_on",
     "workstream_modes_from_trail",
     "workstream_repos_from_trail",
 ]

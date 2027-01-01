@@ -517,15 +517,14 @@ class TestGateEvidence(GateCase):
                 self.refused(advisory, step)
 
     def test_a_recorded_base_update_counts_once_its_own_head_passed(self):
-        from factonio import trail
+        from tests._repo_fixtures import seed_move
 
         with self.factory(), self.github(pull(**FAILING, head_sha=OTHER)):
             build = self.build()
             self.reviewed(self.verify(build), code=[ADVICE])
             advisory = next(i for i in self.ask()["error"].split() if i.startswith("t_"))
-            trail.log_decision("rebase_change", repo_slug="acme-svc", workstream=WS, phase="gate", card_id=build, why="base",
-                               result="reverify_required", evidence={"repo": REPO, "change_id": 7, "pushed": True,
-                                                                     "old_head_sha": HEAD, "new_head_sha": OTHER})
+            seed_move({"repo": REPO, "change_id": 7, "pushed": True, "old_head_sha": HEAD, "new_head_sha": OTHER},
+                      kind="rebase", repo_slug="acme-svc", workstream=WS, card_id=build)
             self.refused(advisory, "no longer at the head")
             self.passed_again(build, advisory, head_sha=OTHER)
             self.assertIn(f"at its verified head `{OTHER}`", self.repaired()[1])

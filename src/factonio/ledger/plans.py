@@ -6,8 +6,16 @@ import json
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
-from . import PREVIOUS, Event, New
+from . import PREVIOUS, Event, New, attempts
 from .questions import questions
+
+
+def origin_of(events: list[Event]) -> Event | None:
+    """A pending direct delivery already reserved its board. A refused delivery did not."""
+    refused = {action.cause for action, end in attempts(events, "build_card")
+               if action.data.get("direct") and end and end.data["outcome"] == "refused"}
+    requests = {e.cause for e in events if e.id in refused}
+    return next((e for e in reversed(events) if e.type == "request.accepted" and e.id not in requests), None)
 
 
 @dataclass(frozen=True)
@@ -74,7 +82,7 @@ def governing_plan(events: Sequence[Event]) -> PlanRecord:
         by_id[event.id] = event
         data = event.data
         direct = _direct_request(event, by_id)
-        if direct or (event.type == "request.accepted" and "identity" not in data):
+        if direct or (event.type == "request.accepted" and "identity" not in data and not data.get("first_card")):
             origin = request = direct or event
             card_id = data["result"]["build_card_id"] if direct else data.get("card_id")
             submission = adoption = returned = None

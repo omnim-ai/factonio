@@ -1245,6 +1245,7 @@ class _Walk:
         self.assessments: list[dict[str, Any]] = []
         self.links = TrailLinks({}, {}, {})
         self.decisions: list[dict[str, Any]] = []
+        self.history: list[Any] = []
         self.amendments: list[dict[str, Any]] = []
         self.merge_only: set[str] = set()
         self.of: dict[str, str] = {}
@@ -1297,6 +1298,10 @@ class _Walk:
         if self.build["id"] not in self.merge_only and self.build["id"] != "t_b1" and self.random.random() < 0.5:  # else the same commit
             self.head = next(self.heads)
         self.build.update(status="done", completed_at=int(self.now), pr=_pr(head=self.head))
+        if self.build["id"] not in self.merge_only:
+            from tests._repo_fixtures import seed_build
+            seed_build("ws-a", self.build["id"], "u1", repository="acme/api", created=self.build["created_at"],
+                       seq=self.build["seq"], handoff={"head_sha": self.head}, events=self.history)
         return True
 
     def verify(self, status: str = "pass") -> bool:
@@ -1389,9 +1394,15 @@ class _Walk:
     def assess(self) -> bool:
         if self.build["status"] != "done" or self.open_cards() or not self.rounds:
             return False
+        from tests._repo_fixtures import seed_assessment
+
         cid = f"t_a{next(self.ids)}"
-        self.assessments.append({**_card(cid, "assess", "done", int(self.now), seq=next(self.ids)), "skills": '["factonio:assess"]', "build": self.asked(),
-                                 "body": "- Repository: `acme/api` (`/r`)\n- Workstream: `ws-a`\n- Unit: `u1`\n"})
+        prior = "".join(f"- Previous Build Card: `{c['id']}` ({c['title']})\n" for c in self.cards
+                        if c["phase"] == "build" and c["id"] not in self.merge_only)
+        card = _card(cid, "assess", "done", int(self.now), seq=next(self.ids), current_run_id=1,
+                     body="- Repository: `acme/api` (`/r`)\n- Workstream: `ws-a`\n- Unit: `u1`\n" + prior)
+        seed_assessment(card, dict(outcome="spec_conflict", why="w", recommendation="r"), events=self.history)
+        self.assessments.append(dict(card, build=self.asked(), assessment=self.history[-1].id))
         return True
 
     def asked(self) -> str:
@@ -1403,12 +1414,31 @@ class _Walk:
         if self.amended or not self.assessments or self.assessments[-1]["build"] != self.asked() or self.build["status"] != "done" or self.open_cards():
             return False
         reason, choice = self.random.choice((("approach", "different_approach"), ("spec_conflict", "spec_conflict")))
-        did, status = f"e_{next(self.ids):012x}", self.random.choice(("ready", "done", "done"))
-        self.decisions.append(decision(did, choice, workstream="ws-a", repo_slug="acme-api", why="w", at=_iso(self.now),
-                                       card_id=self.assessments[-1]["id"]))
-        self.amendments.append({**_card(f"t_d{next(self.ids)}", "define", status, int(self.now), seq=next(self.ids)), "body": (
+        from dataclasses import replace
+        from factonio.ledger.plans import submit
+        from tests._repo_fixtures import _record, definition
+
+        did, status = f"e_d{next(self.ids):011x}", self.random.choice(("ready", "done", "done"))
+        assessment = self.assessments[-1]
+        row = decision(did, choice, workstream="ws-a", repo_slug="acme-api", why="w", at=_iso(self.now),
+                       card_id=assessment["id"], assessment=assessment["assessment"], build=self.asked())
+        self.decisions.append(row)
+        cid = f"t_d{next(self.ids)}"
+        self.amendments.append({**_card(cid, "define", status, int(self.now), seq=next(self.ids)), "body": (
             f"- Workstream: `ws-a`\n- Unit: `u1`\n- Amendment: `{reason}`\n- Amendment for decision: `{did}`\n"
             + (f"- Promise digest: `{'0' * 64}`\n" if reason == "approach" else ""))})
+        asked, made, action, settled = events(row)
+        asked.data.update(question="How should the Unit continue?", why="Repairs ran out.", recommended="spec_conflict",
+                          blocks="Build", session="")
+        action.data["requests_plan"] = True
+        settled.data["result"]["card_id"] = cid
+        for event in (asked, made, action, settled):
+            n = len(self.history) + 1
+            self.history.append(replace(event, seq=n, n=n, at=row["at"], id=did if event is made else f"e_{n:012x}",
+                                        cause=None if event is asked else self.history[-1].id))
+        if status == "done":
+            data = definition("u1", card_id=cid, version=cid, waits=False, documents={"spec.md": cid, "acceptance.md": "same"})
+            _record("ws-a", self.history, lambda rows: submit(rows, data))
         self.amended = True
         return True
 
@@ -1497,14 +1527,7 @@ class _Walk:
         return {**decided, "landed": self.landed}
 
     def read(self, *live: dict[str, Any]) -> dict[str, dict[str, Any]]:
-        from dataclasses import replace
-
-        # Put the shared fixture's events on this walk's clock, including events in the same second as the Build.
-        history = []
-        for event in events(*self.decisions):
-            if event.type == "decision.asked":
-                at = event.data["facts"]["at"]
-            history.append(replace(event, at=at))
+        from factonio.ledger.observations import assessment_inputs
         from tests._repo_fixtures import build_records
         charges: dict[str, Any] = {}
         verdicts = {card["id"]: card["verdict"] for card in self.cards}
@@ -1515,11 +1538,10 @@ class _Walk:
         for card in self.cards:
             if card["id"] in charges:
                 card["charge"] = charges[card["id"]].retries
-        outcome = [{"id": 1, "metadata": json.dumps({"outcome": "spec_conflict", "why": "w", "recommendation": "r"})}]
-        inputs = RetryInputs({"slug": "acme-api", "repo": "acme/api"}, 3, [
-            c for c in (*self.cards, *self.assessments, *self.amendments) if c["id"] not in self.merge_only], self.cards,
-            {a["id"]: outcome for a in self.assessments}, {a["id"]: f"retry-assessment:u1:{a['build']}" for a in self.assessments},
-            history, [], records=records)
+        tasks = [c for c in (*self.cards, *self.amendments) if c["id"] not in self.merge_only]
+        inputs = RetryInputs({"slug": "acme-api", "repo": "acme/api"}, 3, assessment_inputs(self.history, tasks), self.cards,
+                             {}, {a["id"]: f"retry-assessment:u1:{a['build']}" for a in self.assessments},
+                             self.history, [], records=records)
         receipts = [*self.receipts, *live]
         self.opened = _opened(self.cards, retries=records, retry=inputs, receipts=receipts, links=self.links,
                       specialist_reviews={KEY: self._review()} if self.roster else {},

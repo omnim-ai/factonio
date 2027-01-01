@@ -14,6 +14,9 @@ from typing import Any, Callable, Optional
 from ..config.config import get_repo, resolve_generated_rebuild_command
 from ..foundation.git_cli import git_err
 from ..foundation.validators import is_full_sha, normalize_repo, validate_default_branch, validate_full_sha, validate_pr_number
+from .. import ledger
+from .git_ops import remote_branch_commit
+from .moves import record_push, request_move, settle
 from .generated import (
     ConflictReport,
     amend_rebuilt_tip,
@@ -203,7 +206,7 @@ def _resolve_old_base(
 def _refuse_dry_run(dry_run: Any) -> None:
     """Restack has no dry run: even without a push or retarget it fetches into the registered clone, prunes its
     worktree registrations and may run the operator's ``generated_rebuild_command``, so a truthy ``dry_run`` is
-    refused before any of that, or any Trail row, happens."""
+    refused before any of that or any ledger write."""
     if dry_run:
         raise ValueError("restack-change has no dry run (nothing was fetched, pruned, rebuilt or recorded): it "
                          "fetches into the registered clone and may run the generated-file rebuild; run it without "
@@ -212,38 +215,10 @@ def _refuse_dry_run(dry_run: Any) -> None:
 
 def _record_restack(result: dict[str, Any], *, repo_slug: str, workstream: Optional[str],
                     card_id: Optional[str], actor: Optional[str]) -> None:
-    from ..trail import record_transition
-
-    if result.get("refused"):
-        outcome = "refused"
-    elif result.get("conflict"):
-        outcome = "conflict"
-    elif not result.get("ok"):
-        outcome = "error"
-    else:
-        outcome = "continuous" if result.get("verdict_continuous") else "reverify_required"
-    why = result.get("error") or (
-        f"PR #{result.get('pr_number')} restacked onto {result.get('target_base')}: "
-        + ("patch-id unchanged" if result.get("verdict_continuous") else "patch-id changed; re-verify")
-    )
-    keys = (
-        "head_branch", "old_head_sha", "new_head_sha", "old_base_branch", "target_base",
-        "old_base_commit", "old_base_source", "rebase_mode", "before_patch_id", "after_patch_id",
-        "verdict_continuous", "reverify_required", "conflict", "conflict_files", "pushed", "retargeted", "dry_run",
-        "generated_conflict_files", "generated_only_conflict", "generated_overlapping_files",
-        "generated_overlap_checked", "generated_rebuilt",
-    )
-    record_transition(
-        "restack_change",
-        workstream=workstream or "",
-        repo_slug=repo_slug,
-        phase="gate",
-        card_id=card_id or "",
-        actor=actor,
-        why=str(why)[:500],
-        evidence={"change_id": result.get("pr_number"), **{k: result.get(k) for k in keys}},
-        result=outcome,
-    )
+    try:
+        request_move("restack", result, slug=repo_slug, workstream=workstream, card_id=card_id, actor=actor, stopped=True)
+    except (ledger.LedgerUnavailable, ValueError) as exc:
+        result.update(ok=False, blocked_by="state_unknown", error=f"Could not record the restack: {exc}")
 
 
 def _validate_restack_args(
@@ -358,7 +333,7 @@ def _rebase_in_worktree(
 
 
 def _restack_publish(
-    finish: Callable[..., dict[str, Any]],
+    request: ledger.Event,
     result: dict[str, Any],
     wt: Path,
     *,
@@ -375,21 +350,29 @@ def _restack_publish(
     host: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     if push and not result["noop"]:
+        live = remote_branch_commit(wt, remote, head_branch)
+        if live != old_head:
+            return {"error": "Cannot push with --force-with-lease: the branch moved or could not be read."}
         pushed = _facade._run_git(
             ["push", f"--force-with-lease=refs/heads/{head_branch}:{old_head}", remote,
              f"{new_head}:refs/heads/{head_branch}"],
             cwd=wt, timeout=180,
         )
-        if pushed.returncode != 0:
-            return finish(error=git_err(pushed, "push --force-with-lease"))
+        live = remote_branch_commit(wt, remote, head_branch)
+        if live == old_head and pushed.returncode != 0:
+            return {"error": git_err(pushed, "push --force-with-lease")}
+        if live != new_head:
+            raise ledger.LedgerUnavailable("The remote branch could not be confirmed.")
         result["pushed"] = True
     if retarget and old_base_branch != target_base:
+        if result["pushed"]:
+            record_push(request, result)
         forge_entry = _forge_entry(full_repo)
         if forge_entry is not None:
             try:
                 repo_forge(forge_entry).retarget_change(repo_identity(forge_entry), pr_number, target_base)
             except FORGE_ERRORS as exc:
-                return finish(error=f"retarget to {target_base} failed: {exc}")
+                return {"error": f"retarget to {target_base} failed: {exc}"}
             result["retargeted"] = True
             return None
         edit = _facade._run_gh(
@@ -398,7 +381,7 @@ def _restack_publish(
         )
         if edit.returncode != 0:
             detail = (edit.stderr or edit.stdout or f"gh exit {edit.returncode}").strip()
-            return finish(error=f"gh pr edit --base {target_base} failed: {detail}")
+            return {"error": f"gh pr edit --base {target_base} failed: {detail}"}
         result["retargeted"] = True
     return None
 
@@ -421,6 +404,7 @@ def _restack_in_worktree(
     old_base_branch: Any,
     target_base: str,
     refuse: Callable[[], Optional[dict[str, Any]]],
+    identity: dict[str, Any],
     rebuild_cmd: Optional[list[str]] = None,
     host: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -452,14 +436,26 @@ def _restack_in_worktree(
     result.update(verdict_continuous=continuous, reverify_required=not continuous)
 
     with delivery_held(refuse) as held:
-        stop = finish(refusal=held) if held is not None else _restack_publish(
-            finish, result, wt, head_branch=head_branch, old_head=old_head, new_head=new_head, remote=remote,
-            push=push, retarget=retarget, pr_number=pr_number, full_repo=full_repo,
-            old_base_branch=old_base_branch, target_base=target_base, host=host,
-        )
-    if stop is not None:
-        return stop
-    return finish(ok=True)
+        if held is not None:
+            return finish(refusal=held)
+        sending = push and not result["noop"]
+        changing_base = retarget and old_base_branch != target_base
+        try:
+            request = request_move("restack", result, remote=remote, push=sending, retarget=changing_base, **identity)
+        except (ledger.LedgerUnavailable, ValueError) as exc:
+            return dict(result, error=str(exc), blocked_by="state_unknown", refused=True)
+        try:
+            failure = _restack_publish(
+                request, result, wt, head_branch=head_branch, old_head=old_head, new_head=new_head, remote=remote,
+                push=push, retarget=retarget, pr_number=pr_number, full_repo=full_repo,
+                old_base_branch=old_base_branch, target_base=target_base, host=host,
+            )
+            result.update(failure or {"ok": True})
+            result["decision_id"] = settle(request, result)
+            return result
+        except (ledger.LedgerUnavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
+            return dict(result, ok=False, unconfirmed=True, verdict_continuous=False, reverify_required=True,
+                        error=f"Restack not confirmed: {exc}. Do not repeat the push. Factonio will check the branch.")
 
 
 def _initial_restack_result(gate: dict[str, Any], full_repo: str, pr_number: int) -> dict[str, Any]:
@@ -483,7 +479,7 @@ def _initial_restack_result(gate: dict[str, Any], full_repo: str, pr_number: int
         "conflict_files": [],
         "pushed": False,
         "retargeted": False,
-        "dry_run": False,  # kept in the result and Trail evidence: restack refuses dry runs (`_refuse_dry_run`)
+        "dry_run": False,  # restack refuses dry runs (`_refuse_dry_run`)
         "noop": False,
         "generated_conflict_files": [],
         "generated_only_conflict": False,
@@ -528,7 +524,7 @@ def _cleanup_restack_worktree(cwd: Path, tmp_root: Path, wt: Path) -> None:
 
 
 def _pause_names(repo_spec: str) -> tuple[str, str]:
-    """``(full repo, Trail slug)`` of ``repo_spec`` for the pause gate; never raises."""
+    """``(full repo, repository slug)`` of ``repo_spec`` for the pause gate; never raises."""
     entry = get_repo(repo_spec)
     try:
         return (str(entry["repo"]), str(entry.get("slug") or "")) if entry else normalize_repo(repo_spec)
@@ -538,9 +534,7 @@ def _pause_names(repo_spec: str) -> tuple[str, str]:
 
 def _pause_refused(result: dict[str, Any], paused: dict[str, Any], *, slug: str, card_id: Optional[str],
                    actor: Optional[str]) -> dict[str, Any]:
-    """``result`` refused by the pause gate (`forge_pause_refusal`), with its refused ``restack_change`` row against
-    the paused Workstream. A ``state_unknown`` refusal records nothing: that row would become the Workstream's Trail
-    history, which its next state read would count as known."""
+    """Record the refusal on the paused Workstream only if the pause gate could establish its state."""
     result.update(ok=False, refused=True, error=paused["error"], workstream=paused.get("workstream"))
     if "blocked_by" in paused:
         result["blocked_by"] = paused["blocked_by"]
@@ -678,6 +672,7 @@ def restack_pr(
             head_branch=head_branch, remote=remote, push=push, retarget=retarget,
             pr_number=pr_number, full_repo=full_repo, old_base_branch=old_base_branch, target_base=target_base,
             refuse=refuse, rebuild_cmd=rebuild_cmd, host=host,
+            identity=dict(slug=repo_slug, workstream=workstream, card_id=card_id, actor=actor),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return finish(error=str(exc))

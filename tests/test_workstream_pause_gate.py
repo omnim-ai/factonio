@@ -314,18 +314,19 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             with mock.patch.dict(os.environ, HERMES_KANBAN_DB=other, HERMES_KANBAN_BOARD="other"):
                 record_start(fresh, entry["slug"])
             self.assertTrue(spawn_design_card(entry["slug"], fresh, provider="off", board="other")["skipped"])
-            with mock.patch.object(P, "log_decision_once", side_effect=sqlite3.OperationalError("disk I/O error")), \
+            with mock.patch.object(P.ledger, "append", side_effect=sqlite3.OperationalError("disk I/O error")), \
                     self.assertRaises(sqlite3.OperationalError):
                 spawn_build_card(entry["slug"], fresh, "u", "body", board="other")
             with _board("other") as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
             self.assertEqual(_rows("workstream_board", fresh), [])
             self.assertTrue(spawn_build_card(entry["slug"], fresh, "u", "body", board="other")["ok"])
-            self.assertEqual([r["evidence"]["board"] for r in _rows("workstream_board", fresh)], [other])
+            origins = [e.data["board"] for e in P.ledger.read(fresh) if e.type == "request.accepted"]
+            self.assertEqual(origins, [sk.board_id("other")])
             self.assertTrue(spawn_build_card(entry["slug"], fresh, "u2", "body", board="other")["ok"])
             with self.assertRaises(sk.WorkstreamOnOtherBoard):
                 spawn_build_card(entry["slug"], fresh, "u3", "body")
-            self.assertEqual(len(_rows("workstream_board", fresh)), 1)
+            self.assertEqual([e.data["board"] for e in P.ledger.read(fresh) if e.type == "request.accepted"], origins)
 
     def test_two_boards_racing_for_a_first_card_leave_it_on_one_board(self):
         """Code Check t_3eb4b813 finding 2: two board-local locks both pass the gate before either records the
@@ -423,7 +424,12 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
             for board in (None, "other"):
                 with _board(board) as conn:
                     cards[board] = len(conn.execute("SELECT id FROM tasks WHERE tenant = ?", (ws,)).fetchall())
-            self.assertEqual(cards, {None: 0, "other": 1})
+            # A direct start reserves the board before creating its Card, so A already owns it.
+            if mode == "quick":
+                self.assertEqual(cards, {None: 1, "other": 0})
+                other = home_board
+            else:
+                self.assertEqual(cards, {None: 0, "other": 1})
             origins = [r["evidence"]["board"] for name in ("start_workstream", "workstream_board")
                        for r in _rows(name, ws)]
             self.assertEqual(origins, [other])
@@ -434,15 +440,11 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
                 events = ledger.read(ws)
                 self.assertFalse(ledger.outstanding(events))
                 plan = governing_plan(events)
-                if rival == "start":
-                    [delivery] = builds(events)[None].ordinary
-                    self.assertIsNotNone(plan.origin)
-                    assert plan.origin
-                    self.assertEqual((plan.origin.data["board"], plan.card_id), (sk.board_id("other"), delivery.card_id))
-                else:
-                    self.assertEqual(builds(events), {})
-                    self.assertIsNone(plan.origin)
-            paused = pause_workstream(ws, board="other")
+                [delivery] = builds(events)[None].ordinary
+                self.assertIsNotNone(plan.origin)
+                assert plan.origin
+                self.assertEqual((plan.origin.data["board"], plan.card_id), (sk.board_id(), delivery.card_id))
+            paused = pause_workstream(ws, board=None if mode == "quick" else "other")
             self.assertEqual((paused["ok"], paused["paused"], len(paused["held"])), (True, True, 1), paused)
             self.assertEqual(_dispatch(3), [])
 
@@ -474,12 +476,14 @@ class TestOneBoardPerWorkstream(unittest.TestCase):
                     sk.create_workstream_task(conn, workstream=ws, title="[build] B", assignee="factonio")
                 return real(*args, **kw)
 
-            with mock.patch.object(A, "commit_hold", side_effect=rival_first):
-                paused = A.pause_workstream(ws)
-            self.assertEqual((paused["ok"], paused.get("blocked_by"), paused.get("paused")),
-                             (False, "other_board", False), paused)
-            self.assertIn(other, paused["error"])
-            self.assertIn(home_board, paused["error"])
+            # No request was recorded. Even before a rival can claim a board, the pause must fail.
+            with mock.patch.object(A, "commit_hold", side_effect=rival_first) as commit:
+                with self.assertRaisesRegex(sk.CardStateUnknown, "has Cards"):
+                    A.pause_workstream(ws)
+                commit.assert_not_called()
+            self.assertNotEqual(home_board, other)
+            with board_lock("other"), sk.open_board("other") as conn:
+                sk.create_workstream_task(conn, workstream=ws, title="[build] B", assignee="factonio")
             self.assertEqual((_rows("pause_workstream", ws), _open_holds(), _status(legacy)), ([], [], "ready"))
             self.assertEqual([r["evidence"]["board"] for r in _rows("workstream_board", ws)], [other])
 
@@ -575,9 +579,10 @@ class TestFirstPauseRollback(unittest.TestCase):
         self.assertEqual((_open_holds(), _rows("pause_workstream"), _status(ctx["queued"])), ([], [], "ready"))
 
     def test_an_unreadable_repository_entry_refuses_before_the_hold(self):
-        with _started() as ctx, mock.patch("factonio.trail.decisions.workstream_repos_on_conn",
-                                          side_effect=sqlite3.OperationalError("disk I/O error")):
-            self._assert_unchanged(ctx, _cli("pause", WS), "trail.db")
+        from factonio import ledger
+        with _started() as ctx, mock.patch("factonio.trail.pause.governing_plan",
+                                          side_effect=ledger.LedgerUnavailable("unreadable ledger")):
+            self._assert_unchanged(ctx, _cli("pause", WS), "ledger")
 
     def test_a_link_failure_after_the_hold_is_undone_and_state_unknown(self):
         from hermes_cli import kanban_db as kb

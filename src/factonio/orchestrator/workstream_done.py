@@ -18,13 +18,13 @@ from ..foundation.store_kanban import WorkstreamOnOtherBoard, open_kanban_ro, re
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import StateUnknown, scrub_public
 from ..metrics import thread_cards
-from ..metrics.workstream_closure import duplicate_side_units, manual_done_decision
-from ..metrics.workstream_summary import change_lifecycle, norm_phase, workstream_projection
-from .. import ledger, trail
+from ..metrics.workstream_closure import manual_done_decision, owed_changes
+from .. import ledger
 from ..foundation import host_bindings
 from ..foundation.validators import validate_idempotency_key
 from ..trail.store import board_claim
 from ..verification.decision_host import terms_digest
+from .common import facade
 from .pause_actions import require_archive_board
 
 DONE_ACTORS: tuple[str, ...] = ("cli", "human", "agent", "system")
@@ -50,24 +50,37 @@ def _clean_why(why: Any) -> Optional[str]:
     return why.strip()
 
 
-def started_units(units: Any, meta: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """``[{key, change_id, state}]`` of every `workstream_projection` unit with a non-archived Build card; ``state``
-    is its `change_lifecycle` (``open`` / ``merged`` / ``closed`` / ``unknown``)."""
-    out = []
-    for unit in units:
-        if any(norm_phase(c) == "build" and c.get("status") != "archived" for c in unit["cards"]):
-            key = str(unit["key"])
-            change_id = {"pr": unit["number"], "local": key.removeprefix("local:")}.get(unit["kind"])
-            out.append({"key": key, "change_id": change_id, "state": change_lifecycle(unit, meta.get("change_gates"))})
-    return out
-
-
 class _Settled(Exception):
     """Ends the Done write transaction without a row; ``result`` is the final response."""
 
     def __init__(self, result: dict[str, Any]) -> None:
         super().__init__("manual Done settled without a write")
         self.result = result
+
+
+def _look(workstream: str) -> str:
+    """Somebody can merge, close or reopen a Change on the forge. Look once at every one without a receipt, and write down what
+    changed. What could not be read, as a sentence for the refusal."""
+    from ..ledger.changes import CHANGE_EVENTS, SEEN, deliveries
+    from ..repos.forge import FORGE_ERRORS, inspect_forge_change_identity
+
+    unread, looks = [], []
+    for change in deliveries(ledger.histories(CHANGE_EVENTS), [workstream])[workstream].changes:
+        repo = change["key"].removeprefix("pr:").rpartition("#")[0]
+        if change.get("receipt") is not False or type(change["change_id"]) is not int or not (entry := facade().get_repo(repo)):
+            continue
+        try:
+            live = inspect_forge_change_identity(entry, change["change_id"], timeout=20)
+        except FORGE_ERRORS:
+            unread.append(f"#{change['change_id']}")
+            continue
+        state = live.state.lower()
+        if state != change["state"] and state in ("open", "merged", "closed"):
+            looks.append(ledger.New("observation.recorded", "system", dict(
+                kind=SEEN, repo=repo, change_id=change["change_id"], state=state, head=live.head_sha)))
+    if looks:
+        ledger.append(workstream, lambda _: looks)
+    return f" The forge could not be read for {', '.join(unread)}. Try again." if unread else ""
 
 
 Snapshot = tuple[list[dict[str, Any]], Mapping[str, Any], Mapping[str, Any]]
@@ -85,7 +98,7 @@ def _snapshot(workstream: str, path: Path, tconn: sqlite3.Connection) -> Optiona
     cards = [c for c in res.get("cards") or () if isinstance(c, dict) and c.get("workstream") == workstream]
     meta = (res.get("workstreams") or {}).get(workstream)
     closure = inputs.get(workstream)
-    return (cards, meta, closure) if cards and isinstance(meta, Mapping) and closure else None
+    return (cards, meta, closure) if isinstance(meta, Mapping) and closure and (cards or closure["marks"]) else None
 
 
 # What an owner's review adds, asked with the open write transaction and the Cards just decided on:
@@ -101,9 +114,8 @@ def _decide(res: dict[str, Any], workstream: str, path: Path, row: dict[str, Any
         if read is None:
             raise _Settled({**res, "not_found": True, "error": f"No live Factonio workstream {workstream!r}"})
         cards, meta, inputs = read
-        projected = workstream_projection(workstream, cards, meta, meta.get("governing_trail"))[1]
-        units, duplicates = started_units(projected, meta), duplicate_side_units(projected, inputs["cards"])
-        verdict = manual_done_decision(inputs, [u for u in units if u["key"] not in duplicates], time.time())
+        units = owed_changes(inputs["delivery"], inputs["cards"])
+        verdict = manual_done_decision(inputs, units, time.time())
         if verdict["action"] == "already_done":
             raise _Settled({**res, "ok": True, "done": True, "already_done": True,
                             "decision_id": verdict["decision_id"]})
@@ -114,7 +126,9 @@ def _decide(res: dict[str, Any], workstream: str, path: Path, row: dict[str, Any
         if differs is not None:
             raise _Settled({**res, "outcome": differs[0], "error": differs[1]})
         row["repo_slug"] = str(meta.get("repo") or "")
-        row["evidence"].update(units=units, planned_units=meta.get("planned_units"), card_ids=verdict["card_ids"])
+        ended = [{k: unit[k] for k in ("key", "change_id", "state")} for unit in (*units, *inputs["delivery"].duplicates)]
+        row["evidence"].update(units=ended, planned_units=meta.get("planned_units"),
+                               card_ids=verdict["card_ids"])
     return existing
 
 
@@ -127,7 +141,7 @@ def _done_key(token: Any, request: str, res: dict[str, Any], reviewed: bool) -> 
     if prior and prior.stream == res["workstream"] and prior.data.get("request") == request:
         raise _Settled({**res, "ok": True, "done": True, "decision_id": prior.id,
                         **({"replayed": True} if reviewed else {})})
-    if prior or trail.keyed_decision(clean):
+    if prior:
         raise ledger.KeyReused("That idempotency key already names another request.")
     return key
 
@@ -138,7 +152,7 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     live_card_ids, open_unit_keys, error}``.
 
     Inside the one write transaction it reads the workstream once and applies `manual_done_decision`: a live card,
-    an open unit (except a recorded duplicate, `duplicate_side_units`) or a closure the rule would not grant refuses;
+    an open change or a closure the rule would not grant refuses;
     an already closed workstream is ``already_done`` (with its event id while one is in force); otherwise append
     one Done event with the actor, reason, units, plan size and Card ids. A committed key replays its outcome.
     Before any of that, a replay included, the `kanban.db` used must be the board the Workstream lives on
@@ -161,6 +175,7 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     try:
         path = real_board_path(resolve_kanban_db_path(board))
         require_archive_board(clean, str(path), _ACTION)
+        unread = _look(clean)
         with board_claim(clean) as conn:
             require_archive_board(clean, str(path), _ACTION, conn)
             key = _done_key(idempotency_key, request, res, reviewed is not None)
@@ -168,7 +183,7 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
             stored = host_bindings.record_command(clean, "done", who, {**row["evidence"], "request": request,
                                                    "repo": row["repo_slug"]}, note=clean_why or "", key=key)
     except _Settled as settled:
-        return settled.result
+        return {**settled.result, "error": settled.result["error"] + unread} if settled.result["open_unit_keys"] else settled.result
     except WorkstreamOnOtherBoard as exc:
         return {**res, "refused": True, "blocked_by": exc.blocked_by, "board": exc.here,
                 "workstream_board": exc.recorded, "error": str(exc)}

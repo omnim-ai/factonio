@@ -79,6 +79,11 @@ class _PanelBoard(unittest.TestCase):
                         "VALUES (?,'factonio',?,?,?,?,?)", (cid, "completed" if meta else status, at,
                         at + 5 if meta else None, "completed" if meta else None, json.dumps(meta) if meta else None))
         self.db.commit()
+        if phase == "build":
+            from tests._repo_fixtures import seed_build
+            from factonio.verification.panel import parse_unit_slug
+            seq = self.db.execute("SELECT rowid FROM tasks WHERE id=?", (cid,)).fetchone()[0]
+            seed_build(WS, cid, parse_unit_slug(body), repository=REPO, created=at, seq=seq, handoff=meta)
 
     def panel(self, panel_id: str, at: int, ids: dict[str, tuple[str, str]], unit: str = UNIT, number: int = 634,
               findings: dict[str, list[dict[str, Any]]] | None = None) -> None:
@@ -213,9 +218,12 @@ class TestRetirementFollowsTheUnitsBuilds(_PanelBoard):
         self.assertEqual(self.lanes(), ({key: ("needs_you", True, True)}, 1))
         self.card("t_30dd11d0", BUILD, "build", 1797713610, None)
         self.assertEqual(self.lanes(), ({key: ("handled", False, False)}, 0))
+        from factonio.entrypoints.agent_tools_verify_handoff import record_build
+        self.status("t_30dd11d0", "running")
+        record_build("t_30dd11d0", TARGET)
         self.status("t_30dd11d0", "done")
         self.assertEqual(self.lanes(), ({}, 0))
-        self.complete("t_30dd11d0", TARGET)  # the finished retry now resolves to the original Change
+        self.complete("t_30dd11d0", TARGET)  # the board catches up with the recorded handoff
         self.assertEqual(self.lanes(), ({}, 0))
         units = [u["key"] for u in self.client.get(f"{API}/v2/workstreams/{WS}").json()["units"]]
         self.assertEqual(units, [key])  # it joined that Change's delivery group
@@ -309,9 +317,15 @@ class _SpecialistBoard(v2s._Home):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
+        from tests import test_land_gate_wiring as lg
+        from tests._repo_fixtures import seed_build
+
         with connect_closing() as conn:
-            return kb.create_task(conn, title="[build] retry", body=self.stamp, assignee="factonio", tenant=v2s.WS,
-                                  skills=["factonio:build"])
+            cid = kb.create_task(conn, title="[build] retry", body=self.stamp, assignee="factonio", tenant=v2s.WS,
+                                 skills=["factonio:build"])
+            at, seq = conn.execute("SELECT created_at, rowid FROM tasks WHERE id=?", (cid,)).fetchone()
+        seed_build(v2s.WS, cid, SPECIALIST_UNIT, repository=lg.REPO, created=at, seq=seq)
+        return cid
 
     def status(self, cid: str, status: str) -> None:
         with closing(sqlite3.connect(self.db)) as conn:
@@ -363,6 +377,8 @@ class TestFreshSpecialistRejection(_SpecialistBoard):
         item, count, _ = self.read()
         assert item is not None
         self.assertEqual((item["lane"], item["needs_you"], item["sign"]["enabled"], count), ("handled", False, False, 0))
+        from factonio.entrypoints.agent_tools_verify_handoff import record_build
+        record_build(retry, {"repo": lg.REPO, "pr_number": 21, "head_sha": lg.SHA})
         self.status(retry, "done")
         self.assertEqual(self.read()[:2], (None, 0))
         with closing(sqlite3.connect(self.db)) as conn:  # its completion metadata names the original Change

@@ -234,6 +234,7 @@ class TestReviewRoute(Route):
         from factonio import trail
 
         with self.store() as home:
+            _start("hid")
             trail.record_transition("start_workstream", workstream="hid", phase="build", why="Read holdout/kestrel.md first", result="spawned")
             _insert(home, "hid", [_build("t_h", 77)])
             _merge("hid", 77)

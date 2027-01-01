@@ -310,9 +310,14 @@ class TestOffer(_Case):
             rr._archive(fx.build)
             rr._delete(fx.build)
 
+        def landed(fx: rr.Fx) -> None:
+            from factonio.repos.specialist_gate import specialist_summary
+            _log("land_change", "merged", change_id="feat", head_sha=fx.head, repo="acme/svc",
+                 specialist_review=specialist_summary(self.unit()["specialist_review"]))
+
         cases: tuple[tuple[str, Any, str], ...] = (
             ("the receipt is unavailable", receipt, "Mechanical Verification receipt"),
-            ("the head landed", lambda fx: _log("land_change", "merged", change_id="feat", head_sha=fx.head), "read-only"),
+            ("the head landed", landed, "read-only"),
             ("the head is queued", lambda fx: _log("land_change", "queued", change_id="feat", head_sha=fx.head), "queued to merge"),
             ("the brief changed", lambda _: _policy(brief="Other."), "full Verify"),
             ("the reviewer's model changed", lambda _: _policy(model=rr.SPECIALISTS[1]["model"]), "full Verify"),
@@ -440,6 +445,10 @@ class TestOffer(_Case):
             act = self.offer()
             self.assertEqual((act["pins"]["change_id"], act["pins"]["round_id"]), (7, fx.round_id))
             _snapshot(fx, "CLOSED")
+            from factonio.ledger import closures
+            action = closures.request(rr.WS, "close_change", "owner", repo="acme/svc", change_id=7)
+            closures.settle(action, dict(workstream=rr.WS, repo_slug="acme/svc", card_id=fx.build, result="abandoned",
+                                         evidence=dict(change_id=7, change_closed=True, repo="acme/svc")))
             self.withheld("closed")
             fx.forge.state = "closed"
             self.refused(self.post(_body(act)), 409, "conflict")

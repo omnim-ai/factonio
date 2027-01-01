@@ -114,7 +114,7 @@ def _parents(ctx: Mapping[str, Any], conn: Any) -> list[str]:
     holds = open_holds(workstream_tasks(conn, ctx["workstream"]))
     if not holds:
         raise CardStateUnknown("the pause hold Card is missing; run resume again", ctx["workstream"])
-    return [*ctx["parents"], holds[0]]
+    return [holds[0]]  # the admission, not a possibly missing Build Card, identifies this round
 
 
 def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,

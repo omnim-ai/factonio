@@ -251,7 +251,8 @@ class TestWhoMayLand(LandCase):
         before = self.moves(w)
         self.assertTrue(j.agent("land")["merged"])
         self.landed_once(w, j, before)
-        self.assertEqual([e for e in ledger.read(j.id) if e.actor == "owner" and "merge" in json.dumps(e.data)], [], "it does not say that the owner did it")
+        self.assertEqual([e for e in ledger.read(j.id) if e.actor == "owner" and e.data["kind"] != "done" and "merge" in json.dumps(e.data)], [],
+                         "it does not say that the owner landed it")
 
     def test_a_terminal_that_may_be_an_agents_asks_too(self) -> None:
         for hosted in PLACES:

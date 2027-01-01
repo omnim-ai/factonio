@@ -64,6 +64,21 @@ def current_board() -> str:
         return "default"
 
 
+def board_slugs() -> list[str]:
+    from hermes_cli.kanban_db_boards import list_boards
+    return [str(meta["slug"]) for meta in list_boards() if meta.get("slug")]
+
+
+def resolve_board(stamp: str) -> str:
+    """Resolve an accepted board identity locally, never treating a missing board as the current one."""
+    if stamp == board_id():
+        return os.path.realpath(resolve_kanban_db_path())
+    for slug in board_slugs():
+        if board_id(slug) == stamp:
+            return os.path.realpath(resolve_kanban_db_path(slug))
+    raise CardStateUnknown("Cannot identify the board that accepted this Workstream.")
+
+
 def board_id(board: Optional[str] = None) -> str:
     """What a record says instead of the path of its board."""
     return hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
@@ -170,6 +185,22 @@ def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
     finally:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
+
+
+def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any], *, strict: bool = False) -> dict[str, list[str]]:
+    """Parent ids of ``task_ids`` from ``task_links`` (else legacy ``task_deps``); ``{}`` when neither is readable.
+    ``strict`` skips only a missing ``task_links`` and raises any other read error: ``{}`` means the read succeeded."""
+    for link_table in ("task_links", "task_deps"):
+        try:
+            parents_by_child: dict[str, list[str]] = {}
+            query = f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})"
+            for edge in chunked_in_query(conn, query, task_ids):
+                parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
+            return parents_by_child
+        except sqlite3.Error as exc:
+            if strict and (link_table == "task_deps" or str(exc) != "no such table: task_links"):
+                raise
+    return {}
 
 
 def table_columns(conn: sqlite3.Connection, table: str, *, strict: bool = False) -> set[str]:

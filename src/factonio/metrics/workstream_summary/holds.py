@@ -262,6 +262,10 @@ def change_lifecycle(unit: Mapping[str, Any], snapshots: Any) -> str:
     demotes it), else ``unknown``."""
     if unit["merged"]:
         return "merged"
+    # The forge can make an offer read-only before Factonio has a receipt. That
+    # display is not proof of delivery for Work or Done, which use recorded_state.
+    if unit.get("recorded_state") in ("closed", "merged"):
+        return str(unit["recorded_state"])
     if unit["kind"] == "local" or (unit["kind"] == "pr" and _unit_forge(unit["cards"]) == "local"):
         return "open"
     if unit["kind"] != "pr" or unit["number"] is None:

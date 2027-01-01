@@ -421,7 +421,7 @@ class TestCurrentTerms(RepairCase):
                 else:
                     self.assertEqual((self.cards(j), branches(w)), (before, tips))
 
-    def test_a_new_review_or_assessment_ends_the_old_answer(self) -> None:
+    def test_a_new_review_but_not_a_rewritten_card_ends_the_old_answer(self) -> None:
         for change in ("round", "assessment", "recommendation", "inventory", "target", "build run", "archived and reviewed again"):
             with self.subTest(change=change):
                 w, j = self.at_limit()
@@ -434,7 +434,8 @@ class TestCurrentTerms(RepairCase):
                     self.assertTrue(j.verify(force_rerun=True)["ok"])
                     self.assertEqual(len(j.cards("verify:code")), 3)
                 elif change == "assessment":
-                    _complete(assess, report(assess))
+                    from tests.test_v2_retry_limit import _later_run
+                    _later_run(assess, report(assess))
                 elif change == "recommendation":
                     correct(assess, recommendation="Read it from a file instead.")
                 elif change == "inventory":
@@ -447,7 +448,7 @@ class TestCurrentTerms(RepairCase):
                 with w.messages() as told:
                     w.tick()
                     w.tick()
-                if change in ("target", "build run"):
+                if change in ("target", "build run", "assessment", "recommendation", "inventory"):
                     self.new_build(j, before)
                     self.assertEqual(sum("is continuing" in m["content"] for m in told), 1)
                     before, tips = self.cards(j), branches(w)
@@ -457,20 +458,18 @@ class TestCurrentTerms(RepairCase):
                 self.assertFalse(manual(j).get("ok"))
                 self.assertEqual((self.cards(j), branches(w)), (before, tips))
 
-    def test_changed_evidence_during_confirmation_needs_a_fresh_answer(self) -> None:
+    def test_a_changed_run_during_confirmation_cannot_replace_the_recorded_recommendation(self) -> None:
         w, j = self.at_limit()
         before = self.cards(j)
         pins = w.offers(j.id, "limit")[MORE].action["pins"]
-        done = w.owner_types("decide", pins["question"], "--option", pins["option"],
+        done = w.owner_types("decide", pins["question"], "--option", pins["option"], "--note", NOTE,
                              meanwhile=lambda: correct(j.last("assess").id, recommendation="Read the value instead."))
-        self.assertNotEqual(done["exit"], 0)
+        self.assertEqual(done["exit"], 0)
         w.tick()
-        self.assertEqual(self.cards(j), before)
-        [question] = w.owner("questions")["questions"]
-        self.assertNotEqual(question["question_id"], pins["question"])
-        self.assertIn("Read the value instead.", question["why"])
-        self.answer(j)
-        self.new_build(j, before)
+        self.assertEqual(w.owner("questions")["questions"], [])
+        card = self.new_build(j, before)
+        self.assertNotIn("Read the value instead.", card.body)
+        self.assertIn("Set it to 2.", card.body)
 
     def test_unreadable_plan_holds_both_callers_until_it_can_be_read(self) -> None:
         w, j = self.at_limit("feature")

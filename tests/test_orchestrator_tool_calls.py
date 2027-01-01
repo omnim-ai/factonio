@@ -203,7 +203,6 @@ class Task:
 
 
 _ONE_CARD = {"cards": 1, "trail": 1}
-_FIRST_BUILD = {"cards": 1, "trail": 2}  # a Workstream's first Card on a board also records that board
 TASKS = (
     Task("start-complete", "board", "Start a Workstream", START, {"repository": REPO, "goal": GOAL},
          {"repo": REPO, "request": GOAL}, _ONE_CARD),
@@ -218,10 +217,10 @@ TASKS = (
          {"trail": 1, "snapshots": 1}, {"reason": WHY}),
     Task("build-complete", "board", "Spawn a Build Card", BUILD,
          {"repository": REPO, "workstream": WS, "card title": "Page exports", "instructions": BRIEF},
-         {"repo": REPO, "workstream": WS, "title": "Page exports", "body": BRIEF}, _FIRST_BUILD),
+         {"repo": REPO, "workstream": WS, "title": "Page exports", "body": BRIEF}, _ONE_CARD),
     Task("build-only-a-unit", "board", "Spawn a Build Card", BUILD,
          {"repository": REPO, "workstream": WS, "unit": "page-exports"},
-         {"repo": REPO, "workstream": WS, "unit": "page-exports", "title": "Page exports", "body": BRIEF}, _FIRST_BUILD,
+         {"repo": REPO, "workstream": WS, "unit": "page-exports", "title": "Page exports", "body": BRIEF}, _ONE_CARD,
          {"card title": "Page exports", "instructions": BRIEF}),
     Task("gate-single", "forge", "Check the change gate", GATE, {"repository": REPO, "change": 10},
          {"repo": REPO, "change_id": 10}, {"gates": 1, "trail": 0}),

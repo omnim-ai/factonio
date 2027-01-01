@@ -378,7 +378,7 @@ def start_workstream(
                 record_request(workstream, board, card_id=task_id, **accepted)
             return task_id
 
-        accepted = dict(repo=slug, repository=full_repo, mode=canon_mode, title=short_title,
+        accepted = dict(repo=slug, repository=full_repo, mode=canon_mode, title=short_title, session=effective_session_id,
                         request=request.strip(), skip_define=go_direct, issue_number=issue_number, escaped_from=escaped_from)
         replay = False
         if go_direct:

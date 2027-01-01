@@ -1,9 +1,7 @@
-"""Admitting merge-only Builds (Domain Operations): one Card on the Change's existing Unit, its durable admission row, and
-past the cap the owner's one-use grant. The rules are `verification.merge_only`'s.
+"""One merge-only Build on the Change's existing Unit, with a one-use owner grant past the cap.
 
-Everything mutable is read under the locks a Build admission takes. The Card and its admission commit together, and the
-admission is appended only if the Change's admissions are still the ones that were judged, checked inside the Decision
-Trail's own write transaction: that serializes callers on different boards too.
+Read mutable inputs under the spawn locks. Check the history again when reserving the attempt in the
+ledger so two boards cannot consume the last slot. Only confirmed Card deliveries count toward the cap.
 """
 
 from __future__ import annotations
@@ -30,14 +28,14 @@ from ..repos.git_ops import create_branch_at, drop_branch, merge_base
 from ..repos.merge_freshness import required_rigor
 from ..repos.rebase_core import RebaseRefused, RebaseUnreadable, RebaseRequest
 from ..repos.rebase_provenance import Target, fetch_target, read_target
-from ..trail import log_decision_once, merge_only_rows, merge_only_rows_on, new_decision_id
+from ..ledger.merges import merge_history
 from .. import ledger
 from ..ledger.questions import Conflict, questions
 from ..verification.findings_ledger import unfinished_verify_cards
 from ..verification.merge_only import (
-    CAP, REASONS, Admission, MergeOnlyMoved, MergeOnlyRefused, MergeOnlyRequest, MergeOnlyUnavailable, admissions,
+    CAP, REASONS, Admission, MergeOnlyMoved, MergeOnlyRefused, MergeOnlyRequest, MergeOnlyUnavailable,
     binding, change_key, grant_problem, integration_problem, key_digest, of_change, open_questions, merge_terms as merge_terms,
-    parse_request, replayed, repo_name, request_terms, standing_question,
+    parse_request, replayed, request_terms, standing_question,
 )
 from .common import (
     completion_contract_for_repo, facade, phase_model_kwargs, require_unit_stamp, unit_line,
@@ -69,7 +67,7 @@ def _repo(spec: str) -> dict[str, Any]:
     if repo is None:
         raise MergeOnlyRefused("the Repository is not registered with Factonio")
     if contains_holdout_reference(repo["repo"]):  # stored redacted, so its admissions could never be counted
-        raise MergeOnlyRefused("the Decision Trail cannot store this Repository's name, so its cap cannot be kept")
+        raise MergeOnlyRefused("the ledger cannot store this Repository's name, so its cap cannot be kept")
     return repo
 
 
@@ -81,6 +79,8 @@ def _card_status(card_id: str, board: Optional[str]) -> Optional[str]:
 def _require_settled(prior: list[Admission], req: MergeOnlyRequest, board: Optional[str]) -> None:
     """No earlier merge-only Build of the Change may still run, and one whose Card is missing may not be replaced."""
     for earlier in prior:
+        if earlier.reported:
+            continue
         status = _card_status(earlier.card_id, board)
         if status is None and earlier.old_head_sha == req.head_sha:
             raise CardStateUnknown(f"merge-only Build {earlier.card_id} was recorded ({earlier.decision_id}) for this head "
@@ -131,23 +131,12 @@ def _eligible(repo: Mapping[str, Any], req: MergeOnlyRequest, board: Optional[st
 
 
 def _question(found: _Eligible, rows: Rows, session: Optional[str]) -> Mapping[str, Any]:
-    """The one owner question for this attempt, recorded now when it was never asked."""
+    """The standing question's terms, or the proposal to pass to decisions.ask once the locks are released."""
     asked = standing_question(rows, found.terms, MERGE_ONLY_REQUEST)
     if asked is not None:
         return asked
-    row_id = new_decision_id()
-
-    def existing(conn: sqlite3.Connection) -> Optional[str]:
-        other = standing_question(merge_only_rows_on(conn), found.terms, MERGE_ONLY_REQUEST)
-        return None if other is None else str(other["id"])
-
-    change = found.terms["change"]
-    row, _ = log_decision_once(
-        MERGE_ONLY_REQUEST, existing=existing, row_id=row_id, actor="orchestrator", phase="build",
-        workstream=found.terms["workstream"], repo_slug=str(found.repo["slug"]), card_id=found.terms["source_card_id"],
-        why=f"{repo_name(change)}#{change['change_id']} already had {found.terms['count_used']} merge-only Builds",
-        evidence={"terms": found.terms, "repository": found.repo["repo"], "session": session}, result="asked")
-    return row
+    return dict(workstream=found.terms["workstream"], repo_slug=found.repo["slug"],
+                evidence=dict(terms=found.terms, repository=found.repo["repo"], session=session))
 
 
 def _grant(found: _Eligible, rows: Rows, session: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -247,31 +236,20 @@ def _evidence(found: _Eligible, req: MergeOnlyRequest, floor: str, branch: str, 
         **(found.approved.evidence if found.approved else {})}
 
 
-def _record(found: _Eligible, req: MergeOnlyRequest, card_id: str, row_id: str, evidence: Mapping[str, Any]) -> None:
-    """Append the admission unless the Change's history moved, or its key was used, since it was judged."""
-    known = [a.decision_id for a in found.prior]
-
-    def unchanged(conn: sqlite3.Connection) -> Optional[str]:
-        every = admissions(merge_only_rows_on(conn))
-        now = [a.decision_id for a in of_change(every, found.terms["change"])]
-        if now == [*known, row_id]:  # this append's own row, when its commit is retried
-            return row_id
-        if now != known or any(a.key_digest == evidence["key_digest"] for a in every):
-            raise MergeOnlyRefused("another merge-only request was admitted meanwhile; no Build Card was created. "
-                                   "Send the request again")
-        return None
-
-    log_decision_once("spawn_build", existing=unchanged, row_id=row_id, actor="orchestrator", phase="build",
-                      workstream=req.workstream, repo_slug=str(found.repo["slug"]), card_id=card_id,
-                      why=f"Merge-only Build {evidence['count_used']} of {req.repo}#{req.change_id}: {req.reason}",
-                      evidence=evidence, result="spawned")
+def _unchanged(found: _Eligible, req: MergeOnlyRequest) -> None:
+    """Inside the reservation transaction: compare the judged history and delivery key across boards."""
+    key = key_digest(req.idempotency_key)
+    rows = _rows(req.workstream, repo=found.repo["repo"], change_id=req.change_id, key=key)
+    every = _admissions(rows, req.workstream)
+    now = of_change(every, found.terms["change"])
+    if now != found.prior or any(a.key_digest == key for a in every):
+        raise MergeOnlyRefused("another merge-only request was admitted meanwhile; no Build Card was created. "
+                               "Send the request again")
 
 
-def _recorded(row_id: str) -> bool:
-    try:
-        return any(r["id"] == row_id for r in merge_only_rows())
-    except _READ_ERRORS:
-        return True  # unknown: treated as recorded, so nothing is undone or retried
+def _attempt_id(stream: str, branch: str) -> str | None:
+    rows = merge_history([ledger.read(stream)])
+    return next((r["id"] for r in rows if r["evidence"].get("worktree_branch") == branch), None)
 
 
 def _create(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], session_id: Optional[str],
@@ -285,7 +263,7 @@ def _create(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], sessi
     contract, body = completion_contract_for_repo(dict(repo)), _body(found, req, board, policy)
     require_unit_stamp(body, unit, "Generated Build card body")
     floor = required_rigor(repo, req.change_id, req.workstream, unit, resolve_rigor(repo_slug=slug), found.prior)
-    branch, row_id = f"{project}/merge-{uuid.uuid4().hex[:8]}", new_decision_id()
+    branch = f"{project}/merge-{uuid.uuid4().hex[:8]}"
     evidence = _evidence(found, req, floor, branch, policy, contract, grant)
     session = resolve_calling_session_id(session_id)
     try:
@@ -306,19 +284,23 @@ def _create(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], sessi
                     model_override=model["model_override"], provider_override=model["provider_override"],
                     reasoning_effort=model["reasoning_effort"], session_id=session, board=board,
                     completion_contract=contract, branch_name=branch)
-                _record(found, req, card_id, row_id, evidence)
                 return card_id
 
-            facts = dict(repo=repo["repo"], slug=slug, forge=repo.get("forge"), host=repo.get("host"),
-                         kind="merge_only", decision_id=grant[1], charge=0, worktree_branch=branch, head_branch=found.target.branch,
-                         reason="merge_only", base=found.target.base_branch, mandatory=[], change_id=req.change_id)
-            card_id = deliver(conn, req.workstream, unit, board, facts, create)
+            facts: dict[str, Any] = dict(evidence, repo=repo["repo"], slug=slug, forge=repo.get("forge"), host=repo.get("host"),
+                         kind="merge_only", reason="merge_only", merge_reason=req.reason, decision_id=grant[1],
+                         charge=0, worktree_branch=branch, head_branch=found.target.branch,
+                         base=found.target.base_branch, mandatory=[], change_id=req.change_id,
+                         design_key=found.approved.design.name if found.approved and found.approved.design else None)
+            card_id = deliver(conn, req.workstream, unit, board, facts, create, check=lambda: _unchanged(found, req))
+            row_id = _attempt_id(req.workstream, branch)
+            if not row_id:
+                raise ledger.LedgerUnavailable("Cannot confirm the merge-only Build.")
             subscribed = facade().auto_subscribe_task(conn, card_id, session_id=session)
     except BaseException as exc:
-        if not _recorded(row_id):
+        if not _attempt_id(req.workstream, branch):
             drop_branch(found.target.cwd, branch)
             raise
-        raise CardStateUnknown(f"the merge-only Build was recorded ({row_id}) but its Card could not be confirmed; send "
+        raise CardStateUnknown("The merge-only Build was requested but its Card could not be confirmed; send "
                                "the same request to check it", req.workstream) from exc
     return card_id, row_id, evidence, {"model": model["resolved"], "subscribed": subscribed}
 
@@ -340,10 +322,11 @@ def _replay(req: MergeOnlyRequest, repo: Mapping[str, Any], board: Optional[str]
         if taken is not None:
             raise MergeOnlyRefused(f"idempotency_key belongs to Card {taken}, which is not this merge-only Build")
         return None
-    if _card_status(prior.card_id, board) is None:
-        raise CardStateUnknown(f"merge-only Build {prior.card_id} is recorded ({prior.decision_id}) but its Card is not on "
-                               "the board; it is not replaced", req.workstream)
-    admit_replay(repo, req.workstream, board, prior.card_id)
+    if not prior.reported:
+        if _card_status(prior.card_id, board) is None:
+            raise CardStateUnknown(f"merge-only Build {prior.card_id} is recorded ({prior.decision_id}) but its Card is not on "
+                                   "the board; it is not replaced", req.workstream)
+        admit_replay(repo, req.workstream, board, prior.card_id)
     return _result(req, repo, card_id=prior.card_id, decision_id=prior.decision_id, unit=prior.unit, count=prior.ordinal,
                    head_branch=prior.head_branch, replay=True)
 
@@ -352,7 +335,7 @@ def _spawn(req: MergeOnlyRequest, board: Optional[str], session_id: Optional[str
     repo = _repo(req.repo)
     with state_unknown_boundary(req.workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock():
         preflight_card_creation(req.workstream, board)
-        rows = _rows(req.workstream)
+        rows = _rows(req.workstream, repo=repo["repo"], change_id=req.change_id, key=key_digest(req.idempotency_key))
         original = _replay(req, repo, board, rows)
         if original is not None:
             return original
@@ -387,7 +370,7 @@ def spawn_merge_only(args: Mapping[str, Any], *, session_id: Optional[str] = Non
 def limit_facts(row: Mapping[str, Any]) -> dict[str, Any]:
     terms = row["evidence"]["terms"]
     return dict(slug=row["repo_slug"], repository=row["evidence"]["repository"], unit=terms["unit"],
-                card_id=terms["source_card_id"], request_id=row["id"], terms=terms)
+                card_id=terms["source_card_id"], terms=terms)
 
 
 def current_limit(facts: dict[str, Any], *, local: bool) -> bool:
@@ -396,13 +379,14 @@ def current_limit(facts: dict[str, Any], *, local: bool) -> bool:
                            change_id=terms["change"]["change_id"], card_id=terms["source_card_id"],
                            head_sha=terms["old_head_sha"], base_sha=terms["target_base_sha"], reason=terms["reason"])
     try:
-        rows = _rows(req.workstream)
+        rows = _rows(req.workstream, repo=facts["repository"], change_id=req.change_id)
         if not any(limit_facts(row) == facts for row in open_questions(rows)):
             return False
         if local:
             return True
         with kanban_spawn_lock(resolve_kanban_db_path(None)), plan_approval_lock():
-            live = _eligible(_repo(req.repo), req, None, _rows(req.workstream))
+            rows = _rows(req.workstream, repo=facts["repository"], change_id=req.change_id)
+            live = _eligible(_repo(req.repo), req, None, rows)
             return live.terms == terms and live.repo["repo"] == facts["repository"]
     except MergeOnlyMoved:
         return False

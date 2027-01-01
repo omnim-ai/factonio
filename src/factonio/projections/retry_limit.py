@@ -25,8 +25,8 @@ from ..verification.findings_ledger import (
 from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
-    assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, decided_assessment, decision_effect,
-    governing_decision, ledger_open_code_ids, newest_build_rejected, parse_amendment_stamp,
+    assessment_stamps, bound_amendments, bound_decision, can_assess, decision_effect,
+    newest_build_rejected, parse_amendment_stamp,
     retry_allowance, retry_choice_failures,
 )
 from ..verification.rounds import board_order
@@ -117,6 +117,9 @@ def _block(ctx: _Ctx, row: Optional[Card]) -> Optional[str]:
 def _current_card(ctx: _Ctx, unit: Optional[str], newest_build: Card) -> Optional[Card]:
     """The non-archived assessment Card of the current limit (its idempotency key on the newest Build; newest in board
     order) when it is an assessment Card stamped for exactly this Repository, Workstream and Unit, else ``None``."""
+    for result in reversed(ctx.inp.tasks):
+        if result.get("kind") == "assessment" and result["unit"] == unit and result["builds"][-1] == newest_build["id"]:
+            return result
     key = assessment_idempotency_key(ctx.workstream, unit, str(newest_build["id"]))
     hits = board_order([t for t in ctx.inp.tasks if ctx.inp.keys.get(str(t.get("id"))) == key
                         and _status(t) != "archived"])
@@ -130,6 +133,8 @@ def _current_card(ctx: _Ctx, unit: Optional[str], newest_build: Card) -> Optiona
 
 def _after_round(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> Optional[int]:
     """The round of the Build the assessment Card was created for (its idempotency key), never today's round."""
+    if card.get("kind") == "assessment":
+        return len(card["builds"])
     key = ctx.inp.keys.get(str(card.get("id"))) or ""
     build_id = key.rsplit(":", 1)[-1] if key.startswith("retry-assessment:") else None
     return next((n for n, b in enumerate(builds, start=1) if str(b["id"]) == build_id), None)
@@ -145,8 +150,10 @@ def assessments_after(inp: Optional[RetryInputs]) -> dict[str, list[tuple[str, s
     for card in board_order([t for t in inp.tasks if classify_phase_from_card(t) == ASSESS_PHASE and _status(t) != "archived"]):
         cid = str(card.get("id"))
         key, status = inp.keys.get(cid) or "", card_stage(card)
-        if status == "pass" and assessment_handoff_failures(assessment_metadata(inp.runs.get(cid)),
-                                                            ledger_open_code_ids(card.get("body"))):
+        if card.get("kind") == "assessment":
+            out.setdefault(card["builds"][-1], []).append((cid, status))
+            continue
+        if status == "pass":
             status = "warn"
         if key.startswith("retry-assessment:"):
             out.setdefault(key.rsplit(":", 1)[-1], []).append((cid, status))
@@ -190,18 +197,10 @@ def _problem(meta: Mapping[str, Any]) -> str:
     return f"The Retry assessment finished without a usable result because {reason}; no choice can be recorded until it is corrected."
 
 
-def _outcome_metadata(ctx: _Ctx, card: Card, unit: Optional[str]) -> dict[str, Any]:
-    """The `assessment_metadata` that governs assessment ``card``: until the owner decides on it its newest run's, then the
-    one that decision was made on (`decided_assessment`), never a later run's (``{}`` once that run is gone)."""
-    decision = governing_decision(ctx.inp.decisions or (), unit, card_id=card["id"])
-    return assessment_metadata(ctx.inp.runs.get(str(card["id"]))) if decision is None else decided_assessment(decision, ctx.inp.runs)
-
-
 def _result(ctx: _Ctx, card: Card, unit: Optional[str], builds: Sequence[Card]) -> _Result:
-    """The assessment Card's `RetryAssessmentV2`: outcome, why, recommendation and inventory only from a valid
-    handoff (`assessment_handoff_failures`), the inventory only when complete (`retry_choice_failures`)."""
-    meta = _outcome_metadata(ctx, card, unit)
-    ids = ledger_open_code_ids(card.get("body"))
+    """Show only a recorded outcome and only a complete inventory."""
+    meta = card["result"] if card.get("kind") == "assessment" else {}
+    ids = card.get("open_ids", [])
     usable = not assessment_handoff_failures(meta, ids)
     full = list(meta["inventory"]) if not retry_choice_failures(meta, ids, "complete_fix") else []
     inventory, cut = _inventory(full, ctx.roots)

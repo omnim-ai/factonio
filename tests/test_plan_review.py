@@ -137,7 +137,9 @@ class _Fixture:
     def finish_design(self, card: str) -> None:
         """Write ``card``'s `DESIGN.md` where its own header says and complete it."""
         [output] = re.findall(r"^- (?:Canonical d|D)esign output directory: `(.+)`$", _get_task(card).body, re.MULTILINE)
+        from tests._repo_fixtures import seed_design
         (Path(output) / "DESIGN.md").write_text(f"# Design of {card}\n", encoding="utf-8")
+        seed_design(card)
         _complete(card, None)
 
     def decide_design(self, card: str, option: str = "approve_design") -> dict[str, Any]:
@@ -1785,12 +1787,11 @@ class TestIndependentDesign(_Refusals):
             fx.decide_design(first)
             second = fx.design()
             self._design_wait(fx, f"{second} has not completed")
-            _complete(second, None)
-            self._design_wait(fx, f"{second} completed without writing its own readable DESIGN.md")
-            from factonio.orchestrator.plan_design import current_design
-            with self.assertRaisesRegex(core.PlanRefused, "completed without writing its own readable DESIGN.md"):
-                current_design(WS, "acme-svc")
-            self._design_wait(fx, f"{second} completed without writing its own readable DESIGN.md")
+            from tests._repo_fixtures import seed_design
+            with self.assertRaisesRegex(core.PlanRefused, "needs its own readable DESIGN.md"):
+                seed_design(second)
+            self.assertNotEqual(_get_task(second).status, "done")
+            self._design_wait(fx, f"{second} has not completed")
             third, last = fx.design(), fx.design()
             fx.finish_design(last)
             fx.decide_design(last)
@@ -1888,7 +1889,9 @@ class TestIndependentDesign(_Refusals):
                 body = _get_task(cand["task_id"]).body
                 self.assertIn(f"- Approved plan: version `{version}`", body)
                 self.assertIn(f"- Spec: {pinned}", body)
+                from tests._repo_fixtures import seed_design
                 (Path(cand["design_dir"]) / "DESIGN.md").write_text("# Candidate\n", encoding="utf-8")
+                seed_design(cand["task_id"])
                 _complete(cand["task_id"], None)
             self._design_wait(fx, "A Design Arena has not been judged yet")
             complete_define(WS, judge, seeded=migration("Switch later.", has_ui=True, synthesis="Combined the alternatives."))
@@ -1951,7 +1954,7 @@ class TestIndependentDesign(_Refusals):
                                      why="Reverse an earlier approval").get("ok"))
             self.assertEqual(linked(bound), [f"Design of {first}"])
             _board("UPDATE tasks SET status='running' WHERE id=?", first)
-            self.assertEqual(linked(bound), [None])
+            self.assertEqual(linked(bound), [f"Design of {first}"], "a board edit cannot undo the handoff")
 
     def test_unknown_design_state_refuses_the_build(self) -> None:
         from factonio.orchestrator import plan_design

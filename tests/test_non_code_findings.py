@@ -610,10 +610,9 @@ class TestFindingRetryBinding(FindingRetryCase):
             cards = self.verify(self.build())
             self.reviewed(cards, code=[CODE])
             before = self.state()
-            with mock.patch("factonio.orchestrator.finding_retry.query_decisions_in_append_order",
-                            side_effect=OSError("gone")):
+            with mock.patch("factonio.ledger.moves.moves", side_effect=OSError("gone")):
                 out = self.retry(f"{cards['code']}#1")
-            self.assert_refused(out, "trail.db is unreadable", before)
+            self.assert_refused(out, "the ledger is unreadable", before)
 
     def test_finding_retry_binding_a_stacked_change_keeps_its_recorded_base(self):
         with self.factory():
@@ -936,18 +935,26 @@ class TestSelectedRetryBase(unittest.TestCase):
                 self.assertIn("`acme/svc#7` is already open against `main`", case.assert_built(retry, finding))
 
     def reviewed_change(self, case: FindingRetryCase, row: Any = None, **build: Any) -> tuple[str, str]:
-        """``(Build Card id, selectable finding id)`` of a Change built and reviewed while the default was `main`, its
-        ``spawn_build`` row recorded with the fields of ``row`` instead (an older or damaged Trail, whose round names no
-        base either)."""
+        """A reviewed Change. Vary the attempt's base, or add an unrelated Trail row that cannot decide it."""
+        from factonio.ledger.builds import admit
         from factonio.trail import record_transition
 
-        changed = row or {}
+        def start(events: Any, **kw: Any) -> Any:
+            if row and "base_branch" in row.get("evidence", {}):
+                kw["facts"] = dict(kw["facts"], base=row["evidence"]["base_branch"])
+            return admit(events, **kw)
 
-        def write(decision: str, **kw: Any) -> Any:
-            return record_transition(decision, **{**kw, **changed, "evidence": {**kw["evidence"], **changed.get("evidence", {})}})
+        from tests._repeat_fixtures import _complete as handoff
 
-        with mock.patch("factonio.orchestrator.build.record_transition", side_effect=write):
+        def complete(card_id: str, data: dict[str, Any]) -> None:
+            handoff(card_id, dict(data, base_branch=case.live_base))
+
+        with mock.patch("factonio.orchestrator.build_delivery.admit", side_effect=start), \
+                mock.patch(__name__ + "._complete", side_effect=complete):
             build_id = case.build(**build)
+        if row:
+            record_transition("spawn_build", **{**dict(workstream=WS, repo_slug=REPO, card_id=build_id,
+                              phase="build", why="x", result="spawned", evidence={}), **row})
         with mock.patch("factonio.orchestrator.verify_identity.REVIEWED_BASE", "unknown") if row else contextlib.nullcontext():
             cards = case.verify(build_id)
         case.reviewed(cards, code=[CODE])
@@ -1070,12 +1077,12 @@ class TestSelectedRetryBase(unittest.TestCase):
                 self.assertNotIn("feat/parent", body)
 
     def test_a_restack_after_the_review_never_leaves_the_retry_on_the_old_parent(self):
-        from factonio.repos.restack import _record_restack
+        from tests._repo_fixtures import seed_move
 
         case = self.case()
         with case.factory(), self.forge("main", OTHER_HEAD):
             _, finding = self.reviewed_change(case, base_branch="feat/parent", stack_parent_change_id=5)
-            _record_restack({"ok": True, "pr_number": 7, "old_head_sha": HEAD, "new_head_sha": OTHER_HEAD, "retargeted": True,
+            seed_move({"ok": True, "pr_number": 7, "old_head_sha": HEAD, "new_head_sha": OTHER_HEAD, "retargeted": True,
                              "old_base_branch": "feat/parent", "target_base": "main", "verdict_continuous": True},
                             repo_slug="acme-svc", workstream=None, card_id=None, actor=None)
             self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
@@ -1148,7 +1155,7 @@ class TestSelectedRetryBase(unittest.TestCase):
         with self.restacked(case, "feat/parent", timeout=True) as (finding, head, row):
             ev = row["evidence"]
             self.assertEqual((row["result"], ev["old_base_branch"], ev["target_base"], ev["retargeted"], ev["pushed"]),
-                             ("error", "feat/parent", "main", False, True))
+                             ("pending", "feat/parent", "main", False, True))
             with self.forge("main", ev["new_head_sha"]) as read:
                 self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
                 read.assert_called_once()
@@ -1161,7 +1168,6 @@ class TestSelectedRetryBase(unittest.TestCase):
             read.assert_not_called()
 
     def test_every_base_decision_naming_another_base_asks_the_forge_however_it_ended(self):
-        from factonio.trail import record_transition
         from factonio.verification.review_correction import BASE_DECISIONS
 
         change = {"pr_number": 7, "change_id": 7}
@@ -1176,18 +1182,29 @@ class TestSelectedRetryBase(unittest.TestCase):
         case = self.case()
         for decision in BASE_DECISIONS:
             with self.subTest(decision), case.factory():
-                build, finding = self.reviewed_change(case)
-                own = {"workstream": WS, "card_id": build} if decision == "spawn_build" else {"workstream": "another-stream"}
+                variant = {"evidence": {"base_branch": "release"}} if decision == "spawn_build" else None
+                build, finding = self.reviewed_change(case, variant)
+                own = {"workstream": "another-stream"}
                 evidence = {"unit": "u1", "head_sha": OTHER_HEAD, **shapes.get(decision, {**change, "base_branch": "release"})}
-                if decision == "publish_change":
+                if decision in ("restack_change", "rebase_change"):
+                    from tests._repo_fixtures import seed_move
+                    row = seed_move(dict(evidence, ok=False), repo_slug="acme-svc", kind=decision.removesuffix("_change"), **own)
+                elif decision == "merge_only_request":
+                    from factonio import ledger
+                    facts = dict(evidence, slug="acme-svc", card_id=build, repository=REPO)
+                    request = ledger.New("decision.asked", "orchestrator", dict(kind="merge_only", facts=facts,
+                                         question="Another Build?", why="At cap", options=[], recommended="decline",
+                                         blocks=REPO, digest="d" * 64, session="", repo="acme-svc"))
+                    row = ledger.append(own["workstream"], lambda _, event=request: [event])[0].id
+                elif decision == "publish_change":
                     from tests._publication import publication
                     row = publication(repo_slug="acme-svc", evidence=evidence, result="error", **own)
                 elif decision == "land_change":
                     from tests._landing import landing
                     row = landing(repo_slug="acme-svc", evidence=evidence, result="refused", **own)
                 else:
-                    row = record_transition(decision, repo_slug="acme-svc", phase="gate", why="x", result="failed",
-                                            evidence=evidence, **own)
+                    from factonio import ledger
+                    row = next(e.id for e in ledger.read(WS) if e.type == "attempt.started" and e.data["base"] == "release")
                 self.assertIsNotNone(row)
                 with self.forge():
                     self.assert_unspent(case, "did not confirm one at the reviewed head", finding)

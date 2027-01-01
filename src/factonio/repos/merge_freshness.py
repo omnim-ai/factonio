@@ -9,7 +9,7 @@ from typing import Any, Mapping, Optional
 from ..config.config import get_repo
 from .. import ledger
 from ..ledger.builds import UnitBuilds, builds
-from ..trail.reserved_rows import decision_seq, merge_only_rows
+from ..ledger.merges import merge_history
 from ..verification.merge_only import Admission, FreshVerify, admissions, change_key, of_change, rigor_floor
 from ..verification.rounds import ReviewTarget, RoundSubject, RoundTarget, governing_round, subject_rounds
 from .forge import repo_identity
@@ -29,17 +29,19 @@ def required_rigor(entry: Mapping[str, Any], change_id: int, workstream: str, un
     return rigor_floor(configured, last, [a for a in earlier if (a.workstream, a.unit) == (workstream, unit)])
 
 
-def stale_for_reuse(target: ReviewTarget, round_id: str) -> bool:
+def stale_for_reuse(target: ReviewTarget, round_seq: int) -> bool:
     """An active review cannot be reused across a later merge-only admission."""
     if target.change is None:
         return False
-    merged = of_change(admissions(merge_only_rows()), change_key(target.repository, target.change))
-    return bool(merged) and (decision_seq(round_id) or 0) < merged[-1].seq
+    change = change_key(target.repository, target.change)
+    rows = merge_history(repo=change["repo"], change_id=target.change)
+    merged = of_change(admissions(rows), change)
+    return bool(merged) and round_seq < merged[-1].seq
 
 
 def _owed(full_repo: str, change_id: int) -> tuple[Optional[Admission], Mapping[str, Any]]:
     """The newest merge-only admission of the Change (``None``: none) and its registered Repository."""
-    found = admissions(merge_only_rows())
+    found = admissions(merge_history(repo=full_repo, change_id=change_id))
     if not any(a.change["change_id"] == change_id and a.change["repo"] == full_repo.lower() for a in found):
         return None, {}
     entry = get_repo(full_repo)
@@ -53,7 +55,7 @@ def owes_fresh_verify(full_repo: str, change_id: int) -> bool:
     """Whether this Change ever had a merge-only Build, so only a round of its live head counts; unreadable records say so."""
     try:
         return _owed(full_repo, change_id)[0] is not None
-    except (sqlite3.Error, OSError, ValueError):
+    except (ledger.LedgerUnavailable, sqlite3.Error, OSError, ValueError):
         return True
 
 
@@ -67,7 +69,7 @@ def fresh_verify_facts(full_repo: str, change_id: int, found: LandingRound) -> O
         row = found.row
         return FreshVerify(
             owed, subject=None if found.subject is None else (found.subject.workstream, found.subject.unit),
-            round_seq=None if row is None else decision_seq(str(row["id"])),
+            round_seq=None if row is None else row["seq"],
             round_evidence={} if row is None else row["evidence"], foreign_only=found.foreign_only,
             merged_heads=frozenset(merged_heads(owed, entry, builds(ledger.read(owed.workstream)).get(owed.unit, UnitBuilds()).attempts)))
     except (ledger.LedgerUnavailable, sqlite3.Error, OSError) as exc:

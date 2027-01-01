@@ -1422,13 +1422,12 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
         with isolated_hermes_home() as home:
             db = _minimal_kanban(home / "kanban.db")
             arenas = [{"arena_id": "ar_1"}]
-            report = home / "root" / "plugin-data" / "factonio" / "runs" / "acme" / "investigation.md"
-            report.parent.mkdir(parents=True)
-            report.write_text("# Root cause\n", encoding="utf-8")
+            from tests._repo_fixtures import seed_mode, seed_report
+            seed_mode("acme", "investigate", "t_define")
+            seed_report("acme", "t_define")
             with mock.patch.object(metrics, "list_repos", return_value={"acme": {"repo": "o/acme", "max_fix_rounds": 4}}), \
                     mock.patch.object(metrics, "resolve_default_max_retries", return_value=2), \
                     mock.patch.object(metrics, "list_arena_summaries", return_value=arenas) as arena, \
-                    mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"mode": "investigate"}}), \
                     mock.patch.object(metrics, "workstream_repos_from_trail", return_value={}), \
                     mock.patch.object(metrics, "merged_prs_from_trail", return_value={"acme": ["m"]}), \
                     mock.patch.object(metrics, "get_root_hermes_home_path", return_value=home / "root"):
@@ -1444,14 +1443,13 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             log.debug.assert_called_once()
 
 
-class TestConfinedReportExists(unittest.TestCase):
-    """`/cards` ``report_exists`` reads only ``<runs>/<safe workstream>/investigation.md`` through pinned no-follow fds."""
+class TestRecordedReportExists(unittest.TestCase):
+    """Only a handoff for this investigation counts, regardless of files or Card text."""
 
     def _exists(self, home: Path, db: Path, body: str = "") -> bool:
         from factonio import metrics
 
-        with mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"mode": "investigate"}}), \
-                mock.patch.object(metrics, "get_root_hermes_home_path", return_value=home / "root"):
+        with mock.patch.object(metrics, "get_root_hermes_home_path", return_value=home / "root"):
             if body:
                 with contextlib.closing(sqlite3.connect(db)) as conn, conn:
                     conn.execute("UPDATE tasks SET body = ?", (body,))
@@ -1459,9 +1457,12 @@ class TestConfinedReportExists(unittest.TestCase):
         self.assertNotIn("report_path", ws)
         return ws["report_exists"]
 
-    def test_only_a_regular_non_empty_file_under_the_run_dir_counts(self):
+    def test_only_the_recorded_report_counts(self):
+        from tests._repo_fixtures import seed_mode, seed_report
+
         with isolated_hermes_home() as home:
             db = _minimal_kanban(home / "kanban.db")
+            seed_mode("acme", "investigate", "t_define")
             real_runs = home / "real-runs"
             run = real_runs / "acme"
             run.mkdir(parents=True)
@@ -1478,7 +1479,7 @@ class TestConfinedReportExists(unittest.TestCase):
             report.write_text("", encoding="utf-8")
             self.assertFalse(self._exists(home, db))
             report.write_text("# Root cause\n", encoding="utf-8")
-            self.assertTrue(self._exists(home, db))
+            self.assertFalse(self._exists(home, db), "a file alone is not a handoff")
             report.unlink()
             report.symlink_to(outside)
             self.assertFalse(self._exists(home, db))
@@ -1493,6 +1494,13 @@ class TestConfinedReportExists(unittest.TestCase):
             (home / "moved" / "investigation.md").write_text("# Root cause\n", encoding="utf-8")
             run.symlink_to(home / "moved", target_is_directory=True)
             self.assertFalse(self._exists(home, db))
+            with self.assertRaisesRegex(ValueError, "not assigned"):
+                seed_report("acme", "t_other")
+            self.assertFalse(self._exists(home, db))
+            seed_report("acme", "t_define")
+            self.assertTrue(self._exists(home, db))
+            run.unlink()
+            self.assertTrue(self._exists(home, db, "edited after handoff"))
             if fds is not None:
                 self.assertEqual(len(os.listdir("/proc/self/fd")), fds)
 

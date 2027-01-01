@@ -223,7 +223,10 @@ def _current(stream: str, *, local: bool, retired: dict[tuple[str, str], str]) -
     events = ledger.read(stream)
     rows = [*publication_rows([events], complete=True), *landing_rows([events], complete=True)]
     groups = build_records(events)
-    stamps = {t["id"]: assessment_stamps(t["body"]) for t in tasks if classify_phase_from_card(t) in ("build", "assess")}
+    from ..ledger.observations import observations
+    assessments = observations(events, "assessment")
+    stamps = {t["id"]: assessment_stamps(t["body"]) for t in tasks if t["status"] in ("todo", "ready", "running", "blocked", "triage")
+              and classify_phase_from_card(t) == "assess"}
     found = []
     for unit, history in recorded_reviews(events).items():
         recorded = history[-1]
@@ -248,10 +251,17 @@ def _current(stream: str, *, local: bool, retired: dict[tuple[str, str], str]) -
         for review in reviews:
             if not review or not _live(review, repo, local=local):
                 continue
-            successor = _successor(review, ids, order, builds)
-            if review["scope"] == "built_in" and unit in groups:
+            if review["scope"] == "specialist":
+                successor = _successor(review, ids, order, builds)
+            else:
+                from ..verification.retry_assessment import previous_builds
+                successor = next((t["id"] for t in reversed(tasks) if t["id"] in builds
+                                  and previous_builds(t["body"])[-1:] == [ev["parent"]]), None)
+            if unit in groups:
                 successor = next((a.card_id for a in reversed(groups[unit].attempts)
-                                  if a.start.seq > recorded.opened.seq), successor)
+                                  if a.start.seq > recorded.opened.seq and a.start.data["repo"] == repository), successor)
+            successor = next((e.data["card_id"] for e in reversed(assessments) if e.seq > recorded.opened.seq
+                              and (e.data["repository"], e.data["unit"]) == (repository, unit)), successor)
             if successor:
                 retired[row["id"], review["scope"]] = successor
             found.append(review)

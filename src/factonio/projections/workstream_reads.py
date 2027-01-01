@@ -13,10 +13,9 @@ from typing import Any, Optional, Sequence
 
 from .. import trail
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, chunked_in_query, query_workstreams_cards, table_columns,
+    KANBAN_WORKSTREAM_COLUMN, chunked_in_query, load_card_parents, query_workstreams_cards, table_columns,
 )
 from ..foundation.validators import FULL_SHA_RE
-from ..metrics.cards import load_card_parents
 from ..verification.merge_only import repair_cards
 from .. import ledger
 from ..verification.retry_charges import RetryRecords

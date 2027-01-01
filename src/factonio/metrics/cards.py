@@ -27,15 +27,15 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
     chunked_in_query,
+    load_card_parents,
     load_runs_by_task,
     open_kanban_ro,
     query_workstream_cards,
     query_workstreams_cards,
     read_snapshot,
 )
-from ..ledger.changes import CHANGE_EVENTS, deliveries
-from ..ledger.landings import Delivery
-from ..trail import merge_live_gates, workstream_closure_marks_from_trail
+from ..ledger.changes import CHANGE_EVENTS, Delivery, deliveries
+from ..trail import merge_live_gates, workstream_closure_marks as closure_marks
 from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 from ..foundation.validators import is_full_sha
 from ..verification.panel_parts.stamps import card_header_block
@@ -50,9 +50,9 @@ from ..verification.panel import (
     text_or_none,
 )
 from ..verification.retry_charges import RetryRecords, unit_retries
-from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, PLUGIN_ID, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
+from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
 from .card_memo import (CardMemo, decode_run_metadata, decoded_metadata, header_once, known_cards, remember_cards,
-                        header_stamps, pr_runs, target_run, targets_once, with_units, workstream_mode_once)
+                        header_stamps, pr_runs, target_run, targets_once, with_units)
 from .card_summaries import WorkstreamKeys, enrich_with_summaries, latest_run_starts
 from .workstream_summary import (
     barrier_str,
@@ -72,7 +72,6 @@ from .card_repos import (
     WorkstreamSnapshot,
     change_gate_targets,
     collect_card_prs_by_workstream,
-    investigation_report_exists,
     lent_trail_conn,
     open_gate_targets as open_gate_targets,
     promote_published_cards as promote_published_cards,
@@ -87,7 +86,6 @@ from .card_scope import (
     arena_summaries,
     empty_counts,
     held_workstream_keys,
-    load_card_parents as load_card_parents,
     scope_running_count as scope_running_count,
     scope_workstream_ids as scope_workstream_ids,
     session_scope,
@@ -303,24 +301,12 @@ def _unit_projection(
     }
 
 
-def _workstream_card_mode(snapshot: WorkstreamSnapshot, page_mode: Optional[Mapping[str, Any]],
-                          memo: Optional[CardMemo] = None) -> Mapping[str, Any]:
-    """Card-stamped ``{mode, report_path}`` from every live card of the full workstream snapshot (never the
-    ``limit`` page); only an unreadable snapshot falls back to the displayed page's stamp."""
-    if snapshot is None:
-        return page_mode or {}
-    rows, runs = snapshot
-    live_newest_first = [r for r in reversed(rows) if r.get("status") != "archived"]
-    return next(iter(_stamp_card_modes(live_newest_first, runs, memo).values()), {})
-
-
 GateTargets = dict[str, list[dict[str, Any]]]
 ClosureInputs = dict[str, dict[str, Any]]
 
 
 def _resolve_workstreams(
     workstream_ids: list[str],
-    card_modes: Mapping[str, dict[str, Any]],
     records: RetryRecords,
     *,
     trail_db: Optional[Path] = None,
@@ -357,8 +343,6 @@ def _resolve_workstreams(
         with closing(conn) if conn is not None else nullcontext():
             snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
     lent = lent_trail_conn(trail_conn)
-    trail_modes = _facade().workstream_modes_from_trail(workstream_ids, db_path=trail_db, **lent)
-    runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
     registry, default_max = registry_snapshot() if workstream_ids else ({}, None)
     repos = registry if registry is not None else {}
     trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db, **lent)
@@ -374,21 +358,24 @@ def _resolve_workstreams(
         histories = ledger.histories((*CHANGE_EVENTS, "observation.recorded")) if workstream_ids else {}
     gates = _facade().check_summaries(workstream_ids, histories=histories, db_path=trail_db, **lent)
     governing = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db, **lent)
-    marks = workstream_closure_marks_from_trail(workstream_ids, db_path=trail_db, **lent)
     live = _facade().read_live_check_progress(workstream_ids) if live_checks is None else live_checks
     delivered = deliveries(histories, workstream_ids)
+    marks = closure_marks(workstream_ids, histories)
     page_by_workstream: dict[Any, list[Mapping[str, Any]]] = {}
     for c in cards:
         page_by_workstream.setdefault(c.get("workstream"), []).append(c)
+    from ..ledger.observations import investigation, report_inputs
+    from ..ledger.plans import governing_plan
     out: dict[str, dict[str, Any]] = {}
     for workstream in workstream_ids:
         snapshot = snapshots.get(workstream)
-        card = _workstream_card_mode(snapshot, card_modes.get(workstream), memo)
-        mode = (trail_modes.get(workstream) or {}).get("mode") or card.get("mode")
-        entry: dict[str, Any] = {"mode": mode, "read_only": False, "report_exists": False}
-        if mode == "investigate":
-            entry["read_only"] = True
-            entry["report_exists"] = investigation_report_exists(runs_root, workstream)
+        history = histories.get(workstream, [])
+        origin = governing_plan(history).origin
+        mode = origin.data["mode"] if origin else None
+        report = investigation(history)
+        if report and snapshot is not None:
+            snapshot = report_inputs(report, snapshot[0]), snapshot[1]
+        entry: dict[str, Any] = {"mode": mode, "read_only": mode == "investigate", "report_exists": report is not None}
         repo_cards = repo_inference_cards(snapshot, page_by_workstream.get(workstream, []))
         # Fail closed before any fallback: an unreadable snapshot, `repos.json` or `trail.db` (governing ``None``).
         stores_readable = snapshot is not None and registry is not None and governing.get(workstream) is not None
@@ -483,15 +470,20 @@ def _load_thread_cards(
     memo: CardMemo = {}
     # One read transaction: the card page and the workstream snapshots see one committed `kanban.db` revision.
     with closing(conn) if conn is not None and not strict else nullcontext(), read_snapshot(conn):
-        result, card_modes, run_starts, scope_workstreams = _thread_card_page(
+        result, run_starts, scope_workstreams = _thread_card_page(
             conn, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
             workstreams=workstreams, strict=strict, memo=memo)
         # A session-scoped query never surfaces context for a workstream outside its own cards.
         queried = {workstream} if workstream and session_id is None else set()
+        queried.update(workstreams or () if session_id is None else ())
+        if conn is not None and not any((workstreams is not None, session_id, workstream, ungrouped, limit is not None, assignee != WORKER_PROFILE)):
+            from .card_scope import accepted_streams
+            histories = ledger.histories(CHANGE_EVENTS) if histories is None else histories
+            queried.update(accepted_streams(conn, histories))
         workstream_ids = sorted({str(c["workstream"]) for c in result["cards"] if c.get("workstream")} | queried | scope_workstreams)
         snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee, strict=strict, memo=memo)
         complete = _complete_live_cards(conn, result["cards"], snapshots, assignee, strict=strict, memo=memo)
-    records = records or read_retry_records(conn=trail_conn, db_path=trail_db)
+    records = records or read_retry_records(conn=trail_conn, db_path=trail_db, events=histories)
     from .card_scope import recorded_cards, show_checks
     if assignee == WORKER_PROFILE:
         if workstreams is not None:
@@ -513,7 +505,7 @@ def _load_thread_cards(
                        [c for cards in complete.values() for c in cards if id(c) not in page_ids],
                        *(snap[0] for snap in snapshots.values() if snap is not None), trail_conn=trail_conn)
     metas = _resolve_workstreams(
-        workstream_ids, card_modes, records, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
+        workstream_ids, records, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
         snapshots=snapshots, gate_targets=gate_targets, trail_conn=trail_conn, live_checks=live_checks, memo=memo,
         histories=histories, closure_inputs=closure_inputs, explained=workstream if explain else None)
     return result, metas, workstream_ids, run_starts, complete
@@ -779,25 +771,6 @@ def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], 
     return cards
 
 
-def _stamp_card_modes(
-    rows: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], memo: Optional[CardMemo] = None
-) -> dict[str, dict[str, Any]]:
-    card_modes: dict[str, dict[str, Any]] = {}
-    settled: set[str] = set()  # no later card can change these (only `investigate` stamps carry a report path)
-    # Oldest first, so a workstream's root card stamps its mode before any follow-up card.
-    for r in reversed(rows):
-        if not r.get("workstream") or str(r["workstream"]) in settled:
-            continue
-        mode = workstream_mode_once(r, runs_by_task.get(r["id"], []), memo)
-        if mode is not None:
-            workstream_modes = card_modes.setdefault(str(r["workstream"]), {"mode": mode["mode"], "report_path": None})
-            if workstream_modes["mode"] == mode["mode"] and not workstream_modes["report_path"]:
-                workstream_modes["report_path"] = mode["report_path"]
-            if workstream_modes["report_path"] or workstream_modes["mode"] != "investigate":
-                settled.add(str(r["workstream"]))
-    return card_modes
-
-
 def _newest_run_head_sha(runs: list[dict[str, Any]]) -> Optional[str]:
     """The lowercase full ``head_sha`` of the newest run's metadata, else ``None`` (abbreviated / missing / malformed)."""
     head = parse_json_dict(runs[-1].get("metadata")).get("head_sha") if runs else None
@@ -951,7 +924,7 @@ def _build_thread_cards(
     return {"cards": cards, "counts": counts}
 
 
-Page = tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Optional[float]], set[str]]
+Page = tuple[dict[str, Any], dict[str, Optional[float]], set[str]]
 
 
 def _thread_card_page(
@@ -966,9 +939,8 @@ def _thread_card_page(
     strict: bool = False,
     memo: Optional[CardMemo] = None,
 ) -> Page:
-    """``({cards, counts}, {workstream: card-stamped mode}, {card id: latest run start}, session workstreams)`` over the
-    request's connection; empty when the database is missing or unreadable (fail closed; ``strict`` re-raises)."""
-    empty: Page = ({"cards": [], "counts": empty_counts()}, {}, {}, set())
+    """Cards, run starts and session scope. Strict reads propagate database errors."""
+    empty: Page = ({"cards": [], "counts": empty_counts()}, {}, set())
     if conn is None:
         return empty
     try:
@@ -983,9 +955,8 @@ def _thread_card_page(
             runs_by_task = decode_run_metadata(load_runs_by_task(conn, task_ids), memo)
             parents_by_child = load_card_parents(conn, task_ids)
             remember_cards(rows, runs_by_task, memo)
-        card_modes = _stamp_card_modes(rows, runs_by_task, memo)
         built = _build_thread_cards(rows, runs_by_task, parents_by_child, memo)
-        return built, card_modes, latest_run_starts(runs_by_task), set(workstream_ids)
+        return built, latest_run_starts(runs_by_task), set(workstream_ids)
     except sqlite3.Error:
         if strict:
             raise

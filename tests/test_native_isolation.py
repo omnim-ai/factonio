@@ -426,19 +426,23 @@ class TestAdmissionRaces(unittest.TestCase):
                 self.assertNotIn(admission.act()["task_id"], (other, card))
 
     def test_admission_start_that_loses_its_claim_keeps_no_card_or_subscription(self) -> None:
-        from factonio import trail
+        from hermes_cli.kanban_db_boards import create_board
+
+        from factonio import ledger
         from factonio.foundation.validators import make_workstream
+        from factonio.orchestrator.run_documents import board_id, record_request
 
         ws = make_workstream("acme-svc", label="Move it.")
         with _tool_home("factonio_start", "start_workstream", request="Move it.") as admission:
-            rival = _Board(before=lambda: trail.log_decision("start_workstream", workstream=ws,
-                                                             evidence={"board": "/elsewhere/kanban.db"}))
+            create_board("other")
+            rival = _Board(before=lambda: record_request(ws, "other", mode=None, first_card=True,
+                                                        title=ws, repo="", request="", repository=""))
             with rival.watch():
                 result = admission.act()
             self.assertEqual((result["ok"], result["blocked_by"]), (False, "other_board"), result)
             self.assertEqual((_cards(), rival.at("subscribe"), rival.at("write")), ([], [], []))
-            [row] = trail.query_decisions(workstream=ws)
-            self.assertEqual(row["evidence"]["board"], "/elsewhere/kanban.db")
+            [row] = ledger.read(ws)
+            self.assertEqual(row.data["board"], board_id("other"))
 
     def test_admission_on_a_named_board_never_touches_the_current_one(self) -> None:
         from hermes_cli.kanban_db_boards import create_board
@@ -733,7 +737,15 @@ class TestRoutingWake(unittest.TestCase):
 
     def started(self, card: str, board: Optional[str]) -> None:
         from factonio import trail
+        from factonio.orchestrator.run_documents import record_request
 
+        # Capture the creator at acceptance. Delivery still requires a proven subscription.
+        path = Path(board or _db())
+        if path.is_file():
+            [(session,)] = _query("SELECT session_id FROM tasks WHERE id=?", card, db=path)
+            record_request(WS, "other" if path.resolve() != _db().resolve() else None,
+                           repo="acme-svc", repository="acme/svc", mode="feature", title="Pin", request="Pin it.",
+                           card_id=card, skip_define=False, session=session)
         trail.log_decision("start_workstream", workstream=WS, card_id=card, phase="define",
                            evidence={} if board is None else {"board": board})
 
@@ -846,12 +858,15 @@ class TestRoutingWake(unittest.TestCase):
             with self.subTest(profile=profile, thread=thread), isolated_hermes_home(stores=True) as home:
                 self.host.inject_message.reset_mock()
                 limit._register(home, max_retries=1)
+                from factonio.orchestrator.run_documents import record_request
+                record_request(limit.WS, None, repo=limit.REPO.replace("/", "-"), repository=limit.REPO, mode="feature", title="Pin",
+                               request="Pin it.", card_id="t_def", skip_define=False, session=self.DRIVER)
+                limit._seed([limit._define_card()], {})
                 limit.at_limit()
                 from tests._repo_fixtures import seed_review
                 seed_review(limit.WS, {"code": "t_c2"}, repository=limit.REPO, change=7, head=limit.SHA2,
                             unit="u1", build="t_b2", verdicts={"code": "reject"}, findings={"code": [{"rule": "r2", "kind": "code", "issue": "still"}]},
                             mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})
-                limit._seed([limit._define_card()], {})
                 with contextlib.closing(limit._db()) as conn, conn:
                     conn.execute("UPDATE tasks SET session_id=? WHERE id='t_def'", (self.DRIVER,))
                 with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "another-session", "HERMES_SESSION_PROFILE": profile,

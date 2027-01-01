@@ -24,6 +24,8 @@ class RetryRecords(NamedTuple):
 
     rounds: Mapping[str, dict[str | None, tuple[Round, ...]]] | None = None
 
+    handoffs: Mapping[str, Sequence[Any]] | None = None
+
     @classmethod
     def from_events(cls, events: Mapping[str, list[Event]], deciding: str | None = None) -> RetryRecords:
         """An unconfirmed start is left out, except for the Workstream that the caller is ``deciding`` about: it stops that decision."""
@@ -32,11 +34,13 @@ class RetryRecords(NamedTuple):
         merge_only = frozenset(a.card_id for groups in histories.values() for group in groups.values()
                                for a in group.attempts if a.start.data["kind"] == "merge_only")
         reruns = sorted((r for name, rows in events.items() for r in replacements(rows, whole=name == deciding)), key=lambda r: r["seq"])
-        return cls(merge_only, reruns=reruns, histories=histories, rounds=checks)
+        return cls(merge_only, reruns=reruns, histories=histories, rounds=checks, handoffs=events)
 
     def inputs(self, stream: str, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        from ..ledger.observations import assessment_inputs
         groups = dict(self.units(stream))
-        return check_inputs((self.rounds or {}).get(stream, {}), groups, review_inputs(groups, tasks))
+        assigned = assessment_inputs((self.handoffs or {}).get(stream, ()), tasks)
+        return check_inputs((self.rounds or {}).get(stream, {}), groups, review_inputs(groups, assigned))
 
     def units(self, stream: str) -> Mapping[str | None, UnitBuilds]:
         return (self.histories or {}).get(stream, {})

@@ -83,7 +83,7 @@ if TYPE_CHECKING:
     from .card_summaries import summary_read_set as summary_read_set
     from .card_scope import StatusShare as StatusShare
     from .cards import change_gate_targets, session_workstreams, status_counts, thread_cards
-    from .cards import load_card_parents as load_card_parents
+    from ..foundation.store_kanban import load_card_parents as load_card_parents
     from .cards import open_gate_targets as open_gate_targets
     from .cards import scope_loose_held_cards as scope_loose_held_cards
     from .cards import scope_running_count as scope_running_count
@@ -113,7 +113,7 @@ else:
     __getattr__ = lazy_exports(globals(), {
         "..arena.arena": "list_arena_summaries",
         "..config.config": "PLUGIN_ID WORKER_PROFILE get_root_hermes_home_path list_repos resolve_default_max_retries",
-        "..foundation.store_kanban": "chunked_in_query load_runs_by_task open_kanban_ro resolve_kanban_db_path table_columns "
+        "..foundation.store_kanban": "chunked_in_query load_card_parents load_runs_by_task open_kanban_ro resolve_kanban_db_path table_columns "
         "_open_ro=open_kanban_ro _table_columns=table_columns",
         "..summaries": "read_ready_details read_summary_details=read_ready_details",
         "..trail": "BEST_EFFORT_BUDGET_S best_effort contains_holdout_reference governing_decisions_from_trail "
@@ -131,7 +131,7 @@ else:
         ".card_summaries": "summary_read_set",
         ".card_scope": "StatusShare",
         ".cards": "change_gate_targets session_workstreams status_counts thread_cards "
-        "load_card_parents open_gate_targets scope_loose_held_cards scope_running_count scope_workstream_ids "
+        "open_gate_targets scope_loose_held_cards scope_running_count scope_workstream_ids "
         "status_counts_or_raise",
         ".kpi": "RANGE_SECONDS capture_metrics_snapshot card_expected_head compute_metrics default_kanban_db_path "
         "_card_expected_head=card_expected_head",

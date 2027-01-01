@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
-import os
 import sqlite3
 from contextlib import closing
 from typing import Any
 
-from ..foundation.store_kanban import WORKSTREAM_SELECT, board_file, board_generation, open_board_ro, read_snapshot
+from ..foundation.store_kanban import WORKSTREAM_SELECT, board_id, board_mark, continues_from, open_board_ro, read_snapshot
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event
 from ..ledger.questions import questions
@@ -29,7 +27,7 @@ def worker_terms(f: dict[str, Any]) -> dict[str, Any]:
             "options": f["options"] or [{"id": "go_on", "label": "Go on", "consequence": "Resume this Card with your note."}]}
 
 
-def _read(conn: sqlite3.Connection, stream: str, card: str) -> dict[str, Any] | None:
+def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | None = None) -> dict[str, Any] | None:
     task = conn.execute(f"SELECT status, body, {WORKSTREAM_SELECT} FROM tasks WHERE id=?", (card,)).fetchone()
     if not task or task[0] != "blocked" or task[2] != stream:
         return None
@@ -49,19 +47,18 @@ def _read(conn: sqlite3.Connection, stream: str, card: str) -> dict[str, Any] | 
     brief = interventions.reply_brief(task[0], card, None, {"event": event, "rows": rows}, None, None, (repo["path"],))
     if brief["provenance"] != "structured":
         return None
-    board = board_file(conn)
-    if board is None:
-        raise StateUnknown("Cannot identify this board.", stream)
+    if mark is not None and not continues_from(conn, mark):
+        return None
     return dict(card_id=card, run_id=event["run_id"], block=event["id"], request_id=row["id"], key=brief["request_key"],
-                board=hashlib.sha256(board_generation(board).encode()).hexdigest(), device=os.stat(board).st_dev,
+                board=board_id(), board_mark=mark if mark is not None else board_mark(conn),
                 slug=repo["slug"], repository=repo["repo"], unit=unit, terms=terms_digest(request),
                 **{k: brief[k] for k in ("headline", "why", "options", "recommendation")})
 
 
-def worker_facts(stream: str, card: str) -> dict[str, Any] | None:
+def worker_facts(stream: str, card: str, mark: list[Any] | None = None) -> dict[str, Any] | None:
     try:
         with open_board_ro() as conn, read_snapshot(conn):
-            return _read(conn, stream, card)
+            return _read(conn, stream, card, mark)
     except (sqlite3.Error, OSError, ValueError) as exc:
         raise StateUnknown("Cannot check the worker's question. Try again.", stream) from exc
 
@@ -85,6 +82,8 @@ class WorkerRelease:
         """This answer is on the Card and the Card left that stop since: it was released before the record could say so."""
         try:
             with open_board_ro() as conn, read_snapshot(conn):
+                if board_id() != self.facts["board"] or not continues_from(conn, self.facts["board_mark"]):
+                    return False
                 return bool(conn.execute(
                     "SELECT EXISTS(SELECT 1 FROM task_comments WHERE task_id=? AND author='owner' AND body=?) AND "
                     "EXISTS(SELECT 1 FROM task_events WHERE task_id=? AND kind='unblocked' AND id>?)",
@@ -93,7 +92,7 @@ class WorkerRelease:
             raise StateUnknown("Cannot check whether the Card went on. Try again.", self.stream) from exc
 
     def look(self) -> str:
-        if worker_facts(self.stream, self.card) != self.facts:
+        if worker_facts(self.stream, self.card, self.facts["board_mark"]) != self.facts:
             if self._went_on():
                 self.result = {"card_id": self.card}
                 return "done"
@@ -112,7 +111,7 @@ class WorkerRelease:
                     add_comment = guard.host_add_comment()
                 except AttributeError:
                     return "wait"
-                if _read(conn, self.stream, self.card) != f:
+                if _read(conn, self.stream, self.card, f["board_mark"]) != f:
                     raise guard.Refused("wait_changed")
                 # Look under the board writer too: a crash can leave the comment but no release.
                 sql = "SELECT id FROM task_comments WHERE task_id=? AND author='owner' AND body=?"

@@ -2,9 +2,8 @@
 such a Card is charged, and the fresh Verify its merged head owes.
 
 A merge-only Build integrates a moved base into a published Change on its existing Unit. It is one because the
-orchestrator asked for it and the Decision Trail admitted it, never because of its files, its commits or its Card's text.
-Admissions are reserved ``spawn_build`` rows with ``merge_only: true``: every one counts for its Change, whatever became
-of its Card, and a superseded row still counts.
+orchestrator asked for it and the ledger admitted it, never because of its files, its commits or its Card's text.
+Each delivered merge-only attempt counts for its Change, whatever became of its Card.
 """
 
 from __future__ import annotations
@@ -123,7 +122,7 @@ def change_key(repository: RepoIdentity, change_id: int) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class Admission:
-    """One admitted merge-only Build; ``seq`` is its place in the Decision Trail."""
+    """One admitted merge-only Build; ``seq`` is its place in the ledger."""
 
     decision_id: str
     seq: int
@@ -140,16 +139,19 @@ class Admission:
     key_digest: str
     binding: str
     choice_id: Optional[str]
+    reported: bool = False
 
 
 def _admission(row: Mapping[str, Any]) -> Admission:
+    if not row["card_id"]:
+        raise ValueError("An earlier merge-only Build awaits confirmation. Wait for its Card to be checked.")
     ev = row["evidence"]
     return Admission(
         decision_id=str(row["id"]), seq=int(row["seq"]), change=ev["change"], workstream=str(row["workstream"]),
         unit=ev["unit"], card_id=str(row["card_id"]), source_card_id=ev["source_card_id"],
         head_branch=ev["head_branch"], old_head_sha=ev["old_head_sha"], target_base_sha=ev["target_base_sha"],
         ordinal=ev["count_used"], rigor_floor=ev["rigor_floor"], key_digest=ev["key_digest"], binding=ev["binding"],
-        choice_id=ev["choice_id"])
+        choice_id=ev["choice_id"], reported=row.get("reported", False))
 
 
 def admissions(rows: Iterable[Mapping[str, Any]]) -> list[Admission]:
@@ -178,7 +180,7 @@ def replayed(found: Iterable[Admission], req: MergeOnlyRequest, change: Mapping[
 def request_terms(change: Mapping[str, Any], req: MergeOnlyRequest, *, unit: Optional[str], head_branch: str,
                   base_branch: str, prior: Sequence[Admission]) -> dict[str, Any]:
     """Everything one owner answer is bound to: the Change, its exact pins and its whole admission history. In the form
-    the Decision Trail stores (`scrub_public`), so live terms equal the recorded ones whatever a branch is called."""
+    the ledger stores (`scrub_public`), so live terms equal the recorded ones whatever a branch is called."""
     terms: dict[str, Any] = scrub_public({
         "change": dict(change), "workstream": req.workstream, "unit": unit, "source_card_id": req.card_id,
         "reason": req.reason, "head_branch": head_branch, "base_branch": base_branch, "old_head_sha": req.head_sha,
@@ -270,8 +272,8 @@ def integration_problem(*, merge_base: Optional[str], head: str, base: str) -> O
 
 
 def repair_cards(tasks: Iterable[Mapping[str, Any]], admitted: Collection[str]) -> list[dict[str, Any]]:
-    """``tasks`` as Retry accounting reads them: without the ``admitted`` merge-only Builds (Card ids from the Decision
-    Trail only). Such a Build is no repair attempt, so it is never charged, never the Build an assessment or owner decision
+    """``tasks`` as Retry accounting reads them: without the ``admitted`` merge-only Builds from the ledger.
+    Such a Build is no repair attempt, so it is never charged, never the Build an assessment or owner decision
     is about, and never evidence of a correction; Verify Cards that follow it count for the last real Build."""
     cards = list(tasks)
     # The ledger counts every admission. In the repair view the merged head still belongs
@@ -310,7 +312,7 @@ _AGAIN = "run a fresh Verify of the merged head"
 @dataclass(frozen=True)
 class FreshVerify:
     """What the governing round proves about the fresh Verify that admission ``owed`` requires: the (Workstream, Unit)
-    landing, the round's Trail place and evidence, and the heads that Unit's Builds recorded from the admission on."""
+    landing, the round's ledger sequence and evidence, and the heads that Unit's Builds recorded from the admission on."""
 
     owed: Admission
     subject: Optional[tuple[str, Optional[str]]]

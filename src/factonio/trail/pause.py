@@ -1,18 +1,17 @@
-"""Trail facts needed for pause: Workstream history, board origin and store health."""
+"""Ledger origins. The Trail connection is a lock and health check, not a source of Workstream facts."""
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import Callable, Optional, TypeVar
 
-from ..foundation.vocabulary import ORIGIN_DECISIONS
+from .. import ledger
 from ..config.config import StoreProblem
-from .store import (
-    query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, store_errors, trail_health, workstream_column,
-)
+from ..foundation.store_kanban import resolve_board
+from ..ledger.plans import governing_plan, origin_of as origin_of
+from .store import query_trail_ro, read_trail_snapshot, resolve_db_path, store_errors, trail_health
 
 T = TypeVar("T")
 
@@ -26,26 +25,19 @@ def _require_store(path: Path, *, write_probe: bool = False) -> None:
 
 
 def known_on(conn: sqlite3.Connection, names: list[str]) -> set[str]:
-    col = workstream_column(conn, "decisions")
-    from .store import facade
-    known = {str(r[0]) for r in conn.execute(f"SELECT DISTINCT {col} FROM decisions WHERE {col} IN "
-                                            "(SELECT value FROM json_each(?))", (json.dumps(names),))}
-    if missing := set(names) - known:
-        known.update(missing & facade()._checked_streams())
-    return known
+    if len(names) == 1:
+        return set(names) if origin_on(conn, names[0]) else set()
+    histories = ledger.histories("request.accepted")
+    return {name for name in names if origin_of(histories.get(name, []))}
+
+
+def origin_on(conn: sqlite3.Connection, workstream: str) -> ledger.Event | None:
+    return origin_of(ledger.read(workstream))
 
 
 def origin_board_on(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[str], bool]:
     origin = origin_on(conn, workstream)
-    evidence = row_to_dict(origin).get("evidence") if origin is not None else None
-    board = evidence.get("board") if isinstance(evidence, dict) else None
-    return board if isinstance(board, str) and board else None, origin is not None
-
-
-def origin_on(conn: sqlite3.Connection, workstream: str) -> Optional[sqlite3.Row]:
-    col = workstream_column(conn, "decisions")
-    return conn.execute(f"SELECT * FROM decisions WHERE decision IN (?, ?) AND {col} = ? ORDER BY ts DESC, rowid DESC "
-                        "LIMIT 1", (*ORIGIN_DECISIONS, workstream)).fetchone()
+    return (resolve_board(origin.data.get("board", "")), True) if origin else (None, False)
 
 
 def read_known(workstream: str, read: Callable[[sqlite3.Connection], T], *, db_path: Optional[Path] = None) -> T:
@@ -56,10 +48,14 @@ def read_known(workstream: str, read: Callable[[sqlite3.Connection], T], *, db_p
             return read(conn)
 
 
+def put_away(workstream: str) -> bool:
+    from ..ledger.closures import archived
+    return archived(ledger.read(workstream))
+
+
 def repo_slug(workstream: str) -> str:
-    """The Workstream's repository from its start entry; refuse when the Trail is unreadable."""
-    from .store import facade
-    return read_known(workstream, lambda conn: facade().workstream_repos_on_conn(conn, [workstream]).get(workstream, ""))
+    origin = governing_plan(ledger.read(workstream)).origin
+    return origin.data["repo"] if origin else ""
 
 
 def require_writable(workstream: Optional[str] = None, *, db_path: Optional[Path] = None) -> None:

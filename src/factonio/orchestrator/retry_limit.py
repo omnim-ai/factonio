@@ -104,7 +104,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                          f"({verdict['reason'] or 'another decision or blocker governs'})")
     if allowed and decision and not start:
         first = decision["started"]
-        if not first or not any(c["id"] == first for c in tasks):
+        if not first or not (amended or any(c["id"] == first for c in tasks)):
             raise ValueError("Factonio must finish the owner's first action before another Build can start.")
     if allowed:
         from ..ledger.builds import UnitBuilds
@@ -168,6 +168,8 @@ def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, A
     newest = builds[-1]
     key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
     asked = build_assessment(tasks, unit, str(newest["id"])) or {}
+    if asked.get("kind") == "assessment":
+        return {"awaiting": "owner_decision", "assessment_task_id": asked["id"]}
     waiting = asked if repeats and asked else None
     if waiting is not None:
         keep_wait(board, waiting, repeats)
@@ -238,7 +240,9 @@ def _create_worker_card(repo: Mapping[str, Any], workstream: str, board: Optiona
 
 def load_assessment_card(card_id: str) -> Optional[dict[str, Any]]:
     """The Card ``card_id`` (read-only) when it is an assessment Card, else ``None`` (also with no `kanban.db`)."""
-    card = read_task_row(resolve_kanban_db_path(None), card_id, "id, title, body, skills")
+    from ..foundation.store_kanban import WORKSTREAM_SELECT
+    card = read_task_row(resolve_kanban_db_path(None), card_id,
+                         f"id, title, body, skills, status, current_run_id, rowid AS seq, created_at, {WORKSTREAM_SELECT}")
     return card if card is not None and classify_phase_from_card(card) == ASSESS_PHASE else None
 
 

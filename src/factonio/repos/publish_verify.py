@@ -82,6 +82,30 @@ def _judged(review: Round) -> VerifyOutcome:
                          workstreams=streams, round_head_sha=head)
 
 
+def _move_refusal(review: Round, repo: str, change: int, head: str) -> VerifyOutcome | None:
+    from ..ledger.moves import moves
+    from .rebase_core import follow_updates, HeadUpdate
+
+    updates = []
+    try:
+        history = moves(deciding=review.opened.stream)
+    except LedgerUnavailable:
+        return VerificationUnavailable("Branch history could not be read. Check the branch before landing.")
+    for row in reversed(history):
+        ev = row["evidence"]
+        if ev.get("change_id") != change or ev.get("repo", "").lower() != repo.lower() or row["seq"] <= review.opened.seq:
+            continue
+        if row["pending"]:
+            return VerificationUnavailable("A branch move has not been confirmed. Check the branch before landing.")
+        if ev.get("pushed") is True:
+            updates.append(HeadUpdate(ev["old_head_sha"], ev["new_head_sha"], row["result"] == "continuous"))
+    reviewed = review.opened.data["head"]
+    tip, same = follow_updates(reviewed, updates)
+    if updates and (tip != head or reviewed not in same):
+        return VerifyOutcome("A recorded branch move requires a fresh review. Run Verify again.")
+    return None
+
+
 def _unit_outcome(found: LandingRound, repo: str, change: int | str, head: str | None, base: str | None,
                   *, continuity: bool = False, cwd: Path | None = None) -> VerifyOutcome:
     if not found.readable:
@@ -100,6 +124,9 @@ def _unit_outcome(found: LandingRound, repo: str, change: int | str, head: str |
                              "Run Verify again.")
     if base and data["base"] != base:
         return VerifyOutcome(f"The review covered base {data['base']!r}, not {base!r}.")
+    if continuity and isinstance(change, int) and head and head != data["head"]:
+        if refusal := _move_refusal(review, repo, change, head):
+            return refusal
     why = _verified_head_refusal(data["head"], live_head=head, allow_patch_continuity=continuity and review.passed,
                                  cwd=cwd, base_branch=base)
     if why:

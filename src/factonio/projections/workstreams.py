@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -30,6 +31,7 @@ from ..foundation.store_kanban import read_snapshot, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..ledger import Event
 from ..ledger.plans import PlanRecord, governing_plan
+from ..ledger.store import page_histories
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
 from ..metrics.card_scope import read_retry_records
 from ..metrics.workstream_closure import done_in_force
@@ -719,7 +721,9 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", name_readable="workstream_name" not in unread, done_id=done_in_force(snapshots.get(ws, {})), stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), links=links, stacks=stack_parent.evidence(
+            delivery = snapshots.get(ws, {}).get("delivery")
+            recorded = {"recorded_changes": {c["key"]: c["state"] for c in delivery.changes}} if delivery else {}
+            batch[ws] = replace(facts, meta={**facts.meta, **recorded}, spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", name_readable="workstream_name" not in unread, done_id=done_in_force(snapshots.get(ws, {})), stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), links=links, stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
@@ -821,7 +825,8 @@ def _scope_names(kconn: Optional[sqlite3.Connection], session_id: Optional[str],
                  histories: Mapping[str, list[Event]]) -> list[str]:
     names = set(_slugs(metrics.scope_workstream_ids(kconn, session_id))) if kconn is not None else set()
     if kconn is not None and session_id is None:
-        names.update(ledger.plan_streams(kconn, histories))
+        from ..metrics.card_scope import accepted_streams
+        names.update(accepted_streams(kconn, histories))
     return sorted(n for n in names if only is None or n == only)
 
 
@@ -916,7 +921,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     try:
         identities, tokens = store_identities(), (_stat_token(Path(paths[0])), _stat_token(Path(paths[1])))
         token = tokens[1]
-        with memo.Batch[str]() as batch:
+        with ExitStack() as page, memo.Batch[str]() as batch:
             with pin_kanban() as kconn, pin_trail(unreadable_trail_absent) as tconn, read_snapshot(kconn), trail.read_trail_snapshot(tconn):
                 mark = watermark_on(kconn, tconn, identities)
                 head = _store_header(kconn, tconn, identities)
@@ -927,6 +932,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
                 scope_key = (mark, paths, roots, session_id, only, focus_session)
                 names, focused, names_all, versions, anchors, plans, histories = _scope(kconn, tconn, mark, scope_key, tokens)
+                page.enter_context(page_histories(ledger.PAGE_EVENTS, histories))
                 flagged = _flagged(tconn, registry, mark, paths[1], token, histories, fresh_extra) if only is None else None
                 audited = ledger.flagged_on(tconn, registry, only, histories) if flagged is None else flagged
                 fp, lin = mark.fingerprints(), mark.lineage()
@@ -979,8 +985,9 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     stuck = []
     if fp["e"] != ABSENT:
         cached, final = dict(cached), dict(final)
-        stuck = ledger.overlay_questions(cached, final, {"status": "needs_you", "status_label": STATUS_LABELS["needs_you"],
-                                                         "tone": STATUS_TONES["needs_you"], "status_reason": None})
+        with page_histories(ledger.PAGE_EVENTS, histories):
+            stuck = ledger.overlay_questions(cached, final, {"status": "needs_you", "status_label": STATUS_LABELS["needs_you"],
+                                                            "tone": STATUS_TONES["needs_you"], "status_reason": None})
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
     return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus,

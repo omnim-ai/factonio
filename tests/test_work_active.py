@@ -303,6 +303,9 @@ def _build(cid: str, number: Optional[int], *, age_days: float = 0, status: str 
 def _insert(home: Path, workstream: Optional[str], rows: list[dict[str, Any]]) -> None:
     """Cards as Hermes keeps them: a done one has its completion time."""
     inbox_fx._insert(home, workstream, rows)  # type: ignore[arg-type]
+    if workstream and (report := next((row["meta"] for row in rows if row.get("meta", {}).get("pr_number")
+                                       and row.get("status") == "done"), None)):
+        record_board(home / "kanban.db", workstream, report["repo"])
     with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
         conn.execute("UPDATE tasks SET completed_at = started_at + 5 WHERE status = 'done' AND completed_at IS NULL")
 
@@ -310,8 +313,10 @@ def _insert(home: Path, workstream: Optional[str], rows: list[dict[str, Any]]) -
 def _start(*names: str) -> None:
     """A recorded start: without one a Workstream's pause state is unknown."""
     from factonio import trail
+    from factonio.orchestrator.run_documents import record_request
 
     for name in names:
+        record_request(name, None, mode=None, first_card=True, title=name, request="seed", repo="acme-api", repository=REPO)
         trail.record_transition("start_workstream", workstream=name, phase="build", why="seed", result="spawned")
 
 
@@ -327,6 +332,11 @@ def _forge(workstream: str, number: int, state: str) -> None:
     """What the forge last said of the Change of ``workstream``."""
     from factonio.trail.gate_snapshots import capture_gate_snapshot
 
+    if state == "CLOSED":
+        from factonio.ledger import closures
+        action = closures.request(workstream, "close_change", "owner", repo=REPO, change_id=number)
+        closures.settle(action, dict(workstream=workstream, repo_slug=REPO, card_id="", result="abandoned",
+                                     evidence=dict(change_id=number, change_closed=True, repo=REPO)))
     url = f"https://github.com/{REPO}/pull/{number}"
     gate = {"ok": True, "repo": REPO, "url": url, "state": state, "head_sha": "a" * 40, "head_rollup_state": "SUCCESS", "check_details": []}
     assert capture_gate_snapshot(gate, repo_slug="acme-api", forge="github", change_id=number, url=url, now=datetime.now(timezone.utc)), workstream

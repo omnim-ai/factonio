@@ -13,7 +13,7 @@ from ..foundation.vocabulary import VERIFY_HANDOFF_PREFIX, scrub_public
 from ..verification.panel_parts.stamps import classify_phase
 from .agent_tools_common import completion_metadata
 
-_LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior", "verify-specialist": "specialist", "build": "build"}
+_LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior", "verify-specialist": "specialist", "build": "build", "design": "design"}
 
 
 def load_verify_card(card_id: str) -> Optional[tuple[str, str]]:
@@ -24,6 +24,13 @@ def load_verify_card(card_id: str) -> Optional[tuple[str, str]]:
         return None
     lane = _LANE_OF_PHASE.get(classify_phase({"skills": row["skills"]}))
     return (lane, str(row["body"] or "")) if lane is not None else None
+
+
+def assigned_run(card: dict[str, Any], label: str) -> int:
+    run = card["current_run_id"]
+    if not card["workstream"] or not run or str(run) != os.environ.get("HERMES_KANBAN_RUN_ID"):
+        raise ValueError(f"Only the assigned worker can hand over this {label}.")
+    return int(run)
 
 
 def record_check(card_id: str, lane: str, metadata: Any) -> None:
@@ -40,10 +47,9 @@ def record_check(card_id: str, lane: str, metadata: Any) -> None:
         raise ValueError("Cannot identify the review's Workstream.")
     stream = row["workstream"]
     hidden = restricted_scenario_names(stream)
-    run = os.environ.get("HERMES_KANBAN_RUN_ID")
     closed = row["status"] in INACTIVE_CARD_STATUSES
-    if not closed and (not run or str(row["current_run_id"]) != run):
-        raise ValueError("Only the assigned worker can hand over this check.")
+    if not closed:
+        assigned_run(row, "check")
 
     def write(events: list[ledger.Event]) -> list[ledger.New]:
         assigned = assigned_check(events, card_id)
@@ -185,14 +191,17 @@ def verify_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
         return None
     lane, _ = card
     try:
-        if lane == "build":
+        if lane == "design":
+            from ..orchestrator.plan_design import record_design
+            record_design(card_id, int(os.environ.get("HERMES_KANBAN_RUN_ID") or 0))
+        elif lane == "build":
             record_build(card_id, completion_metadata(args))
         else:
             record_check(card_id, lane, completion_metadata(args))
     except _CorrectionRefused as exc:
         return {"action": "block", "message": str(exc)}
     except Exception as exc:
-        label = "Build" if lane == "build" else "review"
+        label = {"build": "Build", "design": "Design"}.get(lane, "review")
         return {"action": "block", "message": f"Cannot record the {label} handoff. {scrub_public(str(exc))}"}
     return None
 

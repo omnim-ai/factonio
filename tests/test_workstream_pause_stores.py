@@ -340,11 +340,10 @@ class TestOnlyStartCreatesTheTrail(unittest.TestCase):
             self.assertEqual((res["rc"], res["ok"], res["changed"]), (0, True, True), res)
             self.assertEqual([e.stream for e in ledger.commands(["policy"]) if e.data["field"] == "specialist_reviewers"],
                              [f"repo:{ctx['slug']}"])
-            self.assertTrue(writes["note"]())  # restore an empty Workstream history, not a missing file
+            self.assertTrue(writes["note"]())  # the Trail is empty, the accepted request is not
             paused = _cli("pause", WS)
-            self.assertEqual((paused["rc"], paused.get("blocked_by")), (1, "state_unknown"), paused)
-            self.assertIn("has Cards but no Decision Trail entries", paused["error"])
-            self.assertEqual(_rows("pause_workstream", WS), [])
+            self.assertEqual((paused["rc"], paused["paused"]), (0, True), paused)
+            self.assertEqual([r["id"] for r in _rows("pause_workstream", WS)], [paused["decision_id"]])
 
 
 class TestWorkstreamHistory(unittest.TestCase):
@@ -358,7 +357,10 @@ class TestWorkstreamHistory(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
-            _, entry = _register_repo(home)
+            from tests.test_workstream_pause import _known
+            with mock.patch("tests.test_workstream_pause.write_spec"):
+                _, entry = _register_repo(home)
+            _known(OTHER)
             trail.log_decision("start_workstream", workstream=OTHER, phase="define", result="spawned")
             with _board() as conn:
                 card = _card(conn, "[define] old")

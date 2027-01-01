@@ -17,7 +17,7 @@ from unittest import mock
 
 from tests import test_merge_only_build as mo
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._repo_fixtures import _git, _trail_rows, complete_define
+from tests._repo_fixtures import _git, complete_define
 
 SUBMODULES = (
     "command_owner", "command_questions", "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
@@ -374,7 +374,7 @@ class TestMergeOnlyTransaction(mo._Case):
         def subscribe(conn: Any, card_id: str, **kw: Any) -> bool:
             committed, free = _outside(mo._board())
             seen.append({"card": card_id, "in_write": conn.in_transaction or not free, "committed": committed,
-                         "admitted": [(r["id"], r["card_id"]) for r in _trail_rows("spawn_build")]})
+                         "admitted": [(r["id"], r["card_id"]) for r in mo._merge_rows("spawn_build")]})
             return real(conn, card_id, **kw)
 
         with mock.patch.object(orchestrator, "auto_subscribe_task", subscribe), \
@@ -394,7 +394,7 @@ class TestMergeOnlyTransaction(mo._Case):
 
     def assert_nothing_left(self, fx: Any, res: dict[str, Any], seen: list[dict[str, Any]], heads: str) -> None:
         self.assertIs(res["ok"], False, res)
-        self.assertEqual((_outside(mo._board()), _trail_rows("spawn_build"), self.heads(fx), seen),
+        self.assertEqual((_outside(mo._board()), mo._merge_rows("spawn_build"), self.heads(fx), seen),
                          ((["t_b1"], True), [], heads, []))
 
     def test_subscription_is_attempted_once_after_the_card_and_admission_commit(self):
@@ -405,6 +405,21 @@ class TestMergeOnlyTransaction(mo._Case):
             again = mo.ask(fx)
             self.assertEqual((again["task_id"], again["replayed"], len(seen)), (first["task_id"], True, 1))
 
+    def fail_receipt(self, fail: Any) -> Any:
+        """Fault the recording of the Card id while the board transaction is still open."""
+        from factonio import ledger
+        append = ledger.append
+
+        def intercept(stream: str, write: Any, **kw: Any) -> Any:
+            def check(events: Any) -> Any:
+                writes = write(events)
+                for event in writes:
+                    if event.type == "observation.recorded" and event.data["kind"] == "build_card":
+                        fail(card_id=event.data["receipt"]["build_card_id"])
+                return writes
+            return append(stream, check, **kw)
+        return mock.patch.object(ledger, "append", intercept)
+
     def test_a_failed_admission_append_undoes_the_card_and_branch_without_subscribing(self):
         with mo.fixture(mo.CONFLICT) as fx, self.subscriptions() as seen:
             fx.move_base(mo.TRUNK)
@@ -414,7 +429,7 @@ class TestMergeOnlyTransaction(mo._Case):
                 faults.append((bool(card_id), _outside(mo._board()), self.heads(fx) != heads))
                 raise sqlite3.OperationalError("full")
 
-            with mock.patch("factonio.orchestrator.merge_only.log_decision_once", full):
+            with self.fail_receipt(full):
                 res = mo.ask(fx)
             self.assertEqual(faults, [(True, (["t_b1"], False), True)], "Card created but uncommitted, branch seeded")
             self.assert_nothing_left(fx, res, seen, heads)
@@ -447,48 +462,42 @@ class TestMergeOnlyTransaction(mo._Case):
             self.assert_admitted(mo.ask(fx), seen)
 
     @contextlib.contextmanager
-    def boardless(self) -> Iterator[Any]:
-        """An eligible Change of a Workstream whose Trail history names no board, so its next Card records one."""
-        from factonio import trail
-
-        real = trail.log_decision
-        with contextlib.ExitStack() as stack:
-            with mock.patch.object(trail, "log_decision", lambda name, **kw: real(
-                    "note" if name == "start_workstream" else name, **kw)):
-                fx = stack.enter_context(mo.fixture(mo.CONFLICT))
+    def with_origin(self) -> Iterator[Any]:
+        """This Build already has an accepted request. Later admissions must check its board, not claim another."""
+        with mo.fixture(mo.CONFLICT) as fx:
             fx.move_base(mo.TRUNK)
             yield fx
 
-    def test_recording_the_board_of_origin_joins_the_admission(self):
+    def test_checking_the_board_of_origin_joins_the_admission(self):
         from factonio.orchestrator import pause
 
         def boards() -> list[str]:
-            return [r["evidence"]["board"] for r in _trail_rows("workstream_board")]
+            return [pause.resolve_board(e.data["board"]) for e in pause.ledger.read(mo.WS) if e.type == "request.accepted"]
 
-        real, during = pause.log_decision_once, []
+        real, during = pause.record_board, []
 
         def record(*args: Any, **kw: Any) -> Any:
             during.append(_outside(mo._board()))
             return real(*args, **kw)
 
         failing = mock.Mock(side_effect=sqlite3.OperationalError("full"))
-        with self.boardless() as fx, self.subscriptions() as seen:
+        with self.with_origin() as fx, self.subscriptions() as seen:
             here, heads = os.path.realpath(mo._board()), self.heads(fx)
-            with self.subTest("the board cannot be recorded"), mock.patch.object(pause, "log_decision_once", failing):
+            with self.subTest("the board cannot be recorded"), mock.patch.object(pause, "record_board", failing):
                 res = mo.ask(fx)
                 failing.assert_called_once()
                 self.assert_nothing_left(fx, res, seen, heads)
-                self.assertEqual(boards(), [])
+                self.assertEqual(boards(), [here], "a failed check cannot lose the recorded origin")
             with self.subTest("recorded, then the admission fails"), \
-                    mock.patch.object(pause, "log_decision_once", record), \
-                    mock.patch("factonio.orchestrator.merge_only.log_decision_once", failing):
+                    mock.patch.object(pause, "record_board", record), \
+                    self.fail_receipt(failing):
                 res = mo.ask(fx)
                 self.assertEqual((failing.call_count, during), (2, [(["t_b1"], False)]))
                 self.assert_nothing_left(fx, res, seen, heads)
-                self.assertEqual(boards(), [here], "the Trail commits separately")
+                self.assertEqual(boards(), [here], "the request is independent of this admission")
         during.clear()
-        with self.subTest("admitted"), self.boardless() as fx, self.subscriptions() as seen, \
-                mock.patch.object(pause, "log_decision_once", record):
+        with self.subTest("admitted"), self.with_origin() as fx, self.subscriptions() as seen, \
+                mock.patch.object(pause, "record_board", record):
             res = mo.ask(fx)
             self.assertEqual(during, [(["t_b1"], False)], "the Card is not committed before its admission")
             self.assert_admitted(res, seen)
@@ -509,7 +518,7 @@ class TestMergeOnlyTransaction(mo._Case):
                 conn.execute("BEGIN IMMEDIATE")
                 kept = create(conn, "ws-commit")
                 self.assertEqual((conn.in_transaction, _outside(mo._board())), (True, ([], False)))
-                with mock.patch.object(pause, "log_decision_once", side_effect=sqlite3.OperationalError("full")), \
+                with mock.patch.object(pause.ledger, "append", side_effect=sqlite3.OperationalError("full")), \
                         self.assertRaises(sqlite3.OperationalError):
                     create(conn, "ws-failed")
                 self.assertEqual((conn.in_transaction, _outside(mo._board())), (True, ([], False)))
@@ -519,7 +528,7 @@ class TestMergeOnlyTransaction(mo._Case):
                 create(conn, "ws-rollback")
                 conn.execute("ROLLBACK")
                 self.assertEqual(_outside(mo._board()), ([kept], True))
-            self.assertEqual(sorted(r["workstream"] for r in _trail_rows("workstream_board")), ["ws-commit", "ws-rollback"])
+            self.assertEqual(sorted(pause.ledger.histories("request.accepted")), ["ws-commit", "ws-rollback"])
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")

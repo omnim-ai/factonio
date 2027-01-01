@@ -16,6 +16,8 @@ class Delivery:
     units: dict[str | None, Row | None]
     required: tuple[str, ...]
     waiting: bool
+    changes: tuple[Row, ...] = ()
+    duplicates: tuple[Row, ...] = ()
 
 
 def cleanup_request(request: Event, result: Row) -> New | None:

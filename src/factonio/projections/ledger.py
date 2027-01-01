@@ -30,6 +30,7 @@ from ..harness.public_evidence import public_receipt
 from ..trail.audit import audit_trail_on_conn, check_records, findings_stored_under, is_non_enacting_kind
 from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_dict
 from .. import ledger as events, trail
+from ..ledger.changes import CHANGE_EVENTS
 from ..ledger.questions import Question, all_questions, questions
 from . import memo, taxonomy
 from .assignments import recorded_rounds, review_rows, with_assignments
@@ -551,24 +552,14 @@ def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) ->
 _ORDER = " ORDER BY ts DESC, id DESC"
 
 
+PAGE_EVENTS = (*CHANGE_EVENTS, "observation.recorded", "round.opened")
+
+
 def plan_histories() -> dict[str, list[events.Event]]:
     try:
-        from ..ledger.changes import CHANGE_EVENTS
-        return events.histories((*CHANGE_EVENTS, "observation.recorded"))
+        return events.histories(PAGE_EVENTS)
     except events.LedgerUnavailable as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-
-
-def plan_streams(conn: sqlite3.Connection, histories: Mapping[str, list[events.Event]]) -> set[str]:
-    """Keep a submitted plan in scope without its Card. Archiving all Cards still hides the Workstream."""
-    from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN
-
-    names = {name for name, history in histories.items() if any(e.type == "plan.submitted" for e in history)}
-    if names:
-        archived = conn.execute(f"SELECT {KANBAN_WORKSTREAM_COLUMN} FROM tasks GROUP BY {KANBAN_WORKSTREAM_COLUMN} "
-                                "HAVING min(status='archived')=1")
-        names.difference_update(row[0] for row in archived)
-    return names
 
 
 def view_anchors(names: Iterable[str]) -> tuple[str | None, dict[str, str | None]]:

@@ -171,9 +171,9 @@ class TestUnread(Route):
             _insert(home, "ws-past", [_build("t_p", 15, body="- Unit: `core`\n")])
             _merge("ws-past", 15)
             from factonio.orchestrator.decisions import record_command
+            left, done = seed_plan("ws-left", DAG), seed_plan("ws-past", DAG)
             record_command("ws-past", "done", "owner", {"card_ids": ["t_p"]}, note="done")
             self.client = _client()[1]
-            left, done = seed_plan("ws-left", DAG), seed_plan("ws-past", DAG)
             self.assertEqual(self.said(q="docs"), (False, ["ws-left", "ws-past"]))
             with _locked(left):
                 self.assertEqual(self.said(q="docs"), (True, ["ws-past"]))

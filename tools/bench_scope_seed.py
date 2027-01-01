@@ -103,6 +103,9 @@ class Seeder:
     def start(self, index: int) -> None:
         self.ws, self.session, self.cards, self.rows = f"bench-{index:04d}", session_of(index), 0, 0
         self.created: list[Card] = []
+        from verify_fixture_store import accept
+
+        accept(self.ws, self.repos[repo_of(index)].slug, self.repos[repo_of(index)].full)
         self.log("start_workstream", repo_of(index), result="spawned")
 
     def log(self, decision: str, repo: str, *, evidence: Optional[dict[str, Any]] = None, result: Optional[str] = None,

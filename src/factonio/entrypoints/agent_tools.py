@@ -21,7 +21,7 @@ from ..foundation.vocabulary import contains_holdout_reference, scrub_public
 from ..projections.interventions import parse_run_id
 from ..trail import log_decision
 from .agent_tools_common import (
-    flag_problems, json_err, json_ok, passthrough, present, refuse_problems, refuse_reserved, strict_int, text_problems,
+    flag_problems, json_err, json_ok, passthrough, present, refuse_problems, strict_int, text_problems,
     slug_problems, ToolSpec,
 )
 from .agent_tools_delivery import (
@@ -152,7 +152,7 @@ def _tool_spawn_merge_only_build(args: dict[str, Any], **kwargs: Any) -> dict[st
 
     result = spawn_merge_only(args, session_id=kwargs.get("session_id"))
     if row := result.pop("pending", None):
-        asked = decisions.ask(row["workstream"], "merge_only", limit_facts(row), row["evidence"]["session"] or None)
+        asked = decisions.ask(row["workstream"], "merge_only", limit_facts(row), row["evidence"].get("session") or None)
         result.update(request_id=asked["question_id"], directive=asked.get("directive"))
     return result
 
@@ -283,7 +283,11 @@ def define_handoff_directive(args: Any = None) -> Optional[dict[str, Any]]:
     failures = define_guardrails.define_handoff_failures(card, state)
     if failures:
         return {"action": "block", "message": define_guardrails.handoff_message(failures)}
-    if card.mode == define_guardrails.INVESTIGATE_MODE or card.arena == "candidate":
+    if card.mode == define_guardrails.INVESTIGATE_MODE:
+        from ..orchestrator.plan_submission import record_report
+        record_report(card, completion_metadata(args))
+        return None
+    if card.arena == "candidate":
         return None
     return _submit_define(card, state, args)
 
@@ -703,6 +707,24 @@ ASK_OWNER_TOOL = ToolSpec(
 )
 
 
+def _refuse_reserved(args: Mapping[str, Any]) -> None:
+    """Refuse a note that takes or supersedes a reserved system decision, however incomplete it is: such a call must not
+    read as one that only lacks a reason."""
+    from ..trail import get_decision, validate_user_decision
+
+    if isinstance(args.get("decision"), str):
+        try:
+            validate_user_decision(args["decision"])
+        except ValueError:  # its message repeats the submitted label
+            raise ValueError("decision is reserved for Factonio's own system transitions") from None
+    old = args.get("supersedes_id")
+    row = get_decision(old.strip()) if isinstance(old, str) and old.strip() else None
+    try:
+        validate_user_decision(row["decision"] if row else "")
+    except ValueError:
+        raise ValueError("supersedes_id references a reserved system decision and cannot be superseded") from None
+
+
 def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ..metrics import capture_metrics_snapshot
     from ..orchestrator.decisions import refuse_owner_decision
@@ -710,7 +732,7 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         raise ValueError("actor is derived from the runtime context ('worker' or 'orchestrator') and must not be "
                          "supplied")
     if problems := text_problems(LOG_DECISION_PARAMETERS, args):
-        refuse_reserved(args)
+        _refuse_reserved(args)
         refuse_problems(problems)
     evidence = args.get("evidence")
     if isinstance(evidence, str) and evidence.strip():

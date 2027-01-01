@@ -16,13 +16,9 @@ from typing import Any, Mapping, NamedTuple, Optional, Sequence
 from .findings_ledger import (
     newest_round_has_evidence, review_reports, unfinished_verify_cards, unit_builds, unit_receipts,
 )
-from .retry_assessment import (
-    assesses_build, assessment_idempotency_key, assessment_metadata, can_assess,
-    decision_effect, ledger_open_code_ids, newest_run_id,
-)
+from .retry_assessment import can_assess, decision_effect
 from .review_correction import (
-    FindingFacts, ReviewTarget, assessment_stamps, base_record_ids, completed_run, contradicts_target, delivery_target,
-    recorded_base, stamped_for,
+    FindingFacts, ReviewTarget, base_record_ids, completed_run, contradicts_target, delivery_target, recorded_base,
 )
 from .rounds import round_lanes
 
@@ -62,11 +58,10 @@ class RetryFacts(NamedTuple):
 def _assessed_build(facts: RetryFacts, card: Mapping[str, Any]) -> tuple[Mapping[str, Any], int]:
     """``(Build, its round)`` that ``card`` assesses; `TermsReplaced` unless it is the Unit's newest Build and its round
     is finished, any other ``ValueError`` when ``card`` is stamped for another Repository, Workstream or Unit."""
-    if assessment_stamps(card.get("body")) != (facts.repo["repo"], facts.workstream, facts.unit) \
-            or not stamped_for(card.get("body"), facts.unit):
-        raise ValueError(f"assessment Card {card['id']} is not stamped for this Repository, Workstream and Unit")
+    if (card["repository"], card["workstream"], card["unit"]) != (facts.repo["repo"], facts.workstream, facts.unit):
+        raise ValueError("The assessment belongs to different work.")
     builds = unit_builds(facts.cards, facts.unit)
-    if not builds or not assesses_build(card, str(builds[-1]["id"])):
+    if not builds or card["builds"] != [b["id"] for b in builds]:
         raise TermsReplaced(f"assessment Card {card['id']} does not assess the Unit's newest Build")
     if not can_assess(builds[-1], unfinished=unfinished_verify_cards(facts.cards, facts.unit),
                       has_evidence=newest_round_has_evidence(facts.cards, facts.runs, facts.receipts, unit=facts.unit)):
@@ -133,7 +128,7 @@ def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict
     target, base, base_records = _delivery(facts, build)
     row = _round_row(facts, build)
     reports = [r for r, lanes in round_lanes(review_reports(facts.cards, facts.runs, unit=facts.unit), number) if lanes]
-    build_id, runs = str(build["id"]), facts.runs.get(card["id"])
+    build_id = str(build["id"])
     reviewed = {
         "effect": decision_effect(facts.mode, choice), "mode": facts.mode, "build_card_id": build_id,
         "build_run_id": completed_run(facts.runs, build)[0].get("id"), "round": number,
@@ -142,8 +137,7 @@ def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict
         "change": {"pr_number": target.pr_number, "branch": target.branch, "base_branch": base, "head_sha": target.head_sha},
         "reviewed_head_sha": _reviewed_head(facts, build, target, base, reports, row)}
     raw = ["factonio-retry-terms", 1, facts.repo["slug"], facts.repo["repo"], facts.workstream, facts.unit, choice, reviewed,
-           assessment_idempotency_key(facts.workstream, facts.unit, build_id), str(card["id"]), newest_run_id(runs),
-           assessment_metadata(runs), ledger_open_code_ids(card.get("body")),
+           card["report_id"], card["result"], card["open_ids"],
            [[r["card_id"], r["run_id"], r["lane"], r["verdict"], r["head_sha"]] for r in reports],
            [str(r["id"]) for r in unit_receipts(facts.receipts, facts.unit)],
            base_records, facts.retries_used, facts.max_retries, facts.spec]

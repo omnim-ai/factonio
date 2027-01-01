@@ -475,6 +475,7 @@ def spawn_build_locked(
             repo_path,
             created,
             facts=dict(overrides, repo=full_repo, slug=slug, forge=repo.get("forge"), host=repo.get("host"),
+                       design_key=design_dir.name if design_dir else None,
                        title=card_title, kind="build", base=target_base,
                        seed_branch=seed_branch, worktree_branch=branch_kwargs.get("branch_name"), stack_parent_pr=stack_parent_pr,
                        parents=parents or []),

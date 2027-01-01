@@ -13,7 +13,6 @@ write the board, through public `hermes_cli.kanban_db` functions.
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import threading
 from contextlib import closing, contextmanager, nullcontext
@@ -38,9 +37,11 @@ from ..foundation.shared_reads import guarded_ro
 from ..foundation.store_kanban import BoardUnavailable, WorkstreamOnOtherBoard, board_health
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX, StateUnknown
-from ..foundation.vocabulary import WORKSTREAM_BOARD_DECISION
+from .. import ledger
 from ..metrics.kpi import card_expected_head
-from ..trail import log_decision_once
+from ..trail.pause import origin_of
+from ..foundation.store_kanban import resolve_board
+from .pause_history import board_stamp
 from ..trail.pause import known_on, origin_board_on, origin_on, read_known, require_writable
 from .pause_history import decision_row, forge_rows, latest, pauses
 from ..trail.store import (
@@ -182,9 +183,7 @@ def read_state(conn: sqlite3.Connection, workstream: str, *, finishing: bool = F
         unknown = CardStateUnknown if open_holds(tasks) else WorkstreamUnrecorded
         raise unknown(f"workstream {workstream!r} has Cards but no Decision Trail entries", workstream)
     board = recorded_board(row, origin_board, has_origin)
-    resumed = resumed_pause_id(row) if row is not None else None
-    holds = _holds_of(conn, row, tasks) if row is not None and resumed else (set(), set())
-    state = settled_state(workstream, row, holds, partial(decision_row, workstream=workstream), open_holds(tasks))
+    state = settled_state(workstream, row, partial(decision_row, workstream=workstream), open_holds(tasks))
     if "unknown" in state:
         held = open_hold_pauses(tasks)
         if finishing and state.get("interrupted") and len(held) == 1 and decision_row(min(held), workstream=workstream) is None:
@@ -198,10 +197,9 @@ def recorded_board(row: Optional[Mapping[str, Any]], origin_board: Optional[str]
     recorded, else its origin row's (its start entry, or the board its first Card recorded, `record_board`); ``None``
     while no row names one, so its first Card may be on any board. shortcut: a start entry that predates recorded
     boards means the board Factonio uses when none is named; upgrade when every live start entry records its board."""
-    board = row_board(row) or origin_board
-    if board is None and has_origin:
-        board = os.path.realpath(resolve_kanban_db_path(None))
-    return board
+    if row and row_board(row) != origin_board and has_origin:
+        raise ledger.LedgerUnavailable("The hold and the accepted request name different boards.")
+    return origin_board or row_board(row)
 
 
 def record_board(conn: sqlite3.Connection, workstream: str) -> None:
@@ -217,9 +215,18 @@ def record_board(conn: sqlite3.Connection, workstream: str) -> None:
         require_own_board(conn, workstream, {"board": recorded_board(row, origin_board, has_origin)})
         return
     here = board_file(conn)
-    log_decision_once(WORKSTREAM_BOARD_DECISION, existing=lambda trail: claimed_board(trail, workstream, here),
-                      workstream=workstream, phase="start", why="Board of the Workstream's first Card",
-                      evidence={"board": here}, result="recorded")
+    if not here:
+        raise CardStateUnknown("The board cannot be identified.", workstream)
+    stamp = board_stamp(here)
+
+    def claim(events: list[ledger.Event]) -> list[ledger.New]:
+        if origin := origin_of(events):
+            if origin.data.get("board") != stamp:
+                raise WorkstreamOnOtherBoard(workstream, resolve_board(origin.data["board"]), here, "creating a Card")
+            return []
+        return [ledger.New("request.accepted", "orchestrator", dict(board=stamp, mode=None, repo="", title=workstream,
+                                                                      request="", repository="", first_card=True, card_id=None))]
+    ledger.append(workstream, claim)
 
 
 def claimed_board(trail_conn: sqlite3.Connection, workstream: str, here: Optional[str],
@@ -232,8 +239,8 @@ def claimed_board(trail_conn: sqlite3.Connection, workstream: str, here: Optiona
     board = recorded_board(row, *origin_board_on(trail_conn, workstream))
     if board is not None and board != here:
         raise WorkstreamOnOtherBoard(workstream, board, here, action)
-    found = origin_on(trail_conn, workstream) or row
-    return str(found["id"]) if found is not None else None
+    origin = origin_on(trail_conn, workstream)
+    return origin.id if origin else str(row["id"]) if row else None
 
 
 def start_board_claim(conn: sqlite3.Connection, workstream: str) -> Callable[[sqlite3.Connection], None]:
@@ -260,16 +267,6 @@ def require_own_board(conn: sqlite3.Connection, workstream: str, state: Mapping[
     here = board_file(conn)
     if state.get("board") is not None and here != state["board"]:
         raise WorkstreamOnOtherBoard(workstream, str(state["board"]), here, action)
-
-
-def _holds_of(conn: sqlite3.Connection, row: Mapping[str, Any], tasks: list[dict[str, Any]]
-              ) -> tuple[set[str], set[str]]:
-    """``(open_hold_pauses, released_hold_pauses)`` on the board resume ``row`` recorded (``conn`` itself, or
-    read-only when another)."""
-    workstream = str(row["workstream"])
-    with _pause_board(conn, row) as held_on, board_errors(workstream):
-        return (open_hold_pauses(tasks if held_on is conn else _read_board(held_on, workstream)),
-                released_hold_pauses(held_on, workstream))
 
 
 def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[str],

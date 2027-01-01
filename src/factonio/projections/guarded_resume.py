@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, Literal, Optional
 
-from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKER_PROFILE
+from ..foundation.vocabulary import WORKER_PROFILE
 from . import interventions as iv
 
 # Events that may follow the block without touching the wait. Every other kind, known or not, refuses.
@@ -34,7 +34,7 @@ def _positive(value: Any) -> bool:
 @dataclass(frozen=True)
 class SavedWait:
     """The original wait a saved, already authorized answer addressed. ``board`` is the real path of its `kanban.db`,
-    ``generation`` its `store_kanban.board_generation` and ``device`` its ``st_dev``, all as saved with the answer.
+    ``generation`` its `store_kanban.board_mark` and ``device`` its ``st_dev``, all as saved with the answer.
     ``ValueError`` names a malformed field, never its value."""
 
     board: str
@@ -220,7 +220,7 @@ def trail_refusal(wait: SavedWait, trail: Row) -> Optional[str]:
     and role-drift row of the Card with its supersession; both in append order) does not prove ``wait``'s board and
     current request revision, or ``None``. A row that names no board never means this one."""
     boards, rows = trail["boards"], [r for r in trail["requests"] if not _earlier_run(wait, r)]
-    if not any(r["decision"] in ORIGIN_DECISIONS for r in boards) \
+    if not any(r["decision"] == "request.accepted" for r in boards) \
             or any(r["evidence"].get("board") != wait.board for r in boards):
         return "board_unproven"
     chain = zip(rows, [None, *rows], [*rows[1:], None], strict=False)

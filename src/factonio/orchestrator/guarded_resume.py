@@ -8,8 +8,8 @@ request tool takes them in the same order, so a correction is either visible to 
 
 Only the pinned Hermes sources and board schema are supported; anything else is refused before Hermes opens the board,
 because its open may create, migrate or repair one.
-shortcut: a board file is known by path, device and inode, so an in-place restore that keeps all three and the same
-rows is not detected, and a board removed between the checks and Hermes's open is re-created empty and then refused
+A backup continuing the board's event history is the same board. A board removed between the checks and
+Hermes's open is re-created empty and then refused
 (issue #532); upgrade when Hermes gives a board an immutable id and an open that never creates.
 """
 
@@ -31,7 +31,8 @@ from typing import Any, Callable, Iterator, NamedTuple, Optional
 from ..foundation.store_kanban import (
     WORKSTREAM_SELECT,
     board_file,
-    board_generation,
+    board_mark,
+    continues_from,
     board_health,
     board_txn,
     open_kanban_ro,
@@ -39,7 +40,7 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.store_kanban import host_add_comment as host_add_comment  # what `worker_questions` writes on `answer_board`
-from ..foundation.vocabulary import ORIGIN_DECISIONS
+from .. import ledger
 from ..projections.guarded_resume import (
     Grant,
     ResumeOutcome,
@@ -57,7 +58,6 @@ from ..trail.store import (
     read_trail_snapshot,
     resolve_db_path,
     trail_health,
-    workstream_rows_on_conn,
 )
 from ..verification.panel_parts.stamps import parse_json_list
 
@@ -148,10 +148,14 @@ def _qualified_host() -> tuple[Callable[..., Any], Unblock]:
     return connect_closing, unblock_task
 
 
-def _require_same_file(wait: SavedWait | BoardFile) -> None:
+def _require_same_file(wait: SavedWait | BoardFile, conn: sqlite3.Connection | None = None) -> None:
     st = os.lstat(wait.board)
-    if (os.path.realpath(wait.board), board_generation(wait.board), st.st_dev, st.st_nlink) != (
-            wait.board, wait.generation, wait.device, 1):
+    try:
+        mark = json.loads(wait.generation)
+    except (ValueError, TypeError):
+        raise _Refused("board_replaced") from None
+    if (os.path.realpath(wait.board) != wait.board or st.st_dev != wait.device or st.st_nlink != 1
+            or conn is not None and not continues_from(conn, mark)):
         raise _Refused("board_replaced")
 
 
@@ -232,6 +236,7 @@ def _board_snapshot(identity: SavedWait | BoardFile, *, qualify: bool = False) -
     with closing(conn), read_snapshot(conn):
         if qualify:
             _require_sound(conn)
+        _require_same_file(identity, conn)
         yield conn
     _require_same_file(identity)
 
@@ -249,8 +254,11 @@ def _require_trail(conn: sqlite3.Connection, wait: SavedWait) -> None:
     marks = ", ".join("?" for _ in BOUND_DECISIONS)
     requests = conn.execute(f"SELECT * FROM decisions WHERE card_id = ? AND decision IN ({marks}) ORDER BY rowid",
                             (wait.card_id, *BOUND_DECISIONS)).fetchall()
+    stamp = hashlib.sha256(os.fsencode(wait.board)).hexdigest()
+    boards = [e.data.get("board") for e in ledger.read(wait.workstream) if e.type == "request.accepted"]
     refusal = trail_refusal(wait, {
-        "boards": workstream_rows_on_conn(conn, wait.workstream, ORIGIN_DECISIONS),
+        "boards": [{"decision": "request.accepted", "evidence": {"board": wait.board if board == stamp else None}}
+                   for board in boards],
         "requests": enrich(conn, requests)})
     if refusal is not None:
         raise _Refused(refusal)
@@ -286,11 +294,15 @@ def answer_board() -> Iterator[tuple[sqlite3.Connection, BoardFile]]:
     back. Host, file and schema are proven as for a release (`Refused`), before Hermes opens the board."""
     connect, _ = _qualified_host()
     real = os.path.realpath(resolve_kanban_db_path())
-    file = BoardFile(real, board_generation(real), os.lstat(real).st_dev)
+    reader = open_kanban_ro(real, strict=True)
+    if reader is None:
+        raise _Refused("board_replaced")
+    with closing(reader):
+        file = BoardFile(real, json.dumps(board_mark(reader)), os.lstat(real).st_dev)
     with _board_snapshot(file, qualify=True):
         pass
     with connect(db_path=Path(real)) as conn, board_txn(conn):
-        _require_same_file(file)
+        _require_same_file(file, conn)
         _require_storage(conn)
         yield conn, file
 
@@ -327,7 +339,7 @@ class _Guard:
         attached = {str(r[1]) for r in conn.execute("PRAGMA database_list").fetchall()} - {"main", "temp"}
         if conn.in_transaction or attached or board_file(conn) != self.wait.board:
             raise _Refused("board_replaced")
-        _require_same_file(self.wait)
+        _require_same_file(self.wait, conn)
         _require_storage(conn)
         conn.execute(f"PRAGMA busy_timeout={_WAIT_MS}")
         conn.create_function(_GUARD, len(_GUARD_ARGS), self._allow)  # never deterministic: SQLite may not cache it
@@ -358,7 +370,7 @@ class _Guard:
             raise _Refused("guard_unproven")
         if (old_id, new_id, run_pointer, schedule) != (wait.card_id, wait.card_id, None, None):
             raise _Refused("unexpected_update")
-        _require_same_file(wait)
+        _require_same_file(wait, conn)
         board = _board_facts(conn, wait)
         refusal = board_refusal(wait, board)
         if refusal is not None:

@@ -501,7 +501,10 @@ def seed(names: Sequence[str]) -> dict[str, str]:
     trail_connect(create=True).close()
     board = store_kanban.resolve_kanban_db_path()
     cards: dict[str, str] = {}
+    from verify_fixture_store import accept
+
     for ws in names:
+        accept(ws)
         row = trail.record_transition("start_workstream", workstream=ws, phase="build", result="spawned",
                                       why="Disposable Verify fixture (tools/verify_fixture.py)")
         if not row or not row.get("id"):

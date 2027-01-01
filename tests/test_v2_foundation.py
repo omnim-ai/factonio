@@ -31,13 +31,14 @@ API = "/api/plugins/factonio"
 
 def _design_question(stream: str, card: str = "t_ds", *, approve: bool = False) -> None:
     """For a board seeded without files, supply only the worker's facts. Use the real question and answer writers."""
-    from factonio import ledger, orchestrator, trail
+    from factonio import ledger, orchestrator
     from factonio.ledger.questions import questions
     from factonio.orchestrator import decisions
     from factonio.verification.decision_host import Caller
 
-    if not trail.read_workstream_rows(stream, ("start_workstream",)):
-        trail.log_decision("start_workstream", workstream=stream, why="Plan")
+    from factonio.orchestrator.run_documents import record_request
+    if not any(e.type == "request.accepted" for e in ledger.read(stream)):
+        record_request(stream, None, mode=None, first_card=True, title=stream, request="Plan", repo="acme-api", repository="acme/api")
     facts = dict(stream=stream, card_id=card, run_id=1, repository="acme/api", slug="acme-api", unit=None,
                  version="a" * 64, key="b" * 12, names=["DESIGN.md", "preview.html"], files="c" * 64)
     question = decisions.ask(stream, "design", facts, None)["question_id"]

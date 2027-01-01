@@ -189,6 +189,12 @@ class TestSpecialistRejectionStampRule(_Rule, fresh._SpecialistBoard):
         with connect_closing() as conn:
             cid = kb.create_task(conn, title="[build] retry", body=body, assignee="factonio", tenant=v2s.WS,
                                  skills=["factonio:build"])
+            at, seq = conn.execute("SELECT created_at, rowid FROM tasks WHERE id=?", (cid,)).fetchone()
+        from factonio.verification.review_correction import assessment_stamps
+        from tests._repo_fixtures import seed_build
+        repo, stream, unit = assessment_stamps(body)
+        assert repo and stream == self.WS
+        seed_build(stream, cid, unit, repository=repo, created=at, seq=seq, handoff=meta)
         if meta is not None:
             now = int(time.time())
             with closing(sqlite3.connect(self.db)) as conn:

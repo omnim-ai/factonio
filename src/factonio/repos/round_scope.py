@@ -88,7 +88,7 @@ def round_records(repo: str, slug: str, change: int | None, *, named: str | None
                 linked = change and ev["pr_number"] is None and round_matches(ev, {"pr_number": change}, links)
                 owner_slug = slug if belongs(ev) else ev["slug"]
                 records.append(RoundRecord(rid, owner_slug, False, ev, tuple(round_lane_ids(ev)), review.opened.stream,
-                                           parent=ev["parent"], linked_change=change if linked else None))
+                                           parent=ev["parent"], linked_change=change if linked else None, seq=review.opened.seq))
     records.sort(key=lambda r: index[r.decision_id].opened.seq)
     return records, index
 

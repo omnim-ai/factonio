@@ -35,10 +35,15 @@ SHA_A, SHA_B = "a" * 40, "b" * 40
 PANEL = ["openai/gpt-5", "anthropic/claude-opus-4-6"]
 
 
-def _known(ws: str) -> None:
-    """Give ``ws`` the Trail entry Workstream start writes before its first Card (Cards without one: state_unknown)."""
-    from factonio import trail
-
+def _known(ws: str, conn=None) -> None:
+    """Give the fixture a recorded origin on the board it uses."""
+    from factonio import ledger, trail
+    from factonio.foundation.store_kanban import board_file, board_id
+    from factonio.orchestrator.pause_history import board_stamp
+    if not ledger.read(ws):
+        stamp = board_stamp(board_file(conn)) if conn else board_id()
+        ledger.append(ws, lambda _: [ledger.New("request.accepted", "orchestrator", dict(
+            board=stamp, mode=None, request="fixture", repository="", repo="", title=ws, first_card=True))])
     if not trail.query_decisions(workstream=ws, limit=1):
         trail.record_transition("start_workstream", workstream=ws, phase="build", why="seed", result="spawned")
 
@@ -46,7 +51,7 @@ def _known(ws: str) -> None:
 def _create(conn: Any, title: str, *, ws: str = WS, skill: str = "factonio:build", **kw: Any) -> str:
     from hermes_cli import kanban_db as kb
 
-    _known(ws)
+    _known(ws, conn)
     return kb.create_task(conn, title=title, assignee="factonio", tenant=ws, skills=[skill], **kw)
 
 
@@ -72,7 +77,16 @@ def _rows(decision: str, ws: str = WS) -> list[dict[str, Any]]:
 
     from factonio.orchestrator.pause_history import pauses
 
-    if decision == "mechanical_verify":
+    if decision in ("archive_workstream", "close_change"):
+        from factonio import ledger
+        from factonio.ledger.closures import closure_rows
+        return [r for r in closure_rows([ledger.read(ws)]) if r["decision"] == decision]
+    if decision == "workstream_board":
+        from factonio import ledger
+        from factonio.foundation.store_kanban import resolve_board
+        return [{"id": e.id, "evidence": {"board": resolve_board(e.data["board"])}} for e in ledger.read(ws)
+                if e.type == "request.accepted" and e.data.get("first_card")]
+    if decision in ("mechanical_verify", "restack_change", "rebase_change"):
         from tests._repo_fixtures import _trail_rows
         return _trail_rows(decision, ws)
     command = decision.removesuffix("_workstream")
@@ -278,13 +292,13 @@ class TestPauseCore(unittest.TestCase):
         self.assertTrue(pause_state([{"decision": "note"}, pause, resume])["paused"])
         self.assertEqual(pause_state([resume, pause]), {"paused": False, "decision": resume})
         resumed = {"decision": "resume", "id": "r", "evidence": {"pause_decision_id": "p"}}
-        self.assertEqual(pause_state([resumed, pause], {"p"}), {"paused": True, "decision": resumed, "resuming": "p"})
-        self.assertEqual(pause_state([resumed], {"q"}, {"p"}), {"paused": False, "decision": resumed})
-        # finding 18: only a hold the resume completed finishes it; a missing or hand-archived hold does not
-        for open_, released in (((), ()), ({"q"}, {"q"}), ({"p"}, {"p"})):
-            self.assertEqual(pause_state([resumed], open_, released),
-                             {"paused": True, "decision": resumed, "resuming": "p"})
-        self.assertEqual((pause_state([resume], {"p"}), pause_state([pause], {"p"})),
+        self.assertEqual(pause_state([resumed, pause]), {"paused": True, "decision": resumed, "resuming": "p"})
+        settled = dict(resumed, result="resumed")
+        self.assertEqual(pause_state([settled, pause]), {"paused": False, "decision": settled})
+        for result in (None, "resuming", "unknown"):
+            intent = dict(resumed, result=result)
+            self.assertEqual(pause_state([intent, settled]), {"paused": True, "decision": intent, "resuming": "p"})
+        self.assertEqual((pause_state([resume]), pause_state([pause])),
                          ({"paused": False, "decision": resume}, {"paused": True, "decision": pause}))
 
     def test_resume_plan_archives_every_unfinished_verify_card_and_releases_other_held_work(self):
@@ -1246,10 +1260,8 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
             self.assertEqual((R.resume_workstream(WS)["started"], len(verify_cards())), ([], 2))
 
 
-    def test_a_build_without_a_head_reads_its_branch_and_refuses_while_it_is_gone(self):
-        """UC14: the Build recorded a branch but no commit and did not land; with its branch gone resume refuses
-        naming the Build and changes nothing, and once the branch is back the held check is archived and one fresh
-        round starts at the branch head."""
+    def test_a_build_without_a_head_refuses_until_it_hands_over_its_commit(self):
+        """A branch alone cannot replace a missing handoff, even once the branch is back."""
         from hermes_cli import kanban_db as kb
 
         from factonio.foundation.vocabulary import StateUnknown
@@ -1269,12 +1281,16 @@ class TestResumeInvalidatesStaleEvidence(unittest.TestCase):
                 kb.complete_task(conn, build, result="ok", summary="no head", force=True,
                                  metadata={"branch": "feat/n", "repo": entry["repo"]})
             before = _rows("pause_workstream") + _rows("resume_workstream")
-            with self.assertRaisesRegex(StateUnknown, f"state_unknown: .*build {build} recorded no head") as refused:
+            with self.assertRaisesRegex(StateUnknown, f"state_unknown: .*build {build} recorded no target or head") as refused:
                 R.resume_workstream(WS)
             self.assertEqual((refused.exception.blocked_by, refused.exception.workstream), ("state_unknown", WS))
             self.assertEqual((_rows("pause_workstream") + _rows("resume_workstream"), _status(held), len(_open_holds())),
                              (before, "todo", 1))
             head = _branch(repo, "feat/n")
+            with self.assertRaisesRegex(StateUnknown, build):
+                R.resume_workstream(WS)
+            seed_build(WS, build, None, repository=entry["repo"], created=created, seq=seq,
+                       handoff={"branch": "feat/n", "head_sha": head})
             with mock.patch("factonio.orchestrator.spawn_verification_pair",
                             side_effect=lambda _r, _w, **kw: _fake_round(entry, kw)) as spawn:
                 done = R.resume_workstream(WS)
@@ -1405,7 +1421,9 @@ class TestResumeGrantsNoApproval(unittest.TestCase):
             names = {r["decision"] for r in trail.query_decisions(workstream=WS, limit=500)}
             self.assertEqual(names, {"start_workstream"})
             from factonio import ledger
-            self.assertEqual([e.data["kind"] for e in ledger.read(WS)], ["pause", "resume"])
+            self.assertEqual([(e.type, e.data.get("kind")) for e in ledger.read(WS)], [
+                ("request.accepted", None), ("decision.made", "pause"), ("decision.made", "resume"),
+                ("action.requested", "release_hold"), ("action.settled", None)])
 
 
 class TestOwnerOnlyAndCli(unittest.TestCase):

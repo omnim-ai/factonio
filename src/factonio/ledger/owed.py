@@ -29,7 +29,10 @@ _ACTIONS = {
 def _running_since(events: list[Event]) -> str | None:
     """When the owner last let this work go on; ``""`` when nobody ever stopped it, None while it is paused."""
     held = next((e for e in reversed(events) if e.cause is None and e.data.get("kind") in ("pause", "resume")), None)
-    return "" if held is None else held.at if held.data["kind"] == "resume" else None
+    if held is None:
+        return ""
+    releases = {e.id for e in events if e.type == "action.requested" and e.cause == held.id and e.data["kind"] == "release_hold"}
+    return next((e.at for e in events if e.type == "action.settled" and e.cause in releases and e.data["outcome"] == "done"), None)
 
 
 def delayed() -> list[dict[str, Any]]:

@@ -382,7 +382,10 @@ from hermes_cli.kanban_db_connect import connect_closing
 from hermes_cli.plugins import PluginManager
 
 with connect_closing() as conn:
-    card = kb.create_task(conn, title="[assess] Check", assignee="factonio", skills=["factonio:assess"])
+    stream = 'revision-' + sys.argv[1]
+    body = (f"- Repository: `acme/api`\\n- Workstream: `{stream}`\\n- Unit: `u1`\\n"
+            "- Previous Build Card: `t_first` (first)\\n- Previous Build Card: `t_retry` (retry)\\n")
+    card = kb.create_task(conn, title="[assess] Check", assignee="factonio", tenant=stream, body=body, skills=["factonio:assess"])
     claim = kb.claim_task(conn, card)
     os.environ.update(HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(claim.current_run_id))
 manager = PluginManager()
@@ -422,7 +425,14 @@ print(json.dumps([first, completion, refusal]))
             env.update(HOME=str(home), HERMES_HOME=str(profile),
                        HERMES_KANBAN_DB=str(profile / "kanban.db"), HERMES_DISABLE_LAZY_INSTALLS="1")
             results = {}
+            from tests._repo_fixtures import seed_build, seed_mode
             for mode in ("advance", "fresh"):
+                # Seed outside the worker so the first import still comes from real plugin discovery.
+                with mock.patch.dict(os.environ, env, clear=True):
+                    stream = "revision-" + mode
+                    seed_mode(stream, "feature", "t_define")
+                    for i, cid in enumerate(("t_first", "t_retry"), 1):
+                        seed_build(stream, cid, "u1", repository="acme/api", created=i, seq=i, handoff={})
                 proc = subprocess.run([sys.executable, "-B", "-c", worker, mode], cwd=home, env=env,
                                       text=True, capture_output=True, timeout=120)
                 self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])

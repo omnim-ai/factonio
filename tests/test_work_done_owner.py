@@ -236,6 +236,8 @@ class TestChangedSince(Owner):
             review = self.review()
             self.assertIn("shut", [e["workstream"] for e in review["entries"]])
             _forge("shut", 970, "OPEN")
+            # Reopened and handed over again, not just an old gate snapshot.
+            _insert(home, "shut", [_build("t_reopened", 970)])
             said = self.outcomes(self.confirm(review))
             self.assertEqual(said.pop("shut"), ("refused", "1 Unit has a Change that is neither merged nor closed."))
             self.assertEqual((set(said.values()), _closures(home)["shut"]), ({("done", None)}, 0))
@@ -613,6 +615,9 @@ class TestManyNames(Owner):
 
     def test_a_title_a_response_hides_part_of_is_confirmed_as_it_was_served(self) -> None:
         with self.store() as home:
+            from factonio.orchestrator.run_documents import record_request
+            record_request("hid", None, mode=None, first_card=True, title="hid", request="Read holdout/kestrel.md first",
+                           repo="acme-api", repository=REPO)
             trail.record_transition("start_workstream", workstream="hid", phase="build", why="Read holdout/kestrel.md first", result="spawned")
             _insert(home, "hid", [_build("t_h", 77)])
             _merge("hid", 77)

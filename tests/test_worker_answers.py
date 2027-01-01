@@ -152,13 +152,26 @@ class TestCore(_Boards):
         actions.run(self._release(card))
         self.assertEqual(self._effects(card)[2], ["commented", "unblocked"])
 
-    def test_no_delivery_on_a_replaced_board_with_identical_rows(self):
+    def test_delivery_on_restored_board_requires_the_same_history(self):
+        card = self._question()
+        one = self._pending(card)
+        copy = self.board.with_name("copy.db")
+        with contextlib.closing(sqlite3.connect(self.board)) as src, contextlib.closing(sqlite3.connect(copy)) as dst:
+            src.backup(dst)
+        os.replace(copy, self.board)
+        actions.run(self._release(card))
+        self.assertEqual(self._post(one)[1]["delivery"], "done")
+        self.assertEqual(self._effects(card)[2:], (["commented", "unblocked"], 1))
+
+    def test_no_delivery_on_a_replaced_board_with_a_different_history(self):
         card = self._question()
         one = self._pending(card)
         before = self._effects(card)
         copy = self.board.with_name("copy.db")
         with contextlib.closing(sqlite3.connect(self.board)) as src, contextlib.closing(sqlite3.connect(copy)) as dst:
             src.backup(dst)
+            with dst:
+                dst.execute("UPDATE task_events SET created_at=created_at-1 WHERE kind='blocked'")
         os.replace(copy, self.board)
         actions.run(self._release(card))
         self.assertEqual(self._post(one)[1]["delivery"], "refused")

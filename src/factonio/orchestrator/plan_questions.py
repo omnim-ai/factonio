@@ -24,18 +24,12 @@ from .common import facade
 def review_stamp(stream: str) -> tuple[Any, ...]:
     """Cheap local invalidation only. Answers and actions always read the actual bytes."""
     from ..config.config import repos_store_path
-    from ..foundation.store_kanban import open_board_ro, KANBAN_WORKSTREAM_COLUMN
+    from .. import ledger
+    from ..foundation.vocabulary import CONTRACT_VERSIONS_DIR
 
     run = runs_root() / safe_workstream_dirname(stream)
-    from ..foundation.vocabulary import CONTRACT_VERSIONS_DIR
     files = [repos_store_path(), run / "designs", run / "holdout", run / CONTRACT_VERSIONS_DIR]
-    with open_board_ro() as conn:
-        cards = tuple(tuple(row) for row in conn.execute(
-            f"SELECT id, status, length(body), (SELECT max(id) FROM task_runs WHERE task_id=tasks.id) "
-            f"FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN}=? "
-            "AND skills LIKE '%factonio:design%' ORDER BY rowid", (stream,)))
-    from .. import ledger
-    stamp: list[Any] = [run, cards, ledger.latest_id()]
+    stamp: list[Any] = [run, ledger.latest_id()]
     for path in files:
         try:
             info = path.lstat()

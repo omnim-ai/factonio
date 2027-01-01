@@ -3,6 +3,10 @@ the zero-I/O cases over them that it runs first."""
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import sqlite3
 import unittest
 from typing import Any, Callable, Optional
 
@@ -21,6 +25,36 @@ def _open(*ids: str, status: str = "open") -> list[dict[str, str]]:
 
 def _corrects(*ids: str, proof: str = "p") -> list[dict[str, Any]]:
     return [{"finding_ids": list(ids), "scope": "s", "proof": proof}]
+
+
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(os.environ["HERMES_KANBAN_DB"])
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _complete(card_id: str, meta: dict[str, Any], status: str = "done") -> None:
+    from factonio import ledger
+    from factonio.entrypoints.agent_tools_verify_handoff import record_build
+    from factonio.ledger.builds import builds
+    from tests._repo_fixtures import seed_assessment, seed_check
+
+    with contextlib.closing(_db()) as conn, conn:
+        row = conn.execute("SELECT *, tenant AS workstream, rowid AS seq FROM tasks WHERE id=?", (card_id,)).fetchone()
+        if status == "done" and row and "factonio:assess" in (row["skills"] or ""):
+            run = conn.execute("SELECT coalesce(max(id), 0)+1 FROM task_runs").fetchone()[0]
+            seed_assessment(dict(row, current_run_id=run), meta)
+        if status == "done" and row and "factonio:build" in (row["skills"] or ""):
+            [attempt] = [a for g in builds(ledger.read(row["tenant"])).values() for a in g.attempts if a.card_id == card_id]
+            owed = attempt.start.data["mandatory"]
+            if owed and "corrections" not in meta:
+                meta = dict(meta, corrections=_corrects(*owed))
+            record_build(card_id, meta)
+        if status == "done" and row and any(f"factonio:verify-{lane}" in (row["skills"] or "") for lane in ("code", "behavior")):
+            seed_check(row["tenant"], card_id, **meta)
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card_id))
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                     "VALUES (?, 'factonio', 'done', 1, 2, 'completed', ?)", (card_id, json.dumps(meta)))
 
 
 def repeat_facts(*edits: Edit, lane: str = "code") -> Board:
@@ -187,7 +221,7 @@ class TestRepeatedBlockerCore(unittest.TestCase):
 
     def test_only_a_decision_on_this_builds_assessment_ends_a_stored_or_fresh_wait(self):
         plain = "## H\n- Unit: `u1`\n- Previous Build Card: `t_b1` (x)\n- Previous Build Card: `t_b2` (x)\n"
-        stored, fresh, gov = ["a#1"], ["b#1"], {"assessment_card_id": "t_as"}
+        stored, fresh, gov = ["a#1"], ["b#1"], {"assessment_card_id": "t_as", "build": "t_b2"}
         for name, body, build_id, dec, repeats, expected in (
                 ("stored outlives a cleared recheck", ra.stamp_repeated_blockers(plain, stored), "t_b2", None, [], stored),
                 ("stored wins over fresh", ra.stamp_repeated_blockers(plain, stored), "t_b2", None, fresh, stored),
@@ -199,7 +233,8 @@ class TestRepeatedBlockerCore(unittest.TestCase):
                 tasks = [{"id": "t_as", "title": "[assess] x", "body": body, "created_at": 1}]
                 self.assertEqual(ra.early_wait(tasks, "u1", build_id, dec, repeats), expected)
                 self.assertEqual(ra.build_assessment(tasks, "u1", build_id) is not None, build_id == "t_b2")
-        self.assertEqual(ra.early_wait([], "u1", "t_b2", gov, fresh), fresh)
+        self.assertEqual(ra.early_wait([], "u1", "t_b2", gov, fresh), [], "the decision survives deletion")
+        self.assertEqual(ra.early_wait([], "u1", "t_b2", None, fresh), fresh)
 
     def test_only_recorded_links_confirm_a_repeat(self):
         for name, edits in {"code": (), **LINKED}.items():

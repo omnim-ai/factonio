@@ -23,6 +23,9 @@ from tests.test_workstream_pause_stores import _cli
 def _rows(name: str, ws: Any = WS) -> list[dict[str, Any]]:
     if name == "done":
         return [{"id": e.id, "decision": e.type, "result": e.data["kind"], "evidence": e.data} for e in _done(ws)]
+    if name in ("archive_workstream", "close_change"):
+        from tests.test_close_archive import _rows as actions
+        return [r for r in reversed(actions(name)) if not ws or r["workstream"] == ws]
     return _trail_rows(name, ws)
 
 
@@ -83,6 +86,9 @@ def _publish(card: str, board: Optional[str], number: int = 21, repo: str = REPO
                      "(?, 'factonio', 'completed', 1, 2, 'completed', ?)",
                      (card, json.dumps({"repo": repo, "pr_number": number})))
         conn.commit()
+        from tests._repo_fixtures import seed_build
+        stream = conn.execute("SELECT tenant FROM tasks WHERE id=?", (card,)).fetchone()[0]
+        seed_build(stream, card, card, repository=repo, created=1, seq=1, handoff=dict(pr_number=number))
     return card
 
 
@@ -304,8 +310,8 @@ class TestCloseOwningBoard(unittest.TestCase):
 
     def _refused(self, b: _Boards, *, here: Path, lives_on: Path, **kw: Any) -> None:
         before = _state(b)
-        for record_trail in (True, False, True):
-            res = self._close(record_trail=record_trail, **kw)
+        for _ in range(3):
+            res = self._close(**kw)
             self._untouched(res, "other_board")
             self.assertEqual((res["workstream"], res["board"], res["workstream_board"]), (WS, str(here), str(lives_on)))
         self.assertEqual(_state(b), before)
@@ -361,9 +367,9 @@ class TestCloseOwningBoard(unittest.TestCase):
             card = _add(None)
             with _broken_trails() as states:
                 for missing in states:
-                    for record_trail in (True, False):
-                        with self.subTest(missing=missing, record_trail=record_trail):
-                            self._untouched(self._close(workstream=WS, record_trail=record_trail), "state_unknown")
+                    for attempt in range(2):
+                        with self.subTest(missing=missing, attempt=attempt):
+                            self._untouched(self._close(workstream=WS), "state_unknown")
                             self.assertEqual(_status(card), "ready")
             before = _state(b)
             with mock.patch("factonio.foundation.host_bindings._ARCHIVE_GATE", []):
@@ -549,16 +555,15 @@ class TestCloseOwningBoard(unittest.TestCase):
         from factonio.trail.store import resolve_db_path
 
         expected: dict[str, Any] = {}
-        for trail, logged in (("healthy", True), ("healthy", False), ("missing", True), ("missing", False),
-                              ("empty", True), ("corrupt", True), ("incomplete", True)):
-            with self.subTest(trail=trail, logged=logged), _boards() as b:
+        for trail in ("healthy", "missing", "empty", "corrupt", "incomplete"):
+            with self.subTest(trail=trail), _boards() as b:
                 _record("start_workstream", b.default)
                 (b.home / "corrupt.db").write_bytes(b"not sqlite" * 100)
                 path = resolve_db_path(None)
                 if trail != "healthy":
                     _break_trail(path, trail)
                     kept = _files(path)
-                got = self._change_only_closes(b, record_trail=logged)
+                got = self._change_only_closes(b)
                 expected = expected or got
                 self.assertEqual(got, expected)
                 if trail == "healthy":
@@ -567,7 +572,7 @@ class TestCloseOwningBoard(unittest.TestCase):
                     self.assertEqual(rows, [
                         ("abandoned", 22, None), ("abandoned", 21, WS), ("abandoned", 21, WS), ("refused", 23, WS),
                         ("refused", 24, None), ("refused", 22, None), ("refused", 22, None), ("refused", 22, None),
-                        ("error", 25, None)] if logged else [])
+                        ("error", 25, None)])
                     continue
                 self.assertEqual(_files(path), kept)
                 self.gh, wide = FakeGh({22: "OPEN"}), {"workstream": WS, "board": "other"}

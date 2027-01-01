@@ -14,7 +14,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Optional
 
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, load_card_parents, open_kanban_ro
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, WORKER_PROFILE
 from ..verification.panel import classify_phase, non_review_verdict
 from ..verification.retry_charges import RetryRecords
@@ -98,6 +98,21 @@ def _discover_session_scope(conn: sqlite3.Connection, session_id: str, assignee:
     workstream_ids = {r["workstream"] for r in rows if str(r["workstream"] or "").strip()}
     loose = {r["id"] for r in rows if not str(r["workstream"] or "").strip()}
     return sorted(workstream_ids), sorted(loose)
+
+
+def accepted_streams(conn: sqlite3.Connection, histories: Mapping[str, list[Any]]) -> set[str]:
+    """An accepted start survives Card loss. An interrupted delivery never entered the board."""
+    from ..ledger.plans import governing_plan
+
+    names = {name for name, history in histories.items() if (origin := governing_plan(history).origin)
+             and (origin.data.get("card_id") or origin.data.get("skip_define") or any(e.type == "plan.submitted" for e in history))}
+    if names:
+        from ..ledger import closures
+        names = {name for name in names if not closures.archived(histories[name])}
+        archived = conn.execute(f"SELECT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE assignee=? GROUP BY {KANBAN_WORKSTREAM_COLUMN} "
+                                "HAVING min(status='archived')=1", (WORKER_PROFILE,))
+        names.difference_update(row[0] for row in archived)
+    return names
 
 
 def scope_workstream_ids(conn: sqlite3.Connection, session_id: Optional[str], assignee: str = WORKER_PROFILE
@@ -195,22 +210,6 @@ def verdict_counts(cards: Iterable[Mapping[str, Any]]) -> dict[str, tuple[int, i
             inconclusive += 1
         out[key] = (rejected, inconclusive)
     return out
-
-
-def load_card_parents(conn: sqlite3.Connection, task_ids: list[Any], *, strict: bool = False) -> dict[str, list[str]]:
-    """Parent ids of ``task_ids`` from ``task_links`` (else legacy ``task_deps``); ``{}`` when neither is readable.
-    ``strict`` skips only a missing ``task_links`` and raises any other read error: ``{}`` means the read succeeded."""
-    for link_table in ("task_links", "task_deps"):
-        try:
-            parents_by_child: dict[str, list[str]] = {}
-            query = f"SELECT parent_id, child_id FROM {link_table} WHERE child_id IN ({{placeholders}})"
-            for edge in chunked_in_query(conn, query, task_ids):
-                parents_by_child.setdefault(edge["child_id"], []).append(edge["parent_id"])
-            return parents_by_child
-        except sqlite3.Error as exc:
-            if strict and (link_table == "task_deps" or str(exc) != "no such table: task_links"):
-                raise
-    return {}
 
 
 def linked_cards(db_path: Path, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -312,6 +311,18 @@ def _overlay_specialists(review: Round, live: dict[str, dict[str, Any]], page: d
         page.get(check.card, {}).update(fields)
 
 
+def _visible_rounds(records: RetryRecords, stream: str) -> Iterable[Iterable[Round]]:
+    """A lost reviewer is still owed. A closed Change or an explicit archive retires the round."""
+    from ..ledger.closures import archived, closure_rows
+    events = list((records.handoffs or {}).get(stream, ()))
+    if archived(events):
+        return
+    closed = {(r["repo_slug"].lower(), r["evidence"]["change_id"]) for r in closure_rows([events])
+              if r["evidence"].get("change_closed")}
+    for history in (records.rounds or {}).get(stream, {}).values():
+        yield [r for r in history if (r.opened.data["repo"].lower(), r.opened.data["pr_number"]) not in closed]
+
+
 def _overlay(records: RetryRecords, complete: dict[str, list[dict[str, Any]]], page: dict[str, dict[str, Any]],
              missing: list[dict[str, Any]]) -> None:
     from ..foundation.vocabulary import parse_iso
@@ -320,7 +331,7 @@ def _overlay(records: RetryRecords, complete: dict[str, list[dict[str, Any]]], p
         live = {c["id"]: c for c in cards}
         groups = records.units(stream)
         parents = _review_parents(records, stream, live, page)
-        for history in (records.rounds or {}).get(stream, {}).values():
+        for history in _visible_rounds(records, stream):
             for review in history:
                 _overlay_specialists(review, live, page)
                 ev = review.opened.data

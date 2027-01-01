@@ -6,11 +6,12 @@ from typing import Any, Callable, Iterable, Mapping
 
 from . import Event, LedgerUnavailable, attempts
 from .builds import Attempt, UnitBuilds, builds
-from .landings import Delivery, landing_rows
+from .landings import Delivery as Delivery, landing_rows
 from .plans import governing_plan, plan_in_force, unit_promise
 from .publications import publication_rows
 
 Row = dict[str, Any]
+SEEN = "change_seen"  # what the forge said about a Change when somebody asked whether the work is done
 CHANGE_EVENTS = ("request.accepted", "attempt.started", "attempt.reported", "action.requested", "decision.asked", "decision.made")
 
 
@@ -106,7 +107,7 @@ def _names_card(row: Row, attempt: Attempt) -> bool:
             and _of_card(attempt, ev.get("head_branch")))
 
 
-def _receipt(attempt: Attempt, landings: list[Row], publications: list[Row]) -> Row | None:
+def _numbers(attempt: Attempt, publications: list[Row]) -> set[int]:
     start = attempt.start.data
     names = {start["repo"].lower(), start["slug"].lower()}
     report = attempt.report.data if attempt.report else None
@@ -123,6 +124,14 @@ def _receipt(attempt: Attempt, landings: list[Row], publications: list[Row]) -> 
                            and str(p["evidence"].get("repo")).lower() in names
                            and p["evidence"].get("branch") == report["branch"]
                            and p["evidence"].get("head_sha") == report["head"])
+    return numbers
+
+
+def _receipt(attempt: Attempt, landings: list[Row], publications: list[Row]) -> Row | None:
+    start = attempt.start.data
+    names = {start["repo"].lower(), start["slug"].lower()}
+    report = attempt.report.data if attempt.report else None
+    numbers = _numbers(attempt, publications)
     for row in landings:
         ev = row["evidence"]
         repo = ev.get("repo", row["repo_slug"])
@@ -173,7 +182,58 @@ def landed_units(events: list[Event], landings: list[Row], publications: list[Ro
     return Delivery({unit: landed(unit, group) for unit, group in builds(events).items()}, plan.unit_ids, waiting)
 
 
+def _handed_over(events: list[Event], landed: list[Row], closed: list[Row], published: list[Row]) -> dict[str, Row]:
+    """Each Change a Build handed over, by key. A receipt says how it ended. Without one, the last look at the forge says it."""
+    seen = {(e.data.get("repo"), e.data.get("change_id")): e for e in events if e.type == "observation.recorded" and e.data["kind"] == SEEN}
+    changes: dict[str, Row] = {}
+    for attempt in reported_changes([events]):
+        assert attempt.report
+        data = attempt.report.data
+        if data.get("duplicate_of") and not data["head"]:
+            continue
+        repo = attempt.start.data["repo"].lower()
+        change = data.get("change_id") or data["branch"]
+        key = f"pr:{repo}#{change}" if isinstance(change, int) else f"local:{change}"
+        state = ("merged" if _receipt(attempt, landed, published) else
+                 "closed" if (receipt := _receipt(attempt, closed, published)) and receipt["seq"] > attempt.report.seq else None)
+        names = {key: change}
+        if not isinstance(change, int):
+            names.update({f"pr:{repo}#{number}": number for number in sorted(_numbers(attempt, published))})
+        for name, number in names.items():
+            look = seen.get((repo, number))
+            looked = look.data.get("state", "open") if look and look.seq > attempt.report.seq else "open"
+            changes[name] = dict(key=name, change_id=number, state=state or looked, receipt=bool(state))
+    return changes
+
+
 def deliveries(histories: Mapping[str, list[Event]], names: Iterable[str]) -> dict[str, Delivery]:
     landed = landing_rows(histories.values(), complete=True)
     published = publication_rows(histories.values(), complete=True)
-    return {name: landed_units(histories.get(name, []), landed, published) for name in names}
+    from .closures import closure_rows
+    closed = [r for r in closure_rows(histories.values()) if r["evidence"].get("change_closed") is True]
+    result: dict[str, Delivery] = {}
+    for name in names:
+        events = histories.get(name, [])
+        delivery = landed_units(events, landed, published)
+        pending = (f"unit:{request.data.get('unit') or 'Build awaiting confirmation'}"
+                   for request, end in attempts(events, "build_card") if not end)
+        changes: dict[str, Row] = {key: dict(key=key, change_id=None, state="unknown") for key in pending}
+        changes.update(_handed_over(events, landed, closed, published))
+        duplicates = []
+        for unit, group in builds(events).items():
+            last = group.attempts[-1]
+            for attempt in group.attempts:
+                duplicate = attempt.report and attempt.report.data.get("duplicate_of")
+                if not duplicate and (attempt != last or attempt.report or _receipt(attempt, landed, published)):
+                    continue
+                key = f"card:{attempt.card_id}"
+                row = dict(key=key, change_id=None, state="unknown")
+                if not attempt.report:
+                    row["unreported"] = attempt.card_id  # whether its worker still exists is the board's to say
+                if duplicate and unit is None and not attempt.start.data["mandatory"]:
+                    duplicates.append(row)
+                else:
+                    changes[key] = row
+        ordered = sorted(changes.values(), key=lambda row: not row["key"].startswith("pr:"))
+        result[name] = Delivery(delivery.units, delivery.required, delivery.waiting, tuple(ordered), tuple(duplicates))
+    return result

@@ -12,6 +12,7 @@ import stat
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import groupby
@@ -198,29 +199,37 @@ def read(stream: str) -> list[Event]:
             return _events(db, stream)
 
 
+_Page = tuple[Path, frozenset[str], dict[str, list[Event]]]
+_page: ContextVar[_Page | None] = ContextVar("ledger_page", default=None)
+
+
+@contextmanager
+def page_histories(types: tuple[str, ...], streams: dict[str, list[Event]]) -> Iterator[None]:
+    """Lend a read-only page's complete stream histories to its nested batch readers."""
+    token = _page.set((ledger_path(), frozenset(types), streams))
+    try:
+        yield
+    finally:
+        _page.reset(token)
+
+
 def histories(event_type: str | tuple[str, ...], *, unanswered_by: str | None = None) -> dict[str, list[Event]]:
     """One snapshot of matching streams. Skip completed streams before decoding any history on a tick."""
+    types = (event_type,) if isinstance(event_type, str) else event_type
+    page = _page.get()
+    if page is not None and unanswered_by is None and page[1].issuperset(types) and page[0] == ledger_path():
+        return {name: rows for name, rows in page[2].items() if any(e.type in types for e in rows)}
     with _guard() as path:
         if path is None:
             return {}
         with _snapshot(path) as db:
             withdrawn = "decision.withdrawn" if unanswered_by == "decision.made" else None
-            types = (event_type,) if isinstance(event_type, str) else event_type
             slots = ','.join('?' for _ in types)
             rows = db.execute("SELECT * FROM events WHERE stream IN "
                               f"(SELECT stream FROM events WHERE type IN ({slots}) AND id NOT IN "
                               "(SELECT cause FROM events WHERE type IN (?, ?) AND cause IS NOT NULL)) "
                               "ORDER BY stream, seq", (*types, unanswered_by, withdrawn))
             return {name: _history(group) for name, group in groupby(rows, key=lambda row: row[2])}
-
-
-def asked_limits() -> set[str]:
-    with _guard() as path:
-        if path is None:
-            return set()
-        with _snapshot(path) as db:
-            return {key for key, in db.execute("SELECT json_extract(data, '$.facts.request_id') FROM events "
-                                               "WHERE type='decision.asked' AND json_extract(data, '$.kind')='merge_only'")}
 
 
 def asked_handoffs() -> set[tuple[str, str, int | None, int | None]]:

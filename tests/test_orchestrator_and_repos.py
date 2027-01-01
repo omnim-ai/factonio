@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
-from tests._repo_fixtures import _complete, _set_repo_field, assigned_contract, complete_define
+from tests._repo_fixtures import _complete, _set_repo_field, assigned_contract, complete_define, seed_design
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -173,8 +173,9 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             direct = start_workstream("acme/eff", "Quick fix", mode="quick", session_id="s")
             design = spawn_design_card("acme/eff", define["workstream"], title="UI", brief="b", session_id="s")
             (Path(design["design_dir"]) / "DESIGN.md").write_text("# Settings\n")
+            seed_design(design["task_id"])
             _complete(design["task_id"], None)
-            build = spawn_build_card("acme/eff", define["workstream"], "Unit", "Body", session_id="s")
+            build = spawn_build_card("acme/eff", define["workstream"], "Unit", "Body", unit="count", session_id="s")
             repos = list_repos()
             repos["acme-eff"]["models"] = {"build": {"model": "repo-build", "reasoning_effort": "low"}}
             save_repos_store(repos)
@@ -266,9 +267,10 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertTrue(cd_res["ok"])
             self.assertEqual(cd_res["design_provider"]["effective"], "claude-design")
 
-            # 5. Once design/ has artifacts, Implement and Verification cards auto-link it without leaking holdout/
+            # 5. Once handed over, the Design is linked without leaking holdout/.
             ddir = Path(cd_res["design_dir"])
             (ddir / "DESIGN.md").write_text("# Approved Design\n", encoding="utf-8")
+            seed_design(cd_res["task_id"])
             _complete(cd_res["task_id"], None)
 
             impl = spawn_build_card(
@@ -276,6 +278,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 workstream,
                 "Implement refreshed dashboard",
                 "Apply approved design tokens.",
+                unit="count",
                 parents=[cd_res["task_id"]],
                 session_id="sess_ui",
             )

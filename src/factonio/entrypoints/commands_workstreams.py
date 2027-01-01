@@ -585,6 +585,7 @@ def _print_close_change(res: dict[str, Any]) -> None:
 
 def handle_close_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..repos import close_pr
+    from .commands_decision_host import owner_caller
 
     res = close_pr(
         args.repo,
@@ -596,7 +597,7 @@ def handle_close_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
         workstream=args.workstream,
         card_id=args.card_id,
         why=args.why,
-        actor="cli",
+        actor=owner_caller(as_json, anyone=True),
     )
     if as_json:
         emit_json(res)
@@ -625,8 +626,9 @@ def _print_archive(res: dict[str, Any]) -> None:
 
 def handle_archive(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..repos import archive_workstream
+    from .commands_decision_host import owner_caller
 
-    res = archive_workstream(args.workstream, why=args.why, repo_spec=args.repo, actor="cli")
+    res = archive_workstream(args.workstream, why=args.why, repo_spec=args.repo, actor=owner_caller(as_json, anyone=True))
     if as_json:
         emit_json(res)
     else:

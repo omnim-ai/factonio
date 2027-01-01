@@ -99,6 +99,13 @@ def _add(board: Optional[str], ws: str = WS, status: str = "ready") -> str:
 def _record(decision: str, board: Optional[Path] = None) -> None:
     from factonio import trail
 
+    if decision in ("start_workstream", "workstream_board"):
+        from factonio import ledger
+        from factonio.foundation.store_kanban import board_id
+        from factonio.orchestrator.pause_history import board_stamp
+        stamp = board_stamp(str(board)) if board else board_id()
+        ledger.append(WS, lambda _: [ledger.New("request.accepted", "orchestrator", dict(
+            board=stamp, request="fixture", title=WS, mode=None, repo="", repository="", first_card=True))])
     trail.record_transition(decision, workstream=WS, phase="start", why="seed", result="recorded",
                             evidence={"board": str(board)} if board else {})
 
@@ -124,8 +131,8 @@ class TestArchiveOwningBoard(unittest.TestCase):
         from factonio.repos import archive_workstream
 
         before = _state(b)
-        for record_trail in (True, False, True):  # a repeat cannot turn into success either
-            res = archive_workstream(WS, record_trail=record_trail, **target)
+        for _ in range(3):  # a repeat cannot turn into success either
+            res = archive_workstream(WS, **target)
             self.assertEqual((res["ok"], res["archived"], res["already_archived"], res["refused"], res["blocked_by"]),
                              (False, False, False, True, "other_board"), res)
             self.assertEqual((res["archived_count"], res["archived_card_ids"], res["running_card_ids"]), (0, [], []))
@@ -211,8 +218,8 @@ class TestArchiveOwningBoard(unittest.TestCase):
                     trail_db.unlink()
                     if broken is not None:
                         trail_db.write_bytes(broken)
-                    for record_trail in (True, False):
-                        res = archive_workstream(WS, board="other", record_trail=record_trail)
+                    for _ in range(2):
+                        res = archive_workstream(WS, board="other")
                         self.assertEqual((res["ok"], res["archived"], res["db_error"], res["blocked_by"]),
                                          (False, False, True, "state_unknown"), res)
                     with _board("other") as conn:

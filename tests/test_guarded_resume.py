@@ -60,7 +60,7 @@ class TestDecision(unittest.TestCase):
 
     def setUp(self) -> None:
         self.trail: dict[str, Any] = {
-            "boards": [{"decision": "start_workstream", "evidence": {"board": "/b/kanban.db"}}],
+            "boards": [{"decision": "request.accepted", "evidence": {"board": "/b/kanban.db"}}],
             "requests": [_request_row("d_old", run=5), _request_row("d_1", by=("d_2",)), _request_row("d_2", after="d_1")]}
         request, _ = iv.validate_request(self.trail["requests"][-1]["evidence"])
         assert request is not None
@@ -361,14 +361,16 @@ class TestGuardedResume(unittest.TestCase):
 
     def _saved(self, card: str, run: int, comment: int) -> core.SavedWait:
         """The snapshot the answer owner saves with an answer."""
-        from factonio.foundation.store_kanban import board_generation
+        from factonio.foundation.store_kanban import board_mark
+        with contextlib.closing(sqlite3.connect(self.board)) as conn:
+            generation = json.dumps(board_mark(conn))
 
         (row,) = [r for r in self._requests(card) if not r["is_superseded"] and r["evidence"]["run_id"] == run]
         request, _ = iv.validate_request(row["evidence"])
         assert request is not None
         blocks = [e["id"] for e in self._read("task_events", card) if e["kind"] == "blocked" and e["run_id"] == run]
         return core.SavedWait(
-            board=str(self.board), generation=board_generation(self.board), device=os.stat(self.board).st_dev,
+            board=str(self.board), generation=generation, device=os.stat(self.board).st_dev,
             workstream=row["workstream"], card_id=card, block_event_id=blocks[-1], run_id=run, request_id=row["id"],
             terms_digest=core.terms_digest(request), comment_id=comment)
 
@@ -536,7 +538,7 @@ class TestGuardedResume(unittest.TestCase):
         copy, alias = self.board.with_name("copy.db"), self.board.with_name("alias.db")
         with contextlib.closing(sqlite3.connect(self.board)) as src, contextlib.closing(sqlite3.connect(copy)) as dst:
             src.backup(dst)
-        self._refuses(replace(wait, board=str(copy)), "board_replaced")
+        self._refuses(replace(wait, board=str(copy)), "board_unproven")
         alias.symlink_to(self.board)
         self._refuses(replace(wait, board=str(alias)), "board_replaced")
         alias.unlink()
@@ -546,17 +548,17 @@ class TestGuardedResume(unittest.TestCase):
         kept = self.board.with_name("kept.db")
         os.replace(self.board, kept)
         os.replace(copy, self.board)  # an atomic restore: same path and rows, another file
-        self._refuses(wait, "board_replaced")
-        os.replace(kept, self.board)
+        self._refuses(replace(wait, generation=json.dumps([999999, "gone", 0])), "board_replaced")
         self._releases(wait)
 
     def test_identity_conflicting_or_missing_board_history_refuses(self):
-        from factonio import trail
+        from factonio import ledger
 
-        for evidence in ({"board": "/elsewhere/kanban.db"}, {}):
+        for evidence in ({"board": "/elsewhere/kanban.db"}, {"board": ""}):
             with self.subTest(evidence):
                 wait = self._wait()
-                trail.log_decision("workstream_board", workstream=wait.workstream, evidence=evidence)
+                ledger.append(wait.workstream, lambda _, evidence=evidence: [ledger.New("request.accepted", "orchestrator", dict(
+                    mode="feature", request="fixture", repository="", repo="", title="fixture", **evidence))])
                 with self._delta("conflicting board history", wait.card_id, status="blocked", events=[]):
                     self._refuses(wait, "board_unproven")
 

@@ -231,8 +231,9 @@ def amendment_fence(plan: Plan, reason: str, unit: str | None, fence: CardFence 
 
 def record_request(stream: str, board: Optional[str], **accepted: Any) -> None:
     """Keep the original request and the board it belongs to for later plan revisions."""
+    from .build_delivery import accept_request
     accepted["board"] = board_id(board)
-    ledger.append(stream, lambda _: [ledger.New("request.accepted", "orchestrator", accepted)])
+    ledger.append(stream, lambda events: [accept_request(stream, events, accepted)])
 
 
 def _contract_side(stream: str, submission: ledger.Event | None) -> Gap | Version:

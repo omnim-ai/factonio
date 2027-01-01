@@ -48,6 +48,16 @@ class BuildCard:
         return ""
 
 
+def accept_request(stream: str, events: list[ledger.Event], data: dict[str, Any]) -> ledger.New:
+    """Check inside the append transaction, even if a rival passed preflight at the same time."""
+    from ..foundation.store_kanban import WorkstreamOnOtherBoard, resolve_board
+    from ..ledger.plans import origin_of
+    origin = origin_of(events)
+    if origin and origin.data.get("board") != data["board"]:
+        raise WorkstreamOnOtherBoard(stream, resolve_board(origin.data["board"]), resolve_board(data["board"]), "starting work")
+    return ledger.New("request.accepted", "orchestrator", data)
+
+
 def start_direct(conn: Any, stream: str, unit: str | None, board: str | None, accepted: dict[str, Any],
                  title: str, base: str, create: Callable[[], str]) -> tuple[str, bool]:
     """The receipt of this exact request, or one new delivery under the board lock."""
@@ -70,14 +80,15 @@ def start_direct(conn: Any, stream: str, unit: str | None, board: str | None, ac
 
 
 def deliver(conn: Any, stream: str, unit: str | None, board: str | None, facts: dict[str, Any],
-            perform: Callable[[], str], *, automatic: bool = False, direct: dict[str, Any] | None = None) -> str:
+            perform: Callable[[], str], *, automatic: bool = False, direct: dict[str, Any] | None = None,
+            check: Callable[[], None] | None = None) -> str:
     target = board_id(board)
 
     def reserve(events: list[ledger.Event]) -> list[ledger.New]:
-        writes = admit(events, unit=unit, board=target, facts=facts, automatic=automatic)
-        if direct is not None:
-            writes.insert(0, ledger.New("request.accepted", "orchestrator", direct))
-        return writes
+        if check:
+            check()  # under the ledger writer lock, also across boards
+        origin = [accept_request(stream, events, direct)] if direct is not None else []
+        return [*origin, *admit(events, unit=unit, board=target, facts=facts, automatic=automatic)]
 
     request = ledger.append(stream, reserve)[-1]
 

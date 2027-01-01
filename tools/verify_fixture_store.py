@@ -253,9 +253,12 @@ def insert_card(conn: Any, ws: Workstream, card: Card, panel_id: Optional[str], 
     for parent in card.parents:
         conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, card.id))
     if run is not None:
-        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
-                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                     (card.id, WORKER_PROFILE, run[0], created, ended, run[1], json.dumps(run_metadata(card))))
+        cursor = conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                              "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              (card.id, WORKER_PROFILE, run[0], created, ended, run[1], json.dumps(run_metadata(card))))
+        if ws.design_review and ws.design_review[0] == card:
+            # Keep the assignment live until its files have been handed over.
+            conn.execute("UPDATE tasks SET status='running', current_run_id=? WHERE id=?", (cursor.lastrowid, card.id))
 
 
 # --- Trail -------------------------------------------------------------------------------------------------------
@@ -267,8 +270,16 @@ def _log(decision: str, ws: Workstream, **fields: Any) -> str:
     return str(row["id"])
 
 
+def accept(name: str, repo: str = "", repository: str = "", *, began: bool = True) -> None:
+    """The recorded start that makes ``name`` a Workstream of this board. One that never ``began`` got no Card and is not listed."""
+    request = dict(repo=repo, repository=repository, board=store_kanban.board_id(None), mode="quick", title=name,
+                   request="A seeded change.", skip_define=began, card_id=None)
+    ledger.append(name, lambda _: [ledger.New("request.accepted", "orchestrator", request)])
+
+
 def start_workstreams(plan: Plan) -> None:
     for ws in plan.workstreams:
+        accept(ws.name, ws.repo.slug if ws.repo else "", ws.repo.full if ws.repo else "", began=bool(ws.cards))
         _log("start_workstream", ws, phase="build", result="spawned",
              why=f"{ws.name}: seeded by the disposable Verify fixture (tools/verify_fixture.py)")
 
@@ -350,13 +361,6 @@ def record_rounds(plan: Plan) -> list[str]:
         board = store_kanban.board_id(None)
         with store_kanban.open_board_ro() as db:
             mark = store_kanban.board_mark(db)
-        request = dict(repo=ws.repo.slug, repository=ws.repo.full, board=board, mode="quick", title=ws.name,
-                       request="Review the seeded change.", skip_define=True, card_id=None)
-
-        def accept(rows: list[Any], data: dict[str, Any] = request) -> list[ledger.New]:
-            return [] if any(e.type == "request.accepted" for e in rows) else [ledger.New("request.accepted", "orchestrator", data)]
-
-        ledger.append(ws.name, accept)
         by_id = {card.id: card for card in ws.cards}
         for rnd in ws.rounds:
             evidence = spawn_evidence(ws, rnd)
@@ -398,22 +402,24 @@ def _entry_fields(entry: TrailEntry) -> dict[str, Any]:
     return fields
 
 
-def _review_design(ws: Workstream, card: Card, approval: str | None) -> None:
+def _review_design(conn: Any, ws: Workstream, card: Card, approval: str | None) -> None:
     """Before serving, seed a real file and handoff. Only a fixed approval can be seeded, never a dispatch."""
     from factonio.ledger.questions import questions
     from factonio.orchestrator.decisions import decide
     from factonio.orchestrator.handoffs import handoff_question
-    from factonio.orchestrator.run_documents import board_id
     from factonio.verification.decision_host import Caller
 
     if not ws.repo:
         raise SeedSetupError("a Design review needs a Repository")
-    request = dict(repo=ws.repo.slug, repository=ws.repo.full, board=board_id(), mode="quick",
-                   title=ws.name, request="Review the seeded design.", skip_define=True, card_id=None)
-    ledger.append(ws.name, lambda _: [ledger.New("request.accepted", "orchestrator", request)])
     directory = _design_dir(ws)
     directory.mkdir(parents=True)
     (directory / "DESIGN.md").write_text(f"# {card.title}\n", encoding="utf-8")
+    from factonio.orchestrator.plan_design import record_design
+
+    run = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (card.id,)).fetchone()[0]
+    record_design(card.id, run)
+    conn.execute("UPDATE tasks SET status='done', current_run_id=NULL WHERE id=?", (card.id,))
+    conn.commit()
     handoff_question(task_id=card.id)
     pending = list(questions(ledger.read(ws.name)).values())
     if len(pending) != 1 or pending[0].asked.data["facts"]["card_id"] != card.id:
@@ -473,7 +479,8 @@ def materialize(plan: Plan, owned: Owned) -> None:
     record_trail(plan)
     for ws in plan.workstreams:
         if ws.design_review:
-            _review_design(ws, *ws.design_review)
+            with connect_closing() as conn:
+                _review_design(conn, ws, *ws.design_review)
     capture_gates(plan)
     from factonio.orchestrator.decisions import finished
     from factonio.orchestrator.review_questions import sync

@@ -1,0 +1,222 @@
+"""Pausing, resuming and marking done go by the record. Written by the reviewer: do not edit.
+
+`R27`, `R33` and `R34` of `docs/PROMISES.md`. What is done to a finished Card while work is paused, or before the owner marks it done, changes
+neither what starts again nor what is still open.
+"""
+
+from __future__ import annotations
+
+import unittest
+from typing import Any
+from unittest import mock
+
+from factonio import ledger
+from tests._promise_world import Work, World, _host, world
+from tests.test_any_finished_card import EVERY_WAY, disturb
+from tests.test_plan_record import tamper
+
+STAGES = {"built": None, "rejected": "reject", "passed": "pass"}
+
+
+def ends_without_a_word(card: str) -> None:
+    """Somebody dragged the Card to Done in Hermes. Its worker never handed anything over."""
+
+    def end(_: Any, conn: Any) -> None:
+        with conn:
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (card,))
+
+    _host(end)
+
+
+class RecordCase(unittest.TestCase):
+    def at(self, w: World, stage: str) -> Work:
+        """Planned work whose Build is finished, and reviewed unless ``stage`` is ``built``."""
+        j = w.start(mode="feature")
+        self.assertTrue(j.define()["ok"])
+        self.assertTrue(j.spawn_build(unit="value")["ok"])
+        self.assertTrue(j.build(3 if stage == "rejected" else 2, opens_pr=True)["ok"])
+        if verdict := STAGES[stage]:
+            j.review(unit="value", code=verdict)
+        w.tick()
+        return j
+
+    def disturb_all(self, j: Work, how: str) -> None:
+        finished = [c.id for c in j.cards() if c.status == "done"]
+        for card in finished[:-1] if how == "archived" else finished:  # archiving all of them puts the Workstream away
+            disturb(card, how)
+
+
+class TestResuming(RecordCase):
+    def resumed(self, stage: str, how: str | None) -> tuple[Any, ...]:
+        """What the owner's resume says, what it starts and what waits afterwards."""
+        with world(hosted=True, publish_policy="auto") as w:
+            j = self.at(w, stage)
+            self.assertTrue(w.owner("pause", j.id)["paused"])
+            if how:
+                self.disturb_all(j, how)
+            before = len(ledger.read(j.id))
+            said = w.owner_types("resume", j.id)
+            w.tick()
+            new = [(e.type, e.data.get("kind")) for e in ledger.read(j.id)[before:]]
+            return said["exit"], new, sorted(about for _, about in w.waiting()), j.shown()["status"]
+
+    def test_it_goes_on_from_what_was_recorded(self) -> None:
+        for stage in STAGES:
+            untouched = self.resumed(stage, None)
+            self.assertEqual(untouched[0], 0)
+            self.assertEqual("round.opened" in [t for t, _ in untouched[1]], stage == "built", "only an unreviewed Build gets a review")
+            for how in EVERY_WAY:
+                with self.subTest(stage=stage, how=how):
+                    self.assertEqual(self.resumed(stage, how), untouched)
+
+    def test_a_rejection_still_waits_for_the_owner_and_gets_no_second_review(self) -> None:
+        for how in EVERY_WAY:
+            with self.subTest(how=how), world(hosted=True, merge_policy="auto", publish_policy="auto") as w:
+                j = self.at(w, "rejected")
+                self.assertTrue(w.owner("pause", j.id)["paused"])
+                self.disturb_all(j, how)
+                self.assertEqual(w.owner_types("resume", j.id)["exit"], 0)
+                w.tick()
+                self.assertEqual([e.data["unit"] for e in ledger.read(j.id) if e.type == "round.opened"], ["value"])
+                self.assertIn("accept", w.offers(j.id, "rejection"))
+                self.assertFalse(j.agent("land").get("merged"))
+
+
+    def test_a_repair_that_was_put_away_does_not_hold_the_work_up(self) -> None:
+        """Its Card was archived or deleted before it handed anything over. The rejection it came from waits for the owner again."""
+        for way in ("archived", "deleted"):
+            with self.subTest(way=way), world(hosted=True, publish_policy="auto", max_retries="3") as w:
+                j = self.at(w, "rejected")
+                self.assertTrue(j.spawn_build("Again", "Fix it.", unit="value")["ok"])
+                self.assertTrue(w.owner("pause", j.id)["paused"])
+                tamper(j.last("build").id, way)
+                self.assertEqual(w.owner_types("resume", j.id)["exit"], 0)
+                w.tick()
+                self.assertEqual(len([e for e in ledger.read(j.id) if e.type == "round.opened"]), 1, "the same commit is not reviewed again")
+
+    def test_a_build_that_ended_without_a_handoff_is_not_passed_over(self) -> None:
+        with world(hosted=True, publish_policy="auto", max_retries="3") as w:
+            j = self.at(w, "rejected")
+            self.assertTrue(j.spawn_build("Again", "Fix it.", unit="value")["ok"])
+            self.assertTrue(w.owner("pause", j.id)["paused"])
+            ends_without_a_word(j.last("build").id)
+            said = w.owner_types("resume", j.id)
+            self.assertNotEqual(said["exit"], 0)
+            self.assertIn("recorded no target or head", said["error"])
+
+
+class TestMarkingDone(RecordCase):
+    def done(self, w: World, j: Work) -> bool:
+        return bool(w.owner_types("done", j.id).get("done"))
+
+    def test_what_somebody_merged_or_closed_on_github_can_be_marked_done(self) -> None:
+        for stage in ("built", "rejected", "passed"):
+            for ended in ("merged", "closed"):
+                with self.subTest(stage=stage, ended=ended), world(hosted=True, publish_policy="auto") as w:
+                    j = self.at(w, stage)
+                    assert w.forge is not None
+                    w.forge.merged_by_hand(j.change) if ended == "merged" else w.forge.pr(j.change, state="CLOSED")
+                    w.forge.set(down=True)
+                    said = w.owner_types("done", j.id)
+                    self.assertFalse(said.get("done"), "nobody could ask GitHub")
+                    self.assertIn(f"The forge could not be read for #{j.change}", said["error"])
+                    w.forge.set(down=False)
+                    self.assertTrue(self.done(w, j))
+                    self.assertEqual(j.shown()["status"], "done")
+
+    def test_what_was_reopened_on_github_is_open_again(self) -> None:
+        with world(hosted=True, publish_policy="auto") as w:
+            j = self.at(w, "passed")
+            assert w.forge is not None
+            w.forge.pr(j.change, state="CLOSED")
+            self.assertTrue(self.done(w, j))
+            w.forge.pr(j.change, state="OPEN")
+            self.assertFalse(self.done(w, j))
+            self.assertNotEqual(j.shown()["status"], "done")
+
+    def test_done_ends_with_new_work_even_when_its_card_is_gone(self) -> None:
+        with world(hosted=True, publish_policy="auto") as w:
+            j = self.at(w, "passed")
+            self.assertTrue(j.land()["merged"])
+            self.assertTrue(self.done(w, j))
+            self.assertTrue(w.tool("factonio_start", repo=w.name, request="Set VALUE to nine.", mode="feature", title="Set value")["ok"])
+            self.assertTrue(j.define(9, goal="app.VALUE is 9.", units=("nine",))["ok"])
+            w.tick()
+            self.assertNotEqual(j.shown()["status"], "done")
+            tamper(j.last("define").id, "deleted")
+            self.assertNotEqual(j.shown()["status"], "done", "a new plan waits for its Build")
+
+    def test_a_worker_cannot_mark_work_done(self) -> None:
+        with world(hosted=True, publish_policy="auto") as w:
+            j = self.at(w, "built")
+            assert w.forge is not None
+            w.forge.pr(j.change, state="CLOSED")
+            cards = [c.id for c in j.cards()]
+            for actor in ("worker", "orchestrator"):
+                ledger.append(j.id, lambda _, actor=actor: [
+                    ledger.New("observation.recorded", "system", {"kind": "change_seen", "repo": "acme/app", "change_id": j.change, "state": "closed"}),
+                    ledger.New("observation.recorded", actor, {"kind": "done", "card_ids": cards})])
+                self.assertEqual(j.shown()["status"] == "done", actor == "orchestrator")
+
+    def test_a_build_that_was_put_away_before_it_handed_over_holds_nothing(self) -> None:
+        for way in ("archived", "deleted"):
+            with self.subTest(way=way), world(hosted=True, publish_policy="auto") as w:
+                j = self.at(w, "passed")
+                self.assertTrue(j.land()["merged"])
+                self.assertTrue(j.spawn_build("More", "Another try.", unit="value", allow_closed_workstream=True)["ok"])
+                self.assertFalse(self.done(w, j), "its worker is still there")
+                ends_without_a_word(j.last("build").id)
+                self.assertFalse(self.done(w, j), "what it did is not known")
+                tamper(j.last("build").id, way)
+                self.assertTrue(self.done(w, j))
+
+    def test_an_open_change_is_never_done(self) -> None:
+        for stage in STAGES:
+            for how in EVERY_WAY:
+                with self.subTest(stage=stage, how=how), world(hosted=True, publish_policy="auto") as w:
+                    j = self.at(w, stage)
+                    self.disturb_all(j, how)
+                    w.tick()
+                    self.assertFalse(w.owner("done", j.id).get("done"))
+                    self.assertNotEqual(j.shown()["status"], "done")
+
+    def test_what_landed_is_done_whatever_happened_to_its_cards(self) -> None:
+        for how in EVERY_WAY:
+            with self.subTest(how=how), world(hosted=True, publish_policy="auto") as w:
+                j = self.at(w, "passed")
+                self.assertTrue(j.land()["merged"])
+                w.tick()
+                self.disturb_all(j, how)
+                w.tick()
+                self.assertEqual(j.shown()["status"], "done")
+                self.assertTrue(w.owner("done", j.id)["done"])
+
+    def test_a_damaged_end_proves_nothing_and_stops_nobody_else(self) -> None:
+        for kind in ("done", "close_change", "archive_workstream"):
+            with self.subTest(kind=kind), world(hosted=True, publish_policy="auto") as w:
+                a, b = self.at(w, "passed"), w.start(title="Elsewhere")
+                self.assertTrue(b.build(opens_pr=True, files={"b.py": "B = 1\n"})["ok"])
+                b.review()
+                w.tick()
+                if kind == "done":
+                    ledger.append(a.id, lambda _: [ledger.New("observation.recorded", "orchestrator", {"kind": "done"})])
+                else:
+                    ledger.append(a.id, lambda _, kind=kind: [ledger.New("action.requested", "owner", {"kind": kind}),
+                                                              ledger.New("action.settled", "system", {"outcome": "done"}, cause=ledger.PREVIOUS)])
+                self.assertTrue(b.land()["merged"])
+                self.assertTrue(self.done(w, b))
+                self.assertFalse(self.done(w, a))
+                self.assertEqual({j.id: j.shown()["status"] == "done" for j in (a, b)}, {a.id: False, b.id: True})
+
+    def test_done_is_recorded_or_it_is_not_done(self) -> None:
+        with world(hosted=True, publish_policy="auto") as w:
+            j = self.at(w, "passed")
+            self.assertTrue(j.land()["merged"])
+            with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("The record is gone.")):
+                self.assertFalse(w.owner_types("done", j.id).get("done"))
+            self.assertTrue(w.owner_types("done", j.id)["done"])
+            self.assertTrue([e for e in ledger.read(j.id) if e.actor == "owner" and "done" in str(e.data.get("kind"))], "who said so is on record")
+
+
+if __name__ == "__main__":
+    unittest.main()

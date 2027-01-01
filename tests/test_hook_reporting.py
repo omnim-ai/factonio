@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from typing import Any
 
 from tests._env import isolated_hermes_home
+from tests._repo_fixtures import seed_mode
 from tests._harness_fixtures import _commit_all, _git, _write, harness_cli
 from tests.contracts.runner_contract import fake_toolchain
 from tests.test_harness_batches import _batched
@@ -49,7 +50,6 @@ class TestHookReporting(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         from dashboard import plugin_api
-        from factonio import trail
         from factonio.repos import add_repo
 
         app = FastAPI()
@@ -109,8 +109,7 @@ class TestHookReporting(unittest.TestCase):
                     "offset": 1, "body": "- Repository: `acme/svc`",
                     "meta": {"repo": "acme/svc", "branch": "feat", "head_sha": head, "base_branch": "main"},
                 }])
-                trail.log_decision("start_workstream", workstream="check", repo_slug="acme-svc", phase="define",
-                                   why="fixture", result="started")
+                seed_mode("check", "quick", "t_build")
                 cli = harness_cli()
                 args = ("verify", "acme/svc", "--workstream", "check", "--branch", "feat", "--head-sha", head,
                         "--base-branch", "main", "--mechanical-only", "--json")

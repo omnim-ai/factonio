@@ -6,9 +6,8 @@ from typing import Any, Mapping, Sequence
 
 from ..foundation.validators import full_sha_or_none
 from ..ledger.builds import Attempt
-from ..trail import query_decisions_by_name
+from ..ledger.moves import moves
 from ..verification.merge_only import Admission
-from ..verification.pause import FORGE_DECISIONS
 from .rebase_core import HeadUpdate, RebaseRequest, follow_updates
 
 
@@ -18,12 +17,10 @@ def is_repo(value: Any, entry: Mapping[str, Any]) -> bool:
 
 def recorded_updates(req: RebaseRequest, entry: Mapping[str, Any]) -> list[HeadUpdate]:
     """Every sent update of the Change recorded for this Build, oldest first."""
-    rows = [r for name in ("restack_change", "rebase_change") for r in reversed(query_decisions_by_name(name))]
     updates = []
-    for row in sorted(rows, key=lambda r: str(r["ts"])):
-        raw = row.get("evidence")
-        ev: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
-        if row["result"] not in FORGE_DECISIONS[row["decision"]] or ev.get("pushed") is not True \
+    for row in reversed(moves(deciding=req.workstream)):
+        ev = row["evidence"]
+        if row["result"] not in ("continuous", "reverify_required") or ev.get("pushed") is not True \
                 or ev.get("change_id") != req.change_id or not is_repo(ev.get("repo") or row.get("repo_slug"), entry):
             continue
         if row["decision"] == "rebase_change" and (row["card_id"], row["workstream"]) != (req.card_id, req.workstream):

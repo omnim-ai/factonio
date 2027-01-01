@@ -12,7 +12,7 @@ from ..ledger.questions import Conflict, questions
 from ..ledger.store import asked_handoffs
 from ..verification.panel import classify_phase_from_card, parse_unit_slug
 from ..verification.retry_assessment import amendment_stamps
-from ..verification.review_correction import assessment_stamps
+from ..ledger.observations import observations
 from . import RepairChanged, command_questions, decisions, repair_facts, review_facts, review_stamp
 from . import missed_reviews, sync_reviews
 from .driver import handoff_candidates, starting_session
@@ -29,11 +29,10 @@ def _due(stream: str, phase: str | None, card: Any, card_id: str) -> tuple[str, 
         from ..ledger.plans import governing_plan
         record = governing_plan(ledger.read(stream))
         return "plan", review_facts(stream, "plan", record.origin.data["repository"], None) if record.origin else None
-    if card["status"] == "done" and phase == "design":
-        repository, _, unit = assessment_stamps(card["body"])
-        return "design", review_facts(stream, "design", repository, unit) if repository else None
-    if card["status"] == "done" and phase == "assess":
-        return "retry_limit", repair_facts(stream, "retry_limit", card_id, parse_unit_slug(card["body"]), local=True)
+    if card["status"] == "done" and phase in ("design", "assess"):
+        reports = observations(ledger.read(stream), "design" if phase == "design" else "assessment")
+        if event := next((e for e in reports if e.data["card_id"] == card_id), None):
+            return _reported(event)
     if phase == "define" and card["status"] in ("blocked", "triage") and amendment_stamps(card["body"])[1]:
         return "promise_change", repair_facts(stream, "promise_change", card_id, parse_unit_slug(card["body"]), local=True)
     if card["status"] == "blocked":
@@ -72,22 +71,6 @@ def handoff_question(**kwargs: Any) -> bool:
         return False
 
 
-def _missed_limits() -> None:
-    from ..ledger.store import asked_limits
-    from ..trail import merge_only_rows
-    from ..verification.merge_only import open_questions
-    from . import limit_facts
-
-    if pending := open_questions(merge_only_rows()):
-        seen = asked_limits()
-        for row in pending:
-            if row["id"] not in seen:
-                try:
-                    decisions.ask(row["workstream"], "merge_only", limit_facts(row), row["evidence"]["session"] or None)
-                except Conflict:
-                    continue
-
-
 def _missed_plans(current: _Stamps) -> None:
     from ..config.config import live_plan_approval, plan_approval_lock
     from ..ledger.plans import adopt_waiting, governing_plan
@@ -120,27 +103,47 @@ def _missed_handoffs(current: _Stamps) -> None:
     from ..foundation.store_kanban import open_board_ro
 
     command_questions.recover()
-    _missed_limits()
     with open_board_ro() as conn:
         missed_reviews(conn, decisions.finished)
     _missed_plans(current)
-    candidates = handoff_candidates()
-    if not candidates:
-        return
     asked = asked_handoffs()
-    for stream, card, run, block, review in candidates:
-        if not stream or (stream, card, run, block) in asked:
-            continue
+    for stream, card, run, block in handoff_candidates():
+        if stream and (stream, card, run, block) not in asked:
+            handoff_question(task_id=card)
+    for stream, history in ledger.histories("observation.recorded").items():
         try:
-            if not review:
-                handoff_question(task_id=card)
-                continue
-            key = (stream, card)
+            reported = observations(history, "design") + observations(history, "assessment")
+        except ledger.LedgerUnavailable as exc:  # a damaged record stops its own Workstream only
+            logging.getLogger(__name__).warning("Cannot check %s: %s", stream, exc)
+        else:
+            _missed_results(stream, reported, asked, current)
+
+
+def _missed_results(stream: str, reported: list[ledger.Event], asked: set[tuple[str, str, int | None, int | None]],
+                    current: _Stamps) -> None:
+    for event in reported:
+        card, run = event.data["card_id"], event.data["run_id"]
+        if (stream, card, run, None) in asked:
+            continue
+        key = (stream, card)
+        try:
             stamp = (review_stamp(stream), run)
-            if _checked.get(key) == stamp or handoff_question(task_id=card):
-                current[key] = stamp
+            if _checked.get(key) != stamp:
+                kind, facts = _reported(event)
+                if facts and facts["card_id"] == card:
+                    decisions.ask(stream, kind, facts, starting_session(stream))
+            current[key] = stamp
+        except (RepairChanged, Conflict):
+            continue
         except (OSError, StateUnknown) as exc:
             logging.getLogger(__name__).warning("Cannot check %s yet: %s", card, exc)
+
+
+def _reported(event: ledger.Event) -> tuple[str, dict[str, Any] | None]:
+    data = event.data
+    if data["kind"] == "design":
+        return "design", review_facts(event.stream, "design", data["repository"], data["unit"])
+    return "retry_limit", repair_facts(event.stream, "retry_limit", data["card_id"], data["unit"], local=True)
 
 
 def check_questions() -> None:

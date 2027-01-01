@@ -49,6 +49,13 @@ def _set(card_id: str, status: str, *, started: float | None = None, kind: str |
                          (card_id, started))
 
 
+def _later_run(cid: str, data: dict[str, Any]) -> None:
+    """Change the board after handoff without writing another assessment record."""
+    with contextlib.closing(_db()) as conn, conn:
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                     "VALUES (?, 'factonio', 'done', 3, 4, 'completed', ?)", (cid, json.dumps(data)))
+
+
 def _run_id(card_id: str) -> int:
     with contextlib.closing(_db()) as conn:
         return int(conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (card_id,)).fetchone()[0])
@@ -153,8 +160,8 @@ class _Case(unittest.TestCase):
         self.assertEqual(res.json()["detail"]["code"], code, res.text)
         self.assertEqual((_cards(), _events("decision.made"), _events("action.requested")), before)
 
-    def moved_after_validation(self, body: dict[str, Any], change: Any) -> None:
-        # A board change after validation cannot undo an appended answer. It must end its action as refused.
+    def moved_after_validation(self, body: dict[str, Any], change: Any, *, survives: bool = False) -> None:
+        # A change after validation cannot undo an appended answer. Check delivery separately.
         real = decisions._prepare_answer
         after = {}
 
@@ -171,8 +178,12 @@ class _Case(unittest.TestCase):
         [request] = _events("action.requested")
         [end] = _events("action.settled")
         self.assertEqual((made.cause, request.cause, end.cause), (body["question"], made.id, request.id))
-        self.assertEqual(end.data["outcome"], "refused")
-        self.assertEqual(_cards(), after)
+        if survives:
+            self.assertEqual(end.data["outcome"], "done")
+            self.assertEqual(set(_cards()) - set(after), {self.started(made.id)})
+        else:
+            self.assertEqual(end.data["outcome"], "refused")
+            self.assertEqual(_cards(), after)
         self.assertNotIn(body["question"], [a["pins"]["question"] for i in self.api.inbox() for a in i["actions"]])
 
 
@@ -287,15 +298,23 @@ class TestBlockedReason(_Case):
             for kind, held in (("needs_input", "needs your input"), ("capability", "is blocked")):
                 _set(amendment, "blocked", kind=kind)
                 expect("amendment", f"{chose} Its amendment {held}. No Build starts until it is done.")
+            from tests.test_retry_limit import _submit_amendment
+            _set(amendment, "ready")
+            _submit_amendment(amendment)
             _complete(amendment, {})
             expect("build_allowed", None)
         for meta, want in (({"outcome": "different_approach"}, f"The Retry assessment recommends a different approach. {until}"),
                            ({"outcome": "complete_fix"}, "The Retry assessment finished without a usable result because "
-                            "it lists no complete fix inventory; no choice can be recorded until it is corrected."),
+                            "it gives no valid outcome; no choice can be recorded until it is corrected."),
                            (None, f"The Retry assessment lists 1 violation for one more Build to fix. {until}")):
             with self.home():
                 cid = self.assess()
-                _complete(cid, _full_fix(cid) if meta is None else {**meta, "why": "w", "recommendation": "r"})
+                if meta and meta["outcome"] == "complete_fix":
+                    with self.assertRaisesRegex(ValueError, "inventory"):
+                        _complete(cid, {**meta, "why": "w", "recommendation": "r"})
+                    _set(cid, "done")
+                else:
+                    _complete(cid, _full_fix(cid) if meta is None else {**meta, "why": "w", "recommendation": "r"})
                 question(WS, cid)
                 expect("owner_decision", want)
         with self.home():
@@ -423,37 +442,39 @@ class TestOwnerDecision(_Case):
             for inventory in ([{"fix": "only field"}], {"fix": "x"}, [item("t_c1#1"), "plain"]):
                 with self.subTest(outcome=outcome, inventory=inventory), self.home():
                     cid = self.assess()
-                    _complete(cid, {"outcome": outcome, "why": "w", "recommendation": "r", "inventory": inventory})
-                    self.assertIsNone(question(WS, cid))
-                    self.unusable("its fix inventory is malformed")
+                    with self.assertRaisesRegex(ValueError, "inventory"):
+                        _complete(cid, {"outcome": outcome, "why": "w", "recommendation": "r", "inventory": inventory})
+                    self.unusable(cid)
                     self.assertEqual(_events("decision.made"), [])
 
-    def unusable(self, reason: str) -> None:
+    def unusable(self, cid: str) -> None:
+        self.assertNotEqual(_cards()[cid]["status"], "done")
+        self.assertIsNone(question(WS, cid))
         unit = self.api.unit()
         limit = unit["retry_limit"]
-        sentence = f"The Retry assessment finished without a usable result because {reason}; no choice can be recorded until it is corrected."
-        self.assertEqual((limit["state"], limit["label"], limit["sentence"]),
-                         ("owner_decision", "Finished without a usable result", sentence))
+        sentence = "It starts when a worker is free. No Build starts until it finishes and you decide."
+        self.assertEqual((limit["state"], limit["label"], limit["sentence"]), ("assessment", "Queued", sentence))
         self.assertEqual(self.api.summary_unit()["retry_limit"]["sentence"], sentence)
         [entry] = [e for e in self.api.detail()["work_view"]["open"] if e["key"] == unit["key"]]
-        self.assertEqual(entry["blocked_reason"], sentence)
+        self.assertEqual(entry["blocked_reason"], sentence.replace("It starts", "The Retry assessment starts"))
         self.assertEqual({k: limit["assessment"][k] for k in ("outcome", "why", "recommendation", "inventory")},
                          {"outcome": None, "why": None, "recommendation": None, "inventory": []})
-        self.assertEqual((self.api.inbox(), unit["need"]), ([], None))
+        [entry] = self.api.inbox()
+        self.assertEqual((entry["needs_you"], entry["actions"], entry["card_id"], unit["need"]), (False, [], cid, None))
         self.assertEqual([a for a in unit["actions"] if a["kind"] == "decide"], [])
         self.assertEqual(_events("decision.asked"), [])
 
     def test_an_unusable_result_offers_no_choice_and_no_need(self):
         with self.home():
             cid = self.assess()
-            _complete(cid, {"outcome": "complete_fix", "why": "w", "recommendation": "r <b>x</b>"})
-            self.assertIsNone(question(WS, cid))
-            self.unusable("it lists no complete fix inventory")
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                _complete(cid, {"outcome": "complete_fix", "why": "w", "recommendation": "r <b>x</b>"})
+            self.unusable(cid)
         with self.home():
             cid = self.assess()
-            _complete(cid, {"outcome": "verification_problem", "why": " ", "recommendation": "r"})
-            self.assertIsNone(question(WS, cid))
-            self.unusable("it lacks a reason or recommendation")
+            with self.assertRaisesRegex(ValueError, "metadata.why"):
+                _complete(cid, {"outcome": "verification_problem", "why": " ", "recommendation": "r"})
+            self.unusable(cid)
 
 
 class TestStoreUnavailable(_Case):
@@ -521,6 +542,9 @@ class TestDecidedStates(_Case):
                 limit = self.api.unit()["retry_limit"]
                 self.assertEqual((limit["state"], limit["status"], limit["label"]), ("amendment", status, label))
                 self.assertEqual(limit["decision"]["choice"], "spec_conflict")
+            from tests.test_retry_limit import _submit_amendment
+            _set(cid, "ready")
+            _submit_amendment(cid)
             _complete(cid, {})
             unit = self.api.unit()
             limit = unit["retry_limit"]
@@ -566,7 +590,7 @@ class TestImplicitUnitAndScrub(_Case):
             self.assertEqual(len(assessment["inventory"]), 12)
             self.assertTrue(assessment["text_truncated"])
             self.assertNotIn("holdout", json.dumps(assessment))
-            self.assertEqual(assessment["inventory"][2]["fix"], "<script>alert(1)</script>")
+            self.assertEqual(assessment["inventory"][2]["fix"], "<script>alert(1)<[withheld: secret or unsafe reference]")
             self.assertIn("13 violations", self.api.unit()["retry_limit"]["sentence"])
 
 
@@ -600,43 +624,40 @@ class TestNoTypedReasonAndWake(_Case):
                     settled = [e.data["outcome"] for e in _events("action.settled") if e.cause == notice.id]
                     self.assertEqual(settled, ["done"] if getattr(getattr(host, "inject_message", None), "return_value", None) is True else [])
 
-    def test_the_driving_session_key_is_read_from_the_starting_card(self):
+    def test_a_sessionless_request_cannot_be_redirected_by_editing_the_starting_card(self):
         from factonio.orchestrator import driver
 
         with self.home():
             cid = self.assess()
             sql("UPDATE tasks SET session_id = 'sess-9' WHERE id = 't_def'")
             sql("UPDATE tasks SET session_id = 'other' WHERE id = ?", cid)
-            with mock.patch.object(driver, "_starter", return_value=("t_def", None)):
-                self.assertEqual(driver.starting_session(WS), "sess-9")
-            with mock.patch.object(driver, "_starter", return_value=("t_missing", None)):
-                self.assertIsNone(driver.starting_session(WS))
+            self.assertIsNone(driver.starting_session(WS))
 
-    def test_a_rerun_or_stale_run_pin_is_a_conflict_and_records_nothing(self):
+    def test_a_bad_pin_is_a_conflict_but_a_later_run_does_not_replace_the_report(self):
         with self.home():
             cid = self.ready()
             old = self.api.offers()["different_approach"]
             self.refused(_pins(old, digest="f" * 64))
-            _complete(cid, {"outcome": "spec_conflict", "why": "w2", "recommendation": "Amend the spec."})
-            self.refused(_pins(old))
+            _later_run(cid, {"outcome": "spec_conflict", "why": "w2", "recommendation": "Amend the spec."})
+            self.assertEqual(self.api.offers()["different_approach"]["pins"], old["pins"])
             self.assertEqual(_events("decision.made"), [])
-            self.assertIn("Amend the spec.", self.api.inbox()[0]["intervention"]["why"])
+            self.assertNotIn("Amend the spec.", self.api.inbox()[0]["intervention"]["why"])
             self.record("spec_conflict")
 
-    def test_a_rerun_between_validation_and_the_append_is_refused_with_the_append(self):
+    def test_a_rerun_between_validation_and_the_append_does_not_stop_delivery(self):
         with self.home():
             cid = self.ready()
             body = _pins(self.api.offers()["different_approach"])
-            self.moved_after_validation(body, lambda: _set(cid, "running", started=3.0))
+            self.moved_after_validation(body, lambda: _set(cid, "running", started=3.0), survives=True)
             self.assertEqual(len(_events("decision.asked")), 1)
 
-    def test_a_rerun_still_queued_or_running_is_a_conflict_not_a_not_done_refusal(self):
+    def test_a_rerun_still_queued_or_running_does_not_conflict_with_the_record(self):
         for status in ("running", "ready", "todo"):
             with self.subTest(status=status), self.home():
                 cid = self.ready()
                 pinned = _pins(self.api.offers()["different_approach"])
                 _set(cid, status, started=3.0)
-                self.refused(pinned)
+                self.assertEqual(self.api.post(pinned).status_code, 201)
 
     def test_a_concurrent_decision_between_read_and_append_is_409(self):
         with self.home():
@@ -853,7 +874,7 @@ class TestSidebarRetryWrite(_Case):
                 did = self.record(choice, note=self.ORDER)
                 self.assertIn(self.started(did), self.build()["error"])
                 _submit_amendment(self.started(did))
-                self.assertEqual(self.build()["retry_limit"]["awaiting"], "amendment")
+                self.assertTrue(self.build()["ok"])
                 body = _cards()[self.started(did)]["body"]
                 for text in (did, "ADVICE", *self.ORDER.splitlines()):
                     self.assertIn(text, body)
@@ -863,7 +884,7 @@ class TestSidebarRetryWrite(_Case):
             cid = self.ready()
             did = self.record("complete_fix")
             reviewed = _run_id(cid)
-            _complete(cid, {**_full_fix(cid), "inventory": [item("t_c1#1", "t_c1#2", "t_c2#1", fix="UNSEEN")]})
+            _later_run(cid, {**_full_fix(cid), "inventory": [item("t_c1#1", "t_c1#2", "t_c2#1", fix="UNSEEN")]})
             self.assertNotEqual(_run_id(cid), reviewed)
             body = _cards()[self.started(did)]["body"]
             self.assertIn("## Fix Inventory", body)
@@ -905,7 +926,7 @@ class TestSidebarRetryWrite(_Case):
                              f"It must fix all {len(ids)} listed violations."))
             for later in ({**current, "recommendation": "UNREVIEWED", "inventory": [item(*ids, fix="UNREVIEWED")]},
                           {"outcome": "spec_conflict", "why": "w2", "recommendation": "UNREVIEWED"}):
-                _complete(cid, later)
+                _later_run(cid, later)
                 limit = self.api.unit()["retry_limit"]
                 for key in ("state", "sentence", "decision"):
                     self.assertEqual(limit[key], reviewed[key])
@@ -921,29 +942,31 @@ class TestSidebarRetryWrite(_Case):
             pinned = _run_id(cid)
             with mock.patch.object(actions, "run"):
                 self.record("complete_fix")
-            _complete(cid, {**_full_fix(cid), "recommendation": "UNREVIEWED"})
+            reviewed = self.api.unit()["retry_limit"]
+            _later_run(cid, {**_full_fix(cid), "recommendation": "UNREVIEWED"})
             sql("DELETE FROM task_runs WHERE id = ?", pinned)
             unit = self.api.unit()
             limit = unit["retry_limit"]
             self.assertEqual((limit["sentence"], limit["assessment"]["inventory"]),
-                             ("The Retry assessment finished without a usable result because it gives no valid outcome; "
-                              "no choice can be recorded until it is corrected.", []))
+                             (reviewed["sentence"], reviewed["assessment"]["inventory"]))
             self.assertNotIn("UNREVIEWED", json.dumps(limit))
             self.assertEqual([a for a in unit["actions"] if a["kind"] == "decide"], [])
             self.assertEqual(self.api.inbox(), [])
             before = set(_cards())
-            self.assertEqual((self.build()["retry_limit"]["awaiting"], set(_cards())), ("owner_decision", before))
+            self.assertIn("must finish", self.build()["error"])
+            self.assertEqual(set(_cards()), before)
 
     def restack(self, pr: int = 7) -> None:
-        from factonio.repos.restack import _record_restack
+        from tests._repo_fixtures import seed_move
 
-        _record_restack({"ok": True, "pr_number": pr, "head_branch": "feature", "old_head_sha": SHA2,
+        seed_move({"ok": True, "pr_number": pr, "head_branch": "feature", "old_head_sha": SHA2,
                          "new_head_sha": SHA2, "old_base_branch": "main", "target_base": "release", "pushed": True,
                          "retargeted": True, "verdict_continuous": True}, repo_slug=SLUG, workstream="another-stream", card_id="", actor="cli")
 
     def rebase(self, pr: int = 7) -> None:
-        trail.log_decision("rebase_change", workstream=WS, repo_slug=SLUG, phase="gate", card_id="t_b2", result="continuous",
-                           why="x", evidence={"repo": REPO, "change_id": pr, "target_base": "release", "pushed": True})
+        from tests._repo_fixtures import seed_move
+        seed_move({"repo": REPO, "change_id": pr, "target_base": "release", "pushed": True, "verdict_continuous": True},
+                  kind="rebase", workstream=WS, repo_slug=SLUG, card_id="t_b2")
 
     def parent_landing(self, pr: int = 7) -> None:
         from tests._landing import landing
@@ -1078,7 +1101,7 @@ class TestSidebarRetryWrite(_Case):
                   {"t_new": [run("reject", ["again"], head_sha=SHA2)]} if status == "done" else {})
 
         return {
-            "assessment rerun": lambda: _complete(cid, {**_full_fix(cid), "recommendation": "new"}),
+            "assessment rerun": lambda: _later_run(cid, {**_full_fix(cid), "recommendation": "new"}),
             "assessment running again": lambda: _set(cid, "running", started=9.0),
             "option evidence": lambda: sql("UPDATE task_runs SET metadata = ? WHERE id = ?", json.dumps(
                 {**_full_fix(cid), "why": "rewritten"}), _run_id(cid)),
@@ -1103,7 +1126,8 @@ class TestSidebarRetryWrite(_Case):
                 body = _pins(self.api.offers()["different_approach"])
                 self.changes(cid)[name]()
                 before = ledger.read(WS)
-                if name in {"delivered head", "other Change", "target no longer provable", "recorded round"}:
+                if name in {"assessment rerun", "option evidence", "assessment running again", "mode",
+                            "delivered head", "other Change", "target no longer provable", "recorded round"}:
                     self.assertEqual(self.api.post(body).status_code, 201)
                     self.assertEqual(_events("decision.made")[0].cause, body["question"])
                     continue
@@ -1138,7 +1162,8 @@ class TestSidebarRetryWrite(_Case):
             with self.subTest(name), self.home():
                 cid = self.ready()
                 body = _pins(self.api.offers()["different_approach"])
-                if name in {"delivered head", "other Change", "target no longer provable", "recorded round",
+                if name in {"assessment rerun", "option evidence", "assessment running again", "mode",
+                            "delivered head", "other Change", "target no longer provable", "recorded round",
                             "newer Build", "check running", "newer Verdict"}:
                     prepare, change = decisions._prepare_answer, self.changes(cid)[name]
 
@@ -1155,8 +1180,8 @@ class TestSidebarRetryWrite(_Case):
                     else:
                         self.assertEqual(result.status_code, 201)
                         self.assertIn(self.started(result.json()["decision_id"]), _cards())
-                elif name in {"Specification", "receipt"}:
-                    # Either change now advances the ledger. The conditional append
+                elif name in {"Specification", "receipt", "rebase"}:
+                    # Each change now advances the ledger. The conditional append
                     # must refuse the answer before committing it or starting delivery.
                     from factonio.orchestrator.handoffs import check_questions
                     before = kept_spec(WS)
@@ -1171,18 +1196,28 @@ class TestSidebarRetryWrite(_Case):
                         return prepared
 
                     with mock.patch.object(decisions, "_prepare_answer", move):
-                        self.refused(body, 409)
-                    if name == "Specification":
-                        self.assertNotEqual(kept_spec(WS), before)
-                    else:
-                        self.assertEqual(replaced[-1].data["kind"], "checks")
+                        if name == "rebase":
+                            cards_before = _cards()
+                            response = self.api.post(body)
+                            self.assertEqual(response.status_code, 409, response.text)
+                            self.assertEqual(response.json()["detail"]["code"], "conflict")
+                            self.assertEqual((_cards(), _events("decision.made")), (cards_before, []))
+                            self.assertEqual(_events("action.requested"), [replaced[-2]])
+                            self.assertEqual(replaced[-2].data["kind"], "rebase")
+                            self.assertEqual(replaced[-1].cause, replaced[-2].id)
+                        else:
+                            self.refused(body, 409)
+                            if name == "Specification":
+                                self.assertNotEqual(kept_spec(WS), before)
+                            else:
+                                self.assertEqual(replaced[-1].data["kind"], "checks")
                     self.assertEqual(ledger.read(WS), replaced)
                     # No answer was committed. The next turn, not the refused
                     # press or an Inbox read, must replace the stale question.
                     check_questions()
                 else:
                     self.moved_after_validation(body, self.changes(cid)[name])
-                if name in {"assessment rerun", "option evidence", "mode", "Specification", "Retry limit"}:
+                if name in {"Specification", "Retry limit"}:
                     [fresh] = self.api.inbox()
                     self.assertNotEqual(fresh["actions"][0]["pins"]["question"], body["question"])
 

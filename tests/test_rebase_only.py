@@ -180,7 +180,8 @@ class _Case(unittest.TestCase):
         self.assertFalse(res["ok"], res)
         self.assertRegex(res["error"], pattern)
         self.assertFalse(res.get("pushed"), res)
-        self.assertEqual(_trail_rows("rebase_change"), [])
+        self.assertEqual([r["result"] for r in _trail_rows("rebase_change")],
+                         ["refused"] if pattern == "the Change is unchanged" else [])
 
     @contextlib.contextmanager
     def unpublished(self, fx: Fixture) -> Iterator[None]:
@@ -508,7 +509,12 @@ class TestRebaseOnlyRefusal(_Case):
                 ("rebase_change", "other", "t_b1", {"pushed": True}, "continuous"),
                 ("rebase_note", WS, "t_b1", {"pushed": True}, "continuous"),
             ):
-                trail.log_decision(name, workstream=ws, repo_slug=REPO, card_id=cid, evidence={**link, **ev}, result=result)
+                if name == "rebase_note":
+                    trail.log_decision(name, workstream=ws, repo_slug=REPO, card_id=cid, evidence={**link, **ev}, result=result)
+                else:
+                    from tests._repo_fixtures import seed_move
+                    seed_move(dict(link, **ev, ok=result != "error", verdict_continuous=True), kind=name.removesuffix("_change"),
+                              workstream=ws, repo_slug=REPO, card_id=cid)
             res = fx.call(expected_head_sha=edited)
             self.assertRegex(res["error"], "unrecorded edit")
             self.assertEqual(fx.ref(BRANCH), edited)
@@ -666,7 +672,7 @@ class TestRebaseOnlyRefusal(_Case):
                 res = fx.call()
             self.assertEqual((res["ok"], res["unconfirmed"], res["pushed"]), (False, True, None))
             self.assertEqual((fx.file(BRANCH, "b.txt"), res["live_head_sha"]), ("raced\n", fx.ref(BRANCH)))
-            self.assertEqual(_trail_rows("rebase_change"), [])
+            self.assertEqual([r["result"] for r in _trail_rows("rebase_change")], ["pending"])
         with fixture() as fx:
             fx.move_base({"t.txt": "t\n"})
             hook = fx.origin / "hooks" / "pre-receive"
@@ -674,6 +680,26 @@ class TestRebaseOnlyRefusal(_Case):
             hook.chmod(0o755)
             with self.unpublished(fx):
                 self.assert_refused(fx, fx.call(), "the Change is unchanged")
+
+    def test_a_branch_that_cannot_be_recorded_is_not_moved(self):
+        from factonio import ledger
+        from factonio.repos.moves import request_move
+        with isolated_hermes_home(stores=True), self.assertRaisesRegex(ledger.LedgerUnavailable, "recorded safely"):
+            request_move("rebase", {"head_branch": "holdout/private"}, slug=REPO, workstream=WS,
+                         card_id="t_b1", actor=None)
+
+    def test_rebase_only_cannot_push_without_its_request(self):
+        from factonio import ledger
+        from factonio.repos import rebase_only
+
+        with fixture() as fx:
+            fx.move_base({"t.txt": "t\n"})
+            with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("full")), \
+                    mock.patch.object(rebase_only, "_push") as push:
+                self.assertFalse(fx.call()["ok"])
+            push.assert_not_called()
+            self.assertEqual(fx.ref(BRANCH), fx.head)
+            self.assertEqual(_trail_rows("rebase_change"), [])
 
     def test_rebase_only_refusal_to_call_an_unconfirmed_push_success(self):
         from factonio.repos import rebase_only
@@ -684,8 +710,9 @@ class TestRebaseOnlyRefusal(_Case):
             sha = real(cwd, remote, branch)
             pushed.append(sha)
             return None if branch == BRANCH and sha != fx.head else sha
+        from tests.test_restack_record import the_end_is_not_recorded
         for name, patch in (("readback", mock.patch.object(rebase_only, "remote_branch_commit", blind)),
-                            ("trail", mock.patch.object(rebase_only, "log_decision", side_effect=OSError("full")))):
+                            ("ledger", the_end_is_not_recorded())):
             with self.subTest(name), fixture() as fx:
                 base = fx.move_base({"t.txt": "t\n"})
                 with patch:
@@ -694,7 +721,15 @@ class TestRebaseOnlyRefusal(_Case):
                 self.assertEqual((res["old_head_sha"], res["new_head_sha"], res["target_base_sha"]),
                                  (fx.head, fx.ref(BRANCH), base))
                 self.assertIn("Do not repeat", res["error"])
-                self.assertEqual(_trail_rows("rebase_change"), [])
+                [pending] = _trail_rows("rebase_change")
+                self.assertEqual(pending["result"], "pending")
+                from factonio import ledger
+                from factonio.orchestrator.actions import run
+                [request] = [e for e in ledger.outstanding(ledger.read(WS)) if e.data["kind"] == "rebase"]
+                with mock.patch.object(rebase_only, "_push", side_effect=AssertionError("second push")):
+                    run(request)
+                [done] = _trail_rows("rebase_change")
+                self.assertEqual((done["pending"], done["evidence"]["new_head_sha"]), (False, fx.ref(BRANCH)))
                 repeat = fx.call()
                 self.assertFalse(repeat["ok"])
                 self.assertEqual(fx.ref(BRANCH), res["new_head_sha"])
@@ -752,6 +787,10 @@ class TestRebaseOnlyVerify(_Case):
                 res = fx.call()
                 self.assertEqual((res["ok"], res["verdict_continuous"], res["reverify_required"]), (True, False, True), res)
                 self.assertEqual(res["open_findings"], ["t_code#1"] if name == "reject" else [])
+                from factonio import ledger
+                receipt = next(e for e in ledger.read(WS) if e.id == res["decision_id"])
+                self.assertEqual((receipt.data["new_head"], receipt.data["same_patch"]), (fx.ref(BRANCH), True))
+                self.assertEqual(_trail_rows("rebase_change")[0]["result"], "reverify_required")
 
     def test_rebase_only_verify_findings_survive_and_no_choice_discharges_one(self):
         rejected = [{"rule": "r", "kind": "code", "severity": "blocking"}]
@@ -775,7 +814,8 @@ class TestRebaseOnlyVerify(_Case):
                 def moving(*args: Any, fx: Fixture = fx, **kw: Any) -> Any:
                     fx.move_base({"u.txt": fx.ref("main")})
                     return real(*args, **kw)
-                patch = mock.patch.object(rebase_only, "log_decision", side_effect=OSError("full")) if name == "trail" \
+                from tests.test_restack_record import the_end_is_not_recorded
+                patch = the_end_is_not_recorded() if name == "trail" \
                     else mock.patch.object(rebase_only, "verify_state_outcome", moving)
                 with patch:
                     res = fx.call()

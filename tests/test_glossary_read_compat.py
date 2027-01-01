@@ -1577,7 +1577,12 @@ class TestWorkstreamModeCanonical(unittest.TestCase):
             self.assertEqual(data["workstreams"][res["workstream"]]["mode"], "perf")
             self.assertNotIn("kind", data["workstreams"][res["workstream"]])
             legacy = metrics.thread_cards(home / "kanban.db", workstream="acme-legacy")["workstreams"]["acme-legacy"]
-            self.assertEqual((legacy["mode"], legacy["read_only"]), ("investigate", True))
+            self.assertEqual((legacy["mode"], legacy["read_only"]), (None, False))  # Trail prose cannot assign a mode.
+            from factonio.orchestrator.run_documents import record_request
+            record_request("acme-legacy", None, mode="investigate", repo="acme-sample", repository="acme/sample",
+                           title="Investigate", request="Why?", card_id="t_investigate")
+            recorded = metrics.thread_cards(home / "kanban.db", workstream="acme-legacy")["workstreams"]["acme-legacy"]
+            self.assertEqual((recorded["mode"], recorded["read_only"]), ("investigate", True))
 
 
 class TestReadOnlyProbesCleanRename(unittest.TestCase):

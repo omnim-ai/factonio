@@ -5,15 +5,8 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ..foundation.kanban_subscribe import subscription_reads
-from ..foundation.store_kanban import open_board, open_kanban_ro, read_task_row, resolve_kanban_db_path, subscribe_driver
-from ..foundation.vocabulary import ORIGIN_DECISIONS
-from ..trail import query_decisions_in_append_order
-
-
-def recorded_board(rows: list[dict[str, Any]]) -> Path | None:
-    """The board of the newest origin. A pause cannot move a Workstream."""
-    board = next((row["evidence"].get("board") for row in reversed(rows) if row["decision"] in ORIGIN_DECISIONS), None)
-    return Path(board) if isinstance(board, str) and board else None
+from ..foundation.store_kanban import open_board, open_kanban_ro, resolve_kanban_db_path, subscribe_driver
+from ..foundation.store_kanban import resolve_board
 
 
 def wake_session_key(session_id: Any, subs: Sequence[Any], profile: str | None) -> str | None:
@@ -43,37 +36,35 @@ def review_driver(workstream: str) -> str | None:
 
 
 def _starter(workstream: str) -> tuple[str, Path | None] | None:
-    starts = set()
-    for row in query_decisions_in_append_order(("start_workstream",), workstream=workstream):
-        starts.add((str(row.get("card_id") or ""), recorded_board([row])))
-    origin = next(iter(starts)) if len(starts) == 1 else None
-    return origin if origin is not None and origin[0] else None
+    from .. import ledger
+    from ..ledger.plans import governing_plan
+
+    events = ledger.read(workstream)
+    plan = governing_plan(events)
+    if not plan.origin or sum(1 for e in events if e.type == "request.accepted" and e.data.get("card_id")) > 1:
+        return None
+    card = plan.origin.data.get("card_id") or (plan.card_id if plan.direct else None)
+    return (card, Path(resolve_board(plan.origin.data["board"]))) if card else None
 
 
 def starting_session(workstream: str) -> str | None:
-    origin = _starter(workstream)
-    if not origin:
-        return None
-    card, board = origin
-    row = read_task_row(board or resolve_kanban_db_path(None), card, "session_id")
-    return row["session_id"] if row else None
+    from .. import ledger
+    from ..ledger.plans import governing_plan
+
+    origin = governing_plan(ledger.read(workstream)).origin
+    return origin.data.get("session") if origin else None
 
 
 def handoff_candidates() -> list[Any]:
-    """Only the newest Define and Design in each Workstream can still need review."""
+    """Only workers still waiting for input need board recovery."""
     from ..foundation.store_kanban import WORKSTREAM_SELECT, open_board_ro
 
     with open_board_ro() as conn:
-        rows = conn.execute(
+        return conn.execute(
             f"SELECT {WORKSTREAM_SELECT}, id, (SELECT max(id) FROM task_runs WHERE task_id=tasks.id), "
-            "CASE WHEN status != 'done' THEN (SELECT max(id) FROM task_events WHERE task_id=tasks.id "
-            "AND kind IN ('blocked','block_loop_detected')) END, "
-            "CASE WHEN status='done' AND skills LIKE '%factonio:design%' THEN 'design' END FROM tasks WHERE "
-            "(status='done' AND (skills LIKE '%factonio:assess%' "
-            "OR skills LIKE '%factonio:design%')) OR (status IN ('blocked','triage') "
-            "AND block_kind='needs_input' AND skills LIKE '%factonio:%') ORDER BY rowid"
+            "(SELECT max(id) FROM task_events WHERE task_id=tasks.id AND kind IN ('blocked','block_loop_detected')) "
+            "FROM tasks WHERE status IN ('blocked','triage') AND block_kind='needs_input' AND skills LIKE '%factonio:%' ORDER BY rowid"
         ).fetchall()
-    return list({(row[0], row[4] or row[1]): row for row in rows}.values())
 
 
 def subscribe_starting_session(workstream: str, session: str, task_id: str) -> None:

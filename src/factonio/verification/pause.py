@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 from ..foundation.validators import full_sha_or_none, is_full_sha
 from .panel import local_target_from_body
 from .panel_parts.stamps import (
-    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, card_header_block, classify_phase, has_pr_metadata, panel_roster, parse_json_list,
+    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, card_header_block, classify_phase, panel_roster, parse_json_list,
     recorded_lane_ids,
 )
 from ..foundation.vocabulary import (
@@ -88,21 +88,13 @@ def resumed_pause_id(row: Mapping[str, Any]) -> Optional[str]:
     return pause if row.get("decision") == RESUME_WORKSTREAM_DECISION and isinstance(pause, str) and pause else None
 
 
-def pause_state(rows: Sequence[Mapping[str, Any]], open_hold_pauses: Collection[str] = (),
-                released_pauses: Collection[str] = ()) -> dict[str, Any]:
-    """``{paused, decision}`` from one Workstream's Trail rows, newest first: the first pause / resume row decides;
-    other decisions are ignored. ``decision`` is that row (``None`` when the Workstream was never paused).
-
-    Resume commits its row before it creates or releases anything and completes the pause's hold Card last (with
-    `HOLD_RELEASED_RESULT`), so a resume row whose pause has no hold Card completed that way (``released_pauses``),
-    or still has an open one (``open_hold_pauses``), is a resume that has not finished: the Workstream stays paused,
-    with ``resuming`` naming that pause id, until the owner's next resume finishes it. A hold someone archived or
-    completed by hand, or a missing one, never reads as a finished resume."""
+def pause_state(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Newest command first. Only the receipt for releasing the hold completes a resume."""
     for row in rows:
         name = row.get("decision")
         if name in WORKSTREAM_PAUSE_DECISIONS:
             resumed = resumed_pause_id(row)
-            if resumed is not None and (resumed in open_hold_pauses or resumed not in released_pauses):
+            if resumed is not None and row.get("result") != HOLD_RELEASED_RESULT:
                 return {"paused": True, "decision": row, "resuming": resumed}
             return {"paused": name == PAUSE_WORKSTREAM_DECISION, "decision": row}
     return {"paused": False, "decision": None}
@@ -171,14 +163,14 @@ def unheld_cards(held: Iterable[str], tasks: list[dict[str, Any]]) -> list[str]:
     return [str(t["id"]) for t in holdable(tasks) if str(t["id"]) not in covered]
 
 
-def settled_state(workstream: str, row: Optional[Mapping[str, Any]], holds: tuple[Collection[str], Collection[str]],
+def settled_state(workstream: str, row: Optional[Mapping[str, Any]],
                   pause_of: Callable[[str], Optional[Mapping[str, Any]]], open_hold_ids: Sequence[str]
                   ) -> dict[str, Any]:
     """The shell's state read (`orchestrator.pause.read_state`) over the facts it read: the newest pause / resume
     ``row``, its pause's ``holds`` (``(open, released)`` pause ids), the Trail row of a pause by id (``pause_of``)
     and the Workstream's open hold Cards. ``{paused, decision}`` (plus ``resuming``: that resume row, while a resume
     that recorded its row has not finished), or ``{unknown: why}`` when the state cannot be established."""
-    state = pause_state([row] if row is not None else [], *holds)
+    state = pause_state([row] if row is not None else [])
     if state.get("resuming") and row is not None:
         resumed = str(state["resuming"])
         pause = pause_of(resumed)
@@ -203,8 +195,7 @@ def listed_state(workstream: str, row: Optional[Mapping[str, Any]], known: bool,
     resumed = row is not None and bool(resumed_pause_id(row))
     if not known or (resumed and held_on is None):
         return None
-    holds = (open_hold_pauses(held_on or ()), released_pauses(held_on or ())) if resumed else (set(), set())
-    state = settled_state(workstream, row, holds, pause_of, open_holds(own))
+    state = settled_state(workstream, row, pause_of, open_holds(own))
     if "unknown" in state or (state["paused"] and held_on is None):
         return None
     return bool(state["paused"])
@@ -292,30 +283,6 @@ def verification_key(fact: Mapping[str, Any], head: Any) -> Optional[tuple[Any, 
     if sha is None or target is None:
         return None
     return (_repo(fact), *target, fact.get("unit"), sha)
-
-
-def _text(value: Any) -> Optional[str]:
-    return value.strip() if isinstance(value, str) and value.strip() else None
-
-
-def build_target(pr: Optional[Mapping[str, Any]], local: Optional[Mapping[str, Any]], handoff: Mapping[str, Any]
-                 ) -> dict[str, Any]:
-    """The target a done Build is verified at, ``{branch, pr_number, base_branch, repo, head_sha}``, from structured
-    facts first: ``local`` (its stamped or handoff local target, with its base) and ``pr`` (`card_targets`), except
-    that a branch its newest handoff names without Change metadata outranks a Change reference `card_targets` only
-    read from the Card's own fields (a legacy issue field is no Change). ``head_sha`` is ``None`` when none was
-    recorded."""
-    branch = _text(handoff.get("branch"))
-    if local is None and branch is not None and not has_pr_metadata(handoff):
-        pr, local = None, {"branch": branch, "base_branch": _text(handoff.get("base_branch")), "head_sha": None}
-    repo = _text((local or pr or {}).get("repo")) or _text(handoff.get("repo"))
-    if local is not None:
-        return {"branch": local.get("branch"), "pr_number": None, "base_branch": local.get("base_branch"),
-                "repo": repo, "head_sha": _head(local.get("head_sha"))}
-    if pr is not None:
-        return {"branch": None, "pr_number": pr.get("number"), "base_branch": None, "repo": repo,
-                "head_sha": _head(handoff.get("head_sha"))}
-    return {"branch": None, "pr_number": None, "base_branch": None, "repo": repo, "head_sha": None}
 
 
 def newest_builds(builds: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -538,11 +505,6 @@ def forge_write_intent(text: str, read_only: Mapping[str, Collection[tuple[str, 
     return False
 
 
-def build_handoff(handoffs: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
-    """The newest of a Build's run handoffs (oldest first) that names a branch, a Change or a head."""
-    return next((m for m in reversed(handoffs) if m.get("branch") or m.get("head_sha") or m.get("pr_number")), {})
-
-
 def round_ids_of(res: Mapping[str, Any]) -> Optional[list[str]]:
     """Every Card the round a successful `spawn_verification_pair` reports requires (`round_card_ids`)."""
     panel = res.get("panel")
@@ -580,7 +542,7 @@ def unknown_result(result: Mapping[str, Any], why: str) -> dict[str, Any]:
 
 __all__ = [
     "FORGE_DECISIONS", "HOLD_RELEASED_RESULT", "NO_LONGER_DUE", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
-    "RESUME_WORKSTREAM_DECISION", "RESUMING_RESULT", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "build_handoff", "build_target", "card_phase", "forge_window_start",
+    "RESUME_WORKSTREAM_DECISION", "RESUMING_RESULT", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "card_phase", "forge_window_start",
     "forge_operations", "forge_write_intent", "hold_pause", "incomplete_result", "is_hold", "open_hold_pauses", "open_holds",
     "released_pauses", "settled_state", "invalidated_reason", "missing_reviewers", "unknown_result",
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",

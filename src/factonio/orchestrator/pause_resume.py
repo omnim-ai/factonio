@@ -1,7 +1,7 @@
 """Owner action: resume one paused Workstream from the state it is in now (`hermes factonio resume`).
 
 Resume runs only when the owner asks; nothing finishes, retries or repairs it in the background. It recomputes
-everything from the live board and the Decision Trail every time it runs and never reads a stored plan. It records its
+what is owed from the ledger and what is waiting from the live board every time it runs. It records its
 one resume event first, result ``resuming`` and the plan as intent (owner decisions d_a94f36af5537,
 d_0c058598037f), then (re)creates the pause's hold Card if it is
 missing, archives every unfinished Verify Card created before it, and starts one fresh full round per due Unit (from
@@ -23,30 +23,26 @@ from ..config.config import PLUGIN_ID, kanban_spawn_lock
 from ..foundation.store_kanban import (
     CardStateUnknown,
     board_file,
-    load_runs_by_task,
     open_board,
     open_board_ro,
     owner_action,
     resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import RESUME_WORKSTREAM_DECISION, StateUnknown
-from ..ledger import checks, read
+from .. import ledger
+from ..ledger import checks, closures
+from ..ledger.builds import Attempt, builds
 from ..trail.pause import require_writable
-from ..trail.store import iso, store_errors
-from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug
+from ..trail.store import store_errors
 from ..verification.pause import (
     HOLD_RELEASED_RESULT,
     NO_LONGER_DUE,
     RESUMING_RESULT,
     VERIFY_CARD_PHASES,
-    build_handoff,
-    build_target,
     card_phase,
     counted,
     incomplete_result,
     missing_reviewers,
-    needs_live_head,
-    newest_builds,
     published_build,
     resume_plan,
     round_ids_of,
@@ -71,7 +67,7 @@ from .pause import (
     workstream_tasks,
 )
 from .pause_owner import (
-    archived_refusal, canonical_repo, decision_why, landed_changes, pending_decisions, preflight, published_changes,
+    archived_refusal, canonical_repo, closed_changes, decision_why, landed_changes, pending_decisions, preflight, published_changes,
     commit_hold, refused, repo_slug, reported_pending, row_evidence, sent_restacks, unknown_workstream,
 )
 
@@ -82,17 +78,8 @@ def _pending_decisions(workstream: str, board: Optional[str]) -> int:
 # --- facts -----------------------------------------------------------------------------------------------------------
 
 
-def _epoch_iso(value: Any) -> Optional[str]:
-    from datetime import datetime, timezone
-
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        return None
-    return iso(datetime.fromtimestamp(value, timezone.utc))
-
-
 def live_head(target: Mapping[str, Any], workstream_repo: str) -> Optional[str]:
-    """The head ``target``'s branch or Change points at right now, else ``None``: the fallback for a Build that
-    recorded no head, and the live head an unfinished round's report names beside the recorded one."""
+    """The live head an unfinished round's report names beside the recorded one, for display only."""
     from ..repos.forge import entry_checkout, inspect_forge_change
     from ..repos.git_ops import verify_commit
 
@@ -108,64 +95,64 @@ def live_head(target: Mapping[str, Any], workstream_repo: str) -> Optional[str]:
     return None
 
 
-def _build_fact(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: str) -> dict[str, Any]:
-    """One Build's target (structured handoff facts first, `build_target`) and the head it recorded."""
-    pr, local = card_targets(dict(task), runs)
-    target = build_target(pr, local, build_handoff([parse_json_dict(r.get("metadata")) for r in runs]))
-    return {"card_id": str(task["id"]), "branch": target["branch"], "pr_number": target["pr_number"],
-            "base_branch": target["base_branch"], "repo": canonical_repo(target["repo"], repo),
-            "unit": parse_unit_slug(task.get("body")), "completed_at": _epoch_iso(task.get("completed_at")) or "",
-            "recorded_head": target["head_sha"]}
+def _owing(events: list[ledger.Event], here: set[str]) -> dict[str | None, Attempt]:
+    """The Build that each Unit goes on from. One that handed nothing over and whose Card was put away left nothing to go on from."""
+    return {unit: found for unit, group in builds(events).items()
+            if (found := next((a for a in reversed(group.attempts) if a.report or a.card_id in here), None))}
 
 
-def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """``(completed, rounds)`` of ``workstream``'s recorded Verification rounds (canonical or legacy evidence): the
-    identity (repository, target, Unit, head) of each round whose required Cards (`round_card_ids`) are all
-    ``done``, and of every round with the Cards it names (`round_lane_ids`). A reviewer's Card is its controlling
-    attempt's: a round whose required replacement is unfinished, or whose attempts cannot be told, is not completed."""
-    from ..ledger import read
+def _rounds(events: list[ledger.Event], repo: str, here: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The latest review of this Build settles it even when its verdict is a rejection."""
     from ..verification.review_record import reviews
-    history = reviews(read(workstream))
+    history = reviews(events)
+    newest = {unit: attempt.start.id for unit, attempt in _owing(events, here).items()}
     completed, rounds = [], []
     for review in sorted((r for group in history.values() for r in group), key=lambda r: -r.opened.seq):
         ev = review.opened.data
         fact = {"repo": canonical_repo(ev["slug"], repo), "branch": ev.get("branch"),
                 "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha")}
         done = {c.card for c in review.controlling if c.report}
-        if review.current and review.newest and review.complete and all(
+        if ev["attempt"] == newest.get(ev["unit"]) and review.current and review.newest and review.complete and all(
                 r["card_id"] in done for r in review.roster["reviewers"] if r["role"] == "required"):
             completed.append(fact)
         rounds.append({**fact, "card_ids": [c.card for c in (*review.checks, *review.specialists)]})
     return completed, rounds
 
 
-def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:
+def _mv_results(events: list[ledger.Event], repo: str) -> list[dict[str, Any]]:
     """Results in ledger order; `mv_failed_keys` keeps the newest per identity."""
-    rows = checks.summaries(read(workstream))
+    rows = checks.summaries(events)
     return [{"repo": canonical_repo(row_evidence(r).get("repo") or r.get("repo_slug"), repo),
              "branch": row_evidence(r).get("branch"), "pr_number": row_evidence(r).get("pr_number"),
              "unit": row_evidence(r).get("unit"), "head_sha": row_evidence(r).get("head_sha"), "result": r.get("result")}
             for r in rows]
 
 
-def _builds(conn: sqlite3.Connection, tasks: list[dict[str, Any]], repo: str, facts: Mapping[str, Any]
-            ) -> list[dict[str, Any]]:
-    """The newest done Build of each Unit; its live branch is read only when `needs_live_head` allows it."""
-    builds = newest_builds([{**t, "unit": parse_unit_slug(t.get("body"))} for t in work_cards(tasks)
-                            if card_phase(t) == "build"])
-    with board_errors(str(facts["workstream"])):
-        runs = load_runs_by_task(conn, [b["id"] for b in builds]) if builds else {}
-    recorded = (_build_fact(b, list(runs.get(b["id"]) or []), repo) for b in builds)
-    out = [dict(published_build(fact, facts["restacks"])) for fact in recorded]
-    for fact in out:
-        if needs_live_head(fact, facts):
-            fact["live_head"] = live_head(fact, repo)
+def _builds(events: list[ledger.Event], repo: str, facts: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """A later admission replaces the earlier obligation, even before its own report arrives."""
+    if any(not end for _, end in ledger.attempts(events, "build_card")):
+        raise ledger.LedgerUnavailable("Wait for the dispatcher to confirm the Build.")
+    out = []
+    for unit, attempt in _owing(events, facts["here"]).items():
+        if not (report := attempt.report):
+            if attempt.card_id not in facts["live"]:
+                raise CardStateUnknown(f"build {attempt.card_id} recorded no target or head. Record its handoff before resuming.",
+                                       attempt.start.stream)
+            continue
+        if report.data.get("duplicate_of"):
+            continue
+        data = report.data
+        number = data.get("change_id")
+        fact = dict(card_id=attempt.card_id, unit=unit, repo=canonical_repo(attempt.start.data["repo"], repo),
+                    branch=None if number else data["branch"], pr_number=number, completed_at=report.at,
+                    base_branch=None if number else data.get("base"), recorded_head=data["head"])
+        out.append(dict(published_build(fact, facts["restacks"])))
     return out
 
 
 def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own: set[str], board: Optional[str]
                   ) -> dict[str, Any]:
-    """Every fact `resume_plan` needs, read now from the board and the Decision Trail (git only for the fallback);
+    """Every fact `resume_plan` needs, read now from the board and the record;
     a store that cannot be read is `StateUnknown` naming it. ``own``: this run's own fresh Cards."""
     with board_errors(workstream):
         tasks = workstream_tasks(conn, workstream)
@@ -178,14 +165,18 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
                                for t in unfinished if t["status"] == "blocked"],
             "blocked": [{"card_id": str(t["id"]), "block_reason": block_reason(conn, t["id"])}
                         for t in work_cards(tasks) if t["status"] == "blocked" and not is_verify_card(t)],
-            "done_verify": [str(t["id"]) for t in work_cards(tasks) if t["status"] == "done" and is_verify_card(t)]}
+            "here": {t["id"] for t in work_cards(tasks) if t["status"] != "archived"},
+            "live": {t["id"] for t in work_cards(tasks) if t["status"] not in ("done", "archived")},
+            "done_verify": [str(t["id"]) for t in work_cards(tasks) if t["status"] == "done"]}
     with store_errors(workstream):
         repo = repo_slug(workstream)
-        facts["completed"], facts["rounds"] = _rounds(workstream, tasks, repo)
-        facts.update(landed=landed_changes(repo), published=published_changes(workstream, repo),
-                     restacks=sent_restacks(repo), mv_results=_mv_results(workstream, repo))
+        events = ledger.read(workstream)
+        facts["completed"], facts["rounds"] = _rounds(events, repo, facts["here"])
+        facts.update(landed=[*landed_changes(repo), *closed_changes(repo, closures.receipts())],
+                     published=published_changes(workstream, repo),
+                     restacks=sent_restacks(repo), mv_results=_mv_results(events, repo))
+        facts["builds"] = _builds(events, repo, facts)
     facts["pending_decisions"] = _pending_decisions(workstream, board)
-    facts["builds"] = _builds(conn, tasks, repo, facts)
     return facts
 
 
@@ -401,12 +392,21 @@ def _prepare(conn: sqlite3.Connection, workstream: str, why: Optional[str], acto
     row = state["decision"]
     if not state["paused"]:
         found = work_cards(workstream_tasks(conn, workstream))
-        return (_already_resumed(workstream, row, board) if found else unknown_workstream(workstream)), None, None
+        return (_already_resumed(workstream, row, board) if found or state["board"] else unknown_workstream(workstream)), None, None
     if not on_pause_board(conn, row):
         return refused(workstream, f"Resume refused; the workstream stays paused: its pause {row['id']} holds board "
                         f"{row_board(row)}; run `hermes factonio resume {workstream}` on that board.",
                         paused=True, blocked_by="other_board", board=board_file(conn),
                         workstream_board=row_board(row)), None, None
+    if resume := state.get("resuming"):
+        releases = [a for a in ledger.outstanding(ledger.read(workstream))
+                    if a.data["kind"] == "release_hold" and a.cause == resume["id"]]
+        try:
+            if releases and row["id"] in released_hold_pauses(conn, workstream):
+                closures.settle(releases[0], {})
+                return _already_resumed(workstream, resume, board), None, None
+        except (sqlite3.Error, OSError, ledger.LedgerUnavailable) as exc:
+            return unknown_result({"workstream": workstream}, f"Resume: whether it committed cannot be read ({exc})."), None, None
     plan = _plan(conn, workstream, str(row["id"]), board)
     if plan["state_unknown"]:
         raise CardStateUnknown("; ".join(plan["unknown"]), workstream)
@@ -470,7 +470,6 @@ def _reconcile(conn: sqlite3.Connection, workstream: str, pause_id: str, plan: M
     due, failed = {str(s["card_id"]) for s in plan["start"]}, set(map(str, plan["failed"]))
     missing: list[str] = []
     store = False
-    runs = load_runs_by_task(conn, [c for o in outcomes.values() for c in o["cards"]])
     for item in first["start"]:
         build, out = str(item["card_id"]), outcomes.get(str(item["card_id"])) or {"cards": [], "note": None}
         if build not in due and build not in failed:
@@ -482,7 +481,7 @@ def _reconcile(conn: sqlite3.Connection, workstream: str, pause_id: str, plan: M
             continue
         for card in out["cards"]:
             task = tasks.get(card)
-            stamped = recorded_target(task, list(runs.get(card) or [])) if task is not None else {}
+            stamped = recorded_target(task, []) if task is not None else {}
             if task is None or task["status"] in ("done", "archived") or card_phase(task) not in VERIFY_CARD_PHASES:
                 missing.append(f"The fresh Card {card} for build {build} is "
                                f"{task['status'] if task else 'missing or archived'}")
@@ -524,8 +523,11 @@ def _finish(conn: sqlite3.Connection, workstream: str, row: Mapping[str, Any], f
             stage, releasing = "reading what the resume reports", False  # after the unblocks: no longer pending
             result = _final(conn, workstream, row, [first, plan], archived, board, decides=True)
             stage, releasing = "releasing the hold", True  # whatever stopped it, the board is part-way through
+            action = closures.request(workstream, "release_hold", "system", cause=state["resuming"]["id"])
             warnings = release_holds(conn, workstream, pause_id,
                                      summary=f"Workstream {workstream} resumed (pause {pause_id})")
+            stage = "recording the release"
+            closures.settle(action, {})
     except ReleaseUnknown as exc:
         return unknown_result(result, str(exc))  # raised only by `release_holds`, after ``result`` was read
     except Exception as exc:  # the hold Card is not completed (read back): the resume stays incomplete

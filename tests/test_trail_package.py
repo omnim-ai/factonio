@@ -44,9 +44,9 @@ ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "check_s
                 "PENDING_TTL_S", "TERMINAL_TTL_S", "capture_gate_snapshot", "is_gate_snapshot_due",
                 "public_gate_snapshot", "read_gate_snapshot", "read_gate_snapshots_for_targets", "write_gate_snapshot",
                 "published_changes_from_trail", "log_decision_once", "gate_snapshots_dir",
-                "read_trail_snapshot", "gate_snapshot_tokens", "workstream_closure_marks_from_trail",
+                "read_trail_snapshot", "gate_snapshot_tokens", "workstream_closure_marks",
                 "new_decision_id",
-                "decision_seq", "keyed_decision", "merge_only_card_ids", "merge_only_rows", "merge_only_rows_on")
+                "keyed_decision")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
     "Any", "Callable", "ContextVar", "Counter", "Iterable", "Iterator", "Mapping", "Optional", "Path", "TypeVar",
@@ -273,6 +273,8 @@ class TestPackageLayering(unittest.TestCase):
             allowed_external = store_only if name == "store" else above_config
             if name == "decisions":
                 allowed_external = allowed_external | {"ledger.reviews"}
+            if name == "pause":  # board identity and archive receipts, never Trail rows
+                allowed_external = allowed_external | {"ledger", "ledger.closures", "ledger.plans", "foundation.store_kanban"}
             self.assertEqual(deps - internal - allowed_external, set(), name)
             self.assertNotIn("trail", deps, f"{name} must not import the facade package")
             mine = order.index(f"trail.{name}")

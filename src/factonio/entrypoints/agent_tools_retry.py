@@ -19,6 +19,17 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
         return None
     failures = assessment_handoff_failures(completion_metadata(args), ledger_open_code_ids(card.get("body")))
     if not failures:
+        from .. import ledger
+        from ..ledger.observations import handoff
+        from ..orchestrator.guards import restricted_scenario_names
+        from ..verification.retry_assessment import assessment_data
+
+        from .agent_tools_verify_handoff import assigned_run
+
+        assigned_run(card, "assessment")
+        stream = card["workstream"]
+        data = assessment_data(card, completion_metadata(args), restricted_scenario_names(stream))
+        ledger.append(stream, lambda events: handoff(events, data))
         return None
     return {"action": "block", "message": (
         "BLOCKED: kanban_complete of a Retry-limit assessment Card needs metadata with exactly one outcome, its why, "

@@ -17,8 +17,7 @@ import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests import test_v2_inbox as ti
-from tests import test_v2_workstreams as fx
+from tests import _repo_fixtures as rf, test_v2_inbox as ti, test_v2_workstreams as fx
 from tests._env import PLUGIN_ROOT
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -1614,6 +1613,7 @@ class TestRecheckRoute(unittest.TestCase):
             _git_checkout(local)
             _drift(home, conn, "t_rc", [local])
             run = _seed(home, conn, "t_dec", offset=1)
+            rf.seed_mode("ws-iv", "quick", "t_dec")
             trail.log_decision("intervention_request", card_id="t_dec", workstream="ws-iv", actor="worker",
                                why="ask", result="recorded", evidence=_request(run))
             from hermes_cli import kanban_db

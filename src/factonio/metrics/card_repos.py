@@ -7,10 +7,8 @@ looked up on the `metrics` facade at call time, so ``mock.patch("factonio.metric
 
 from __future__ import annotations
 
-import os
 import re
 import sqlite3
-import stat
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -24,7 +22,6 @@ from ..foundation.validators import (
     SLUG_RE,
     is_full_sha,
     is_local_only_entry,
-    safe_workstream_dirname,
     validate_repo_path,
 )
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
@@ -39,32 +36,6 @@ def _facade() -> ModuleType:
 
 
 _REPO_STAMP_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
-
-
-_REPORT_NAME = "investigation.md"
-_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-_FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-
-
-def investigation_report_exists(runs_root: Path, workstream: str) -> bool:
-    """True when ``<runs_root>/<safe workstream>/investigation.md`` is a non-empty regular file.
-
-    Only the trusted ``runs_root`` anchor is resolved (``realpath``); the workstream directory and the report are
-    opened relative to pinned descriptors with ``O_NOFOLLOW`` and checked with ``fstat``, so a card can never
-    point this check at another path and a symlink, directory or FIFO reads as absent (``False``).
-    """
-    fds: list[int] = []
-    try:
-        fds.append(os.open(os.path.realpath(runs_root), _DIR_FLAGS))
-        fds.append(os.open(safe_workstream_dirname(workstream), _DIR_FLAGS, dir_fd=fds[-1]))
-        fds.append(os.open(_REPORT_NAME, _FILE_FLAGS, dir_fd=fds[-1]))
-        st = os.fstat(fds[-1])
-        return stat.S_ISREG(st.st_mode) and st.st_size > 0
-    except (OSError, ValueError, NotImplementedError):
-        return False
-    finally:
-        for fd in fds:
-            os.close(fd)
 
 
 def _card_repo(card: Mapping[str, Any]) -> Optional[str]:

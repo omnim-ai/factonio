@@ -424,6 +424,8 @@ class TestTargetsFromStructuredFacts(unittest.TestCase):
         with isolated_hermes_home(stores=True):
             with _board() as conn:
                 build = _create(conn, "[build] no target")
+                from tests._repo_fixtures import seed_build
+                seed_build(WS, build, None, repository="acme/sample", created=1, seq=1)
                 kb.claim_task(conn, build)
             _cli("pause", WS)
             _done(build)
@@ -434,7 +436,7 @@ class TestTargetsFromStructuredFacts(unittest.TestCase):
 
     def test_an_unscoped_restack_of_the_same_change_moves_the_recorded_head(self):
         from factonio.orchestrator import pause_resume as R
-        from factonio.repos.restack import _record_restack
+        from tests._repo_fixtures import seed_move
 
         with isolated_hermes_home(stores=True):
             with _board() as conn:
@@ -444,8 +446,11 @@ class TestTargetsFromStructuredFacts(unittest.TestCase):
 
                 kb.complete_task(conn, build, result="ok", summary="done", force=True,
                                  metadata={"repo": "acme/sample", "pr_number": 42, "head_sha": SHA_A})
-            _record_restack({"ok": True, "pr_number": 42, "new_head_sha": SHA_B, "dry_run": False, "pushed": True},
-                            repo_slug="acme/sample", workstream=None, card_id=None, actor="cli")
+            from tests._repo_fixtures import seed_build
+            seed_build(WS, build, "abc", repository="acme/sample", created=1, seq=1,
+                       handoff={"pr_number": 42, "head_sha": SHA_A})
+            seed_move({"repo": "acme/sample", "pr_number": 42, "old_head_sha": SHA_A, "new_head_sha": SHA_B, "pushed": True},
+                      repo_slug="acme-sample", workstream=None, actor="cli")
             with _board() as conn:
                 plan = R._plan(conn, WS, "d_x", None)
             self.assertEqual([(s["card_id"], s["pr_number"], s["head_sha"]) for s in plan["start"]],
@@ -544,7 +549,9 @@ class TestFinalBoardRead(unittest.TestCase):
     def test_a_round_whose_build_was_superseded_is_archived_not_released(self):
         with _paused():
             def newer_build(conn: Any) -> None:
-                _create(conn, "[build] newer attempt")
+                from tests._repo_fixtures import seed_build
+                newer = _create(conn, "[build] newer attempt")
+                seed_build(WS, newer, None, repository="acme/sample", created=2, seq=2)
 
             with self._around_finish(newer_build):
                 res = _cli("resume", WS)
@@ -594,7 +601,9 @@ class TestFinalPlanUnknown(unittest.TestCase):
             self.assertEqual((_status(queued), len(_open_holds()), _paused_status(), _dispatch(3)),
                              ("todo", 1, True, []))
             self.assertEqual(_lanes(), [("[verify:behavior]", "todo"), ("[verify:code]", "todo")])
-            late_head = _branch(repo, "gone", "g.txt")  # the evidence is repaired: the branch resolves
+            late_head = _branch(repo, "gone", "g.txt")
+            seed_build(WS, late, "second", repository=entry["repo"], created=created, seq=seq,
+                       handoff={"branch": "gone", "head_sha": late_head})
             second = _cli("resume", WS)
             self.assertEqual((second["rc"], second["ok"], second["paused"]), (0, True, False), second)
             self.assertEqual((_status(queued), _open_holds(), len(_rows("resume"))), ("ready", [], 1))
@@ -677,6 +686,8 @@ class TestPendingDecisionsOnTheGoverningBoard(unittest.TestCase):
             trail.record_transition("start_workstream", workstream=WS, phase="build", why="seed", result="spawned",
                                     evidence={"board": board})
             with _board("other") as conn:
+                from tests.test_workstream_pause import _known
+                _known(WS, conn)
                 asks = kb.create_task(conn, title="[define] asks", assignee="factonio", tenant=WS,
                                       skills=["factonio:define"])
                 kb.create_task(conn, title="[define] queued", assignee="factonio", tenant=WS,
@@ -769,7 +780,9 @@ class TestResumeRecordsFirstAsIntent(unittest.TestCase):
                 second = _cli("resume", WS)
                 self.assertEqual((second["rc"], second["ok"], second["paused"], second["decision_id"],
                                   second["resume_decision_id"]), (0, True, False, row["id"], row["id"]), second)
-                self.assertEqual(_rows("resume"), [row])  # the same row, never rewritten
+                self.assertEqual(_rows("resume"), [{**row, "result": "resumed"}])
+                from factonio import ledger
+                self.assertEqual([e.data["result"] for e in ledger.commands(["resume"], [WS])], ["resuming"])
                 self.assertEqual((_paused_status(), pause_snapshot(WS), _status(ctx["queued"])),
                                  (False, None, "ready"))
                 self.assertEqual(sorted(self._linked(row["id"])), sorted(c["card_id"] for c in second["started"]))

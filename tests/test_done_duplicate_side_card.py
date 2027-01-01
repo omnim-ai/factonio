@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from tests._env import isolated_hermes_home
 from tests.test_orchestrator_unit_guards import _board
-from tests.test_workstream_done import API, REPO, WS, _client, _done, _home, _merged, _seed as _cards, _status
+from tests.test_workstream_done import API, REPO, WS, _client, _done, _home, _merged, _request, _seed as _cards, _status
 
 RECORD: dict[str, Any] = {
     "duplicate_of": "https://github.com/acme/svc/pull/560", "fix_commit": "32859f64",
@@ -199,6 +199,7 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             _side(("crashed", 100, None), _completed({**RECORD, "fix_commit": SHA, "verified_at": f"main {SHA}",
                                                      "checks_run": ["mypy"]}), body="Check the types.\n")
             _duplicate()
+            _request("feature")  # The single landing would complete a quick request.
             self.assertNotEqual(_status(client)[0], "done")  # never closed automatically
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
@@ -288,7 +289,8 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             _merged(5)
             with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
                 conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES ('t_side', 't_next')")
-            self._refused(_client(), ["card:t_side"])
+            # A link added on the board cannot transfer the follow-up's debt to a finished duplicate.
+            self._refused(_client(), ["card:t_next"])
 
     def test_only_the_genuine_unsettled_unit_blocks_beside_a_duplicate(self) -> None:
         with _home():
@@ -306,6 +308,8 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             _seed([("t_plan", "[define] Plan", WS, "done", {"planned_units": 2}), DELIVERY,
                    ("t_side", "[build] Check types", WS, "done", RECORD)])
             _merged(5)
+            from tests._repo_fixtures import definition, seed_plan
+            seed_plan(WS, definition("a", "b"), repository=REPO, card="t_plan")
             client = _client()
             self.assertNotEqual(_status(client)[0], "done")  # one merge of two planned: no credit for the side Card
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
@@ -314,7 +318,7 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             self.assertEqual({u["key"]: u["state"] for u in row.data["units"]},
                              {"pr:acme/svc#5": "merged", "card:t_side": "unknown"})
             self.assertEqual(_status(client), ("done", None))
-            spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)
+            spawn_build_card(REPO, WS, "Late", "Late unit", unit="b", allow_closed_workstream=True)
             self.assertNotEqual(_status(client)[0], "done")
 
 

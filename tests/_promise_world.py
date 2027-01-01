@@ -657,9 +657,9 @@ class Work:
         return self.w.tool("factonio_spawn_build", repo=self.w.name, workstream=self.id, title=title, body=body, **args)
 
     def build(self, value: int = 2, *, files: Optional[dict[str, str]] = None, opens_pr: bool = False, same_as: str = "",
-              **report: Any) -> dict[str, Any]:
+              onto: str = "main", **report: Any) -> dict[str, Any]:
         """The Build worker commits in its own worktree, or takes the commit ``same_as``, ``opens_pr`` where the owner lets it or
-        adds the commit to the one there is, and hands off; the hand-off's answer."""
+        adds the commit to the one there is, and hands off; the hand-off's answer. ``onto``: the branch a stacked Build starts from."""
         card, files = self.ready("build"), files or {"app.py": f"VALUE = {value}\n"}
         self.w.claim(card.id)
         tree = Path(self.w.card(card.id).workspace_path)
@@ -675,11 +675,11 @@ class Work:
             self.branch = _git(tree, "branch", "--show-current").strip()
         if opens_pr and self.change is None:
             _git(tree, "push", "-q", "origin", self.branch)
-            made = subprocess.run(["gh", "pr", "create", "--head", self.branch, "--base", "main", "--title", "feat: value",
+            made = subprocess.run(["gh", "pr", "create", "--head", self.branch, "--base", onto, "--title", "feat: value",
                                    "--body", "Sets VALUE."], capture_output=True, text=True, check=True).stdout
             self.change = int(made.strip().rsplit("/", 1)[1])
         # Exactly what `skills/build` asks for: a published Build names its pull request and no branch.
-        target = {"publish_policy": "ask", "branch": self.branch, "base_branch": "main", "pr_title": f"feat: value {value}",
+        target = {"publish_policy": "ask", "branch": self.branch, "base_branch": onto, "pr_title": f"feat: value {value}",
                   "pr_body": "Sets VALUE."} if self.change is None else {
                       "pr_number": self.change, "published_pr": f"https://github.com/{self.w.name}/pull/{self.change}"}
         return self.w.work(card.id, metadata={"phase": "build", "repo": self.w.name, "head_sha": self.head,
@@ -697,25 +697,39 @@ class Work:
         made = self.spawn_build("Set VALUE again", "Fix what the review found.", **onto, **({"unit": self.unit} if self.unit else {}))
         if not made.get("ok"):
             return made
-        given = re.search(r"^- Mandatory findings:(.*)$", self.w.card(made["task_id"]).body, re.MULTILINE)
+        return self.build(value, corrections=self.corrections(made["task_id"])[:answers])
+
+    def corrections(self, card_id: str) -> list[dict[str, Any]]:
+        """What the worker of this Build hands off for each finding it was given."""
+        given = re.search(r"^- Mandatory findings:(.*)$", self.w.card(card_id).body, re.MULTILINE)
         ids = re.findall(r"\b[a-z]_[0-9a-f]+#\d+", given[1]) if given else []
         assert ids, "a repair is given what the review found"
         proof = "python3 -c 'import app; assert app.VALUE == 2'"
-        fixes = [{"finding_ids": [i], "scope": "app.py", "proof": proof} for i in ids[:answers]]
-        return self.build(value, corrections=fixes)
+        return [{"finding_ids": [i], "scope": "app.py", "proof": proof} for i in ids]
 
     def design(self) -> str:
         """A finished Design of this Workstream; its Card."""
+        card, folder = self.start_design()
+        done = self.hand_over_design(card, folder)
+        assert done.get("ok"), done
+        return card
+
+    def start_design(self) -> tuple[str, Path]:
+        """A Design that is drawn and not handed over yet; its Card and its files."""
         made = self.w.tool("factonio_spawn_design", repo=self.w.name, workstream=self.id, title="Screen", brief="Show VALUE.")
         assert made.get("ok"), made
         self.w.claim(made["task_id"])
-        (Path(made["design_dir"]) / "DESIGN.md").write_text("# Screen\n", encoding="utf-8")
-        done = self.w.work(made["task_id"], metadata={
-            "phase": "design", "provider_used": "hermes", "design_dir": made["design_dir"], "artifact_url": None,
+        folder = Path(made["design_dir"])
+        (folder / "DESIGN.md").write_text("# Screen\n", encoding="utf-8")
+        (folder / "mockups").mkdir()
+        (folder / "mockups" / "desktop.png").write_bytes(b"\x89PNG" + b"\0" * 3_000_000)  # as large as real ones
+        return str(made["task_id"]), folder
+
+    def hand_over_design(self, card: str, folder: Path) -> dict[str, Any]:
+        return self.w.work(card, metadata={
+            "phase": "design", "provider_used": "hermes", "design_dir": str(folder), "artifact_url": None,
             "preview_files": [], "screenshots": [], "approval_policy": "ask",
             "self_audit": {"states_checked": ["default"], "states_not_checked": []}})
-        assert done.get("ok"), done
-        return str(made["task_id"])
 
     def verify(self, **args: Any) -> dict[str, Any]:
         """Ask for a review of the current head."""

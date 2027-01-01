@@ -421,6 +421,9 @@ def workstream_projection(workstream: str, cards: Sequence[Card], meta: Optional
     retries = RetryIndex(live, merged_prs)
     scope = Scope(live, merged_prs, countersigned_card_ids(live, trail_rows, panels, merged_prs, retries), retries)
     shared, units = _partition(scope, meta, panels)
+    if "recorded_changes" in meta:
+        for unit in units:
+            unit["recorded_state"] = meta["recorded_changes"].get(unit["key"], "unknown")
     raw_state = _ws_state(scope)
     state = initiative_state(raw_state, units)
     human_badge = _human_badge(scope, *_human_turn(scope, panels, trail_rows, units))

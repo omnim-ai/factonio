@@ -1623,7 +1623,11 @@ class TestCloseArchiveProperties(unittest.TestCase):
     @BOUNDED
     @given(cards=st.lists(PR_CARD, max_size=8), ws=st.booleans(), workstream=st.sampled_from([None, "ws-a"]))
     def test_pr_scope_never_touches_running_or_foreign_cards(self, cards: list[Any], ws: bool, workstream: Any) -> None:
-        plan = close_archive.plan_pr_close_scope("ACME/X", 21, cards, workstream=workstream, archive_workstream=ws)
+        targets = [dict(id=t["id"], workstream=t["workstream"], repo="acme/x", build=True, seq=i,
+                        number=json.loads(runs[0]["metadata"])["pr_number"])
+                   for i, (t, runs) in enumerate(cards) if t["assignee"] == "factonio"]
+        plan = close_archive.plan_pr_close_scope("ACME/X", 21, [t for t, _ in cards], targets,
+                                                 workstream=workstream, archive_workstream=ws)
         self.assertEqual(set(plan["archivable_card_ids"]) & set(plan["running_card_ids"]), set())
         if plan["refused"]:
             self.assertTrue(plan["error"])
@@ -3366,7 +3370,8 @@ class TestColdReadFastPathProperties(unittest.TestCase):
         # Reusing a header must preserve the full-body fallback parsers.
         runs = [{"id": 1, "metadata": json.dumps({"verdict": result})}]
         self.assertEqual(card_memo.targets_once(task, runs, {}), verification.card_targets(task, runs))
-        self.assertEqual(card_memo.workstream_mode_once(task, runs, {}), verification.parse_workstream_mode(task, runs))
+        self.assertEqual(verification.parse_workstream_mode(task, runs, header=card_memo.header_once(task, {})),
+                         verification.parse_workstream_mode(task, runs))
 
     @BOUNDED
     @given(raw=st.one_of(COLD_TEXT, st.dictionaries(st.sampled_from(["verdict", "x"]), COLD_TEXT).map(json.dumps),

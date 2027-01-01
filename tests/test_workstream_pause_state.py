@@ -206,7 +206,8 @@ class TestPauseStateUnknown(unittest.TestCase):
         from factonio.orchestrator import pause_actions as A
 
         with isolated_hermes_home(stores=True) as home:
-            _repo, entry = _register_repo(home)
+            with mock.patch("tests.test_workstream_pause.write_spec"):
+                _repo, entry = _register_repo(home)
             with _board() as conn:
                 _create(conn, "[build] other workstream", ws=OTHER)
                 kb.create_task(conn, title="[build] lost history", assignee="factonio", tenant=WS)

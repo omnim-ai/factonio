@@ -412,7 +412,8 @@ class TestVerifyReuseFailure(_Rounds):
                 self.assertFalse(set(_tool()["spawned_cards"]) & set(old["spawned_cards"]))
 
     def test_verify_reuse_failure_a_round_from_before_a_merge_only_build_is_not_reused(self):
-        from factonio import trail
+        from factonio import ledger
+        from factonio.ledger.builds import admit
         from factonio.repos import get_repo
         from factonio.repos.forge import repo_identity
         from factonio.verification.merge_only import change_key
@@ -424,10 +425,18 @@ class TestVerifyReuseFailure(_Rounds):
             admitted = {"merge_only": True, "unit": None, "source_card_id": "t_b", "head_branch": "b", "old_head_sha": "a" * 40,
                         "target_base_sha": "b" * 40, "count_used": 1, "rigor_floor": "standard", "key_digest": "k",
                         "binding": "x", "choice_id": None}
-            trail.log_decision("spawn_build", workstream="t-other", card_id="t_m",
-                               evidence={**admitted, "change": {**change, "change_id": change["change_id"] + 1}})
+
+            def merge(stream: str, number: int) -> None:
+                facts = dict(admitted, change=dict(change, change_id=number), slug="acme-svc", repo="acme/svc",
+                             kind="merge_only", reason="merge_only", charge=0, base="main", key_digest=stream)
+                receipt = dict(build_card_id="t_m_" + stream, created_at=1, seq=1)
+                ledger.append(stream, lambda events: [
+                    *admit(events, unit=None, board="fixture", facts=facts, automatic=False),
+                    ledger.New("action.settled", "system", dict(result=receipt, outcome="done"), cause=ledger.PREVIOUS)])
+
+            merge("t-other", change["change_id"] + 1)
             self.assertIs(_tool()["round_reused"], True)
-            trail.log_decision("spawn_build", workstream=WS, card_id="t_m", evidence={**admitted, "change": change})
+            merge(WS, change["change_id"])
             self._assert_refused("started before this Change's merge-only Build")
 
     def test_verify_reuse_failure_an_unreadable_store_creates_nothing(self):

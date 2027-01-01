@@ -29,6 +29,11 @@ from tests.test_orchestrator_unit_guards import REPO, WS, _board, _merged, _regi
 from factonio import ledger  # noqa: E402
 
 
+def _request(mode: str) -> None:
+    from factonio.orchestrator.run_documents import record_request
+    record_request(WS, None, repo=REPO, repository=REPO, mode=mode, card_id="t_define", title=WS, request="fixture")
+
+
 def _done(ws: Optional[str] = None) -> list[ledger.Event]:
     return ledger.commands(["done"], [ws] if ws else None)
 
@@ -175,7 +180,7 @@ class TestClosureRule(unittest.TestCase):
 
         merged = [dict(_card("a", pr=1), unit="u1"), _card("x", "archived")]
         self.assertEqual(decide(merged, [1]), ("write", None, ["a", "x"]))
-        self.assertEqual(decide(merged, [1], planned_units=1), ("already_done", None, None))
+        self.assertEqual(decide(merged, [1], planned_units=1), ("write", None, ["a", "x"]))
         held = {"marked_done_at": 400.0, "marked_done_id": "d_1", "card_ids": ["a", "x"]}
         self.assertEqual(decide(merged, [1], marks=held), ("already_done", "d_1", None))
         self.assertEqual(decide([*merged, _card("n")], [1], marks=held), ("write", None, ["a", "n", "x"]))
@@ -187,7 +192,7 @@ class TestClosureRule(unittest.TestCase):
         refused = decide(define, [], mode="investigate", marks=held)
         self.assertEqual(refused[:2], ("refuse", None))
         self.assertIn("report exists", refused[2])
-        self.assertEqual(decide(define, [], mode="investigate", report_exists=True), ("already_done", None, None))
+        self.assertEqual(decide(define, [], mode="investigate", report_exists=True), ("write", None, ["d"]))
         self.assertEqual(decide([{**_card("a", pr=1), "id": 7}], [1])[0], "refuse")  # an unrecordable card id
 
 
@@ -265,6 +270,7 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
             _merged(5)
             client = _client()
+            seed_plan(WS, definition("a", "b"), repository=REPO, card="t_define")
             self.assertIn("workstream_done", client.get(f"{API}/status").json()["capabilities"])
             self.assertEqual(_status(client), ("waiting", "Between units"))
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True, "why": "Scope complete"})
@@ -284,9 +290,23 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertEqual(len(_done(WS)), 1)
             with self.assertRaisesRegex(ValueError, r"is closed \(marked_done\)"):
                 spawn_build_card(REPO, WS, "Late", "Late unit")
-            spawn_build_card(REPO, WS, "Late", "Late unit", allow_closed_workstream=True)
+            spawn_build_card(REPO, WS, "Late", "Late unit", unit="b", allow_closed_workstream=True)
             self.assertIs(_rows("spawn_build", WS)[0]["evidence"]["closed_workstream_override"], True)
             self.assertNotEqual(_status(client)[0], "done")  # the new unit reopened it
+
+    def test_an_unconfirmed_build_holds_only_its_own_done(self):
+        from factonio.ledger.changes import deliveries
+        from factonio.ledger.builds import admit
+
+        with _home():
+            _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})])
+            _merged(5)
+            ledger.append(WS, lambda events: admit(events, unit="b", board="test", automatic=False,
+                facts=dict(kind="build", reason="first_build", charge=0, decision_id=None, repo=REPO, slug="acme-svc")))
+            client = _client()
+            self.assertEqual(client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True}).status_code, 409)
+            self.assertFalse(_done(WS))
+            self.assertFalse(deliveries({WS: ledger.read(WS)}, ["other"])["other"].changes)
 
     def test_manual_done_settles_a_closed_rejected_change_until_a_live_card_reopens(self):
         from factonio.trail.gate_snapshots import build_gate_snapshot, write_gate_snapshot
@@ -302,6 +322,11 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             write_gate_snapshot(snap)
             client = _client()
             self.assertEqual(_status(client)[0], "attention")
+            self.assertEqual(client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True}).status_code, 409)
+            from factonio.ledger import closures
+            action = closures.request(WS, "close_change", "owner", repo=REPO, change_id=5)
+            closures.settle(action, dict(workstream=WS, repo_slug=REPO, card_id="t_a", result="abandoned",
+                                         evidence=dict(change_id=5, change_closed=True, repo=REPO)))
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual((res.status_code, res.json()["done"]), (200, True), res.text)
             self.assertEqual(_status(client), ("done", None))  # the closure outranks the historical rejection
@@ -402,12 +427,9 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertEqual((reopened["already_done"], len(_done(WS))), (False, 2), reopened)
 
     def test_an_investigation_without_its_report_refuses_and_stays_waiting(self):
-        from factonio import trail
-
         with _home():
             _seed([("t_define", "[define] Investigate", WS, "done", None)])
-            trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO, evidence={"mode": "investigate"},
-                               result="started")
+            _request("investigate")
             client = _client()
             self.assertEqual(_status(client)[0], "waiting")
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
@@ -416,13 +438,7 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             self.assertEqual((_status(client)[0], _done(WS)), ("waiting", []))
 
     def test_every_done_success_is_served_done_and_every_refusal_writes_nothing(self):
-        from factonio import trail
-        from factonio.foundation.validators import safe_workstream_dirname
-
-        def report(home: Any) -> None:
-            path = home / "plugin-data" / "factonio" / "runs" / safe_workstream_dirname(WS) / "investigation.md"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("# Findings\n")
+        from factonio.ledger.observations import handoff
 
         build = ("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO})
         investigate = [("t_define", "[define] Investigate", WS, "done", None)]
@@ -435,17 +451,16 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
             "investigation_reported": (investigate, False, True),
         }
         for name, (cards, merged, investigation) in states.items():
-            with self.subTest(state=name), _home() as home:
+            with self.subTest(state=name), _home():
                 if name == "planned_reached":
                     seed_plan(WS, definition("a"), repository=REPO, card="t_plan")
                 _seed(cards, body="- Unit: `a`\n" if name == "planned_reached" else "")
                 if merged:
                     _merged(5)
                 if investigation:
-                    trail.log_decision("start_workstream", workstream=WS, repo_slug=REPO,
-                                       evidence={"mode": "investigate"}, result="started")
+                    _request("investigate")
                 if name == "investigation_reported":
-                    report(home)
+                    ledger.append(WS, lambda events: handoff(events, dict(kind="report", card_id="t_define", root_cause="Found it.")))
                 client = _client()
                 for attempt in range(2):  # the second request sees the first one's outcome
                     rows = len(_done(WS))
@@ -461,8 +476,8 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
     def test_refusals_and_invalid_requests_write_nothing(self):
         with _home():
             _seed([("t_a", "[implement] A", WS, "done", {"pr_number": 5, "repo": REPO}),
-                   ("t_r", "[implement] B", WS, "running", None),
                    ("t_c", "[implement] C", WS, "done", {"pr_number": 7, "repo": REPO})])
+            _seed([("t_r", "[implement] B", WS, "running", None)], body="- Unit: `b`\n")
             _merged(5)
             client = _client()
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
@@ -487,7 +502,7 @@ class TestOneRuleAcrossSurfaces(unittest.TestCase):
 
 class TestMarkDoneFailClosed(unittest.TestCase):
     def test_invalid_input_an_unreadable_board_and_a_failed_write_record_nothing(self):
-        from factonio import trail
+        from factonio.verification.decision_host import terms_digest
         from factonio.orchestrator.workstream_done import mark_workstream_done
 
         with _home():
@@ -502,7 +517,8 @@ class TestMarkDoneFailClosed(unittest.TestCase):
             res = mark_workstream_done(WS, idempotency_key="bad key")  # rejected by the Decision Trail
             self.assertEqual((res["ok"], res["refused"]), (False, False))
             self.assertIn("whitespace", res["error"])
-            trail.log_decision_idempotent("note", workstream=WS, why="other request", idempotency_key="k-1")
+            key = "done:" + terms_digest({"key": "k-1"})
+            ledger.append(WS, lambda _: [ledger.New("note.recorded", "system", {"text": "other request"}, key=key)])
             res = mark_workstream_done(WS, idempotency_key="k-1")
             self.assertEqual((res["ok"], res["refused"]), (False, True))
             with mock.patch("factonio.ledger.append",
