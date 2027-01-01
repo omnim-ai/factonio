@@ -8,18 +8,18 @@ from typing import Any
 
 from .. import ledger
 from ..foundation.store_kanban import gate_state, open_board_ro, require_known_state
-from ..foundation.validators import validate_workstream_slug
+from ..foundation.validators import valid_session, validate_workstream_slug
 from ..foundation.vocabulary import StateUnknown, is_utf8_text
 from ..config.config import in_worker_context
 from ..ledger import Event, New
 from ..ledger.landings import PriorLand
-from ..ledger.events import stored_text
+from ..ledger.events import recorded, stored_text
 from ..ledger.questions import FIELDS, Conflict, NoteNeeded as NoteNeeded, Question, bound_terms, questions
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
 from . import actions, limit_terms, pause_owner, promise_terms, refreshed_repair
 from . import command_questions, check_review, review_answer, review_follow_up, review_lock, review_terms
-from .common import facade
+from .common import digest_of, facade, pinned
 from . import delivery_command, delivery_stream, propose_delivery, delivery_same, delivery_policy, delivery_field, related_delivery
 from .publish_questions import publish_terms
 from .land_questions import land_terms
@@ -183,11 +183,12 @@ def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: lis
 def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> dict[str, Any]:
     """Ask once per kind and set of terms. A duplicate cannot redirect the answer."""
     prepare, _ = _KINDS[kind]
+    args = recorded(args)  # before its wording: to withhold part of a sentence is not the same as part of a fact in it
     fields = prepare(args)
     publishing = kind in delivery_same
     automatic = kind in ("retry_limit", "promise_change", "plan", "design", "worker_question", "merge_only")
     if session is not None or not (automatic or publishing and args["surface"] == "cli"):
-        if not isinstance(session, str) or not host.valid_session(session) or stored_text(session, "orchestrator") != session:
+        if not isinstance(session, str) or not valid_session(session) or stored_text(session, "orchestrator") != session:
             raise ValueError("The asking session is missing or cannot receive an answer.")
     repo = args["slug"] if publishing or automatic else pause_owner.repo_slug(stream)
     if not repo:
@@ -195,9 +196,9 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
     data = {**fields, "kind": kind, "session": session or "", "repo": repo}
     if publishing:
         data[delivery_field[kind]] = args
-    data["digest"] = terms_digest(bound_terms(dict(data, facts=args)))
     if automatic:
         data["facts"] = args
+    data = pinned(data)
     previous: list[Question] = []
 
     def open_once(events: list[Event]) -> list[New]:
@@ -276,7 +277,7 @@ def _check_delivery(q: Question) -> dict[str, Any]:
     kind = q.asked.data["kind"]
     field = delivery_field[kind]
     d = q.asked.data[field]
-    if _KINDS[kind][0](d) != q.terms() or d["workstream"] != q.asked.stream:
+    if recorded(_KINDS[kind][0](d)) != q.terms() or d["workstream"] != q.asked.stream:
         raise Conflict(f"The {field} no longer matches the question.")
     try:
         (Landing if kind == "land" else Publication).recheck(d)
@@ -294,8 +295,7 @@ def _authorize_repair(q: Question, choice: dict[str, str], events: list[Event]) 
 
 
 def _review_data(data: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
-    fields = _KINDS[data["kind"]][0](facts)
-    return dict(data, **fields, facts=facts, digest=terms_digest(dict(fields, facts=facts)))
+    return pinned(dict(data, **_KINDS[data["kind"]][0](facts), facts=facts))
 
 
 def _authorize_review(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
@@ -429,9 +429,9 @@ def _check_terms(q: Question | None, data: dict[str, Any], digest: str, question
     if q:
         if terms_digest(bound_terms(data)) != digest or data["digest"] != digest or data["kind"] not in _KINDS:
             raise Conflict("The question changed since it was shown. Review it again.")
-    elif data["kind"] in command_questions.KINDS and not question and digest == terms_digest(data):
+    elif data["kind"] in command_questions.KINDS and not question and digest == digest_of(data):
         return
-    elif question or option not in ("publish", "land") or data["kind"] != option or digest != terms_digest(data):
+    elif question or option not in ("publish", "land") or data["kind"] != option or digest != digest_of(data):
         raise Conflict("The command changed.")
 
 
@@ -535,7 +535,7 @@ def record_command(stream: str, kind: str, actor: str, facts: dict[str, Any], *,
     if kind not in ("pause", "resume", "done", "policy"):
         raise ValueError("Unknown command.")
     data = {**facts, "kind": kind}
-    digest = terms_digest(data)
+    digest = digest_of(data)
     if actor == "owner":
         return decide(stream, "", kind, note, digest, _Authorized(), command=data, identity=identity, key=key)
     if kind not in ("pause", "done") or actor == "worker":

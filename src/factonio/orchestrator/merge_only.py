@@ -30,6 +30,7 @@ from ..repos.rebase_core import RebaseRefused, RebaseUnreadable, RebaseRequest
 from ..repos.rebase_provenance import Target, fetch_target, read_target
 from ..ledger.merges import merge_history
 from .. import ledger
+from ..ledger.events import recorded
 from ..ledger.questions import Conflict, questions
 from ..verification.findings_ledger import unfinished_verify_cards
 from ..verification.merge_only import (
@@ -38,6 +39,7 @@ from ..verification.merge_only import (
     parse_request, replayed, request_terms, standing_question,
 )
 from .common import (
+    pinned,
     completion_contract_for_repo, facade, phase_model_kwargs, require_unit_stamp, unit_line,
 )
 from .guards import WorkstreamClosed, guard_closed_workstream
@@ -144,9 +146,7 @@ def _grant(found: _Eligible, rows: Rows, session: Optional[str]) -> tuple[Option
         return None, None
     row = _question(found, rows, session)
     facts = limit_facts(row)
-    from ..verification.decision_host import terms_digest
-
-    digest = terms_digest(dict(merge_terms(facts), facts=facts))
+    digest = pinned(dict(merge_terms(facts), kind="merge_only", facts=facts))["digest"]
     fields: dict[str, Any] = {"pending": row}
     history = questions(ledger.read(found.terms["workstream"]))
     q = next((q for q in reversed(history.values()) if q.asked.data["kind"] == "merge_only"
@@ -387,7 +387,7 @@ def current_limit(facts: dict[str, Any], *, local: bool) -> bool:
         with kanban_spawn_lock(resolve_kanban_db_path(None)), plan_approval_lock():
             rows = _rows(req.workstream, repo=facts["repository"], change_id=req.change_id)
             live = _eligible(_repo(req.repo), req, None, rows)
-            return live.terms == terms and live.repo["repo"] == facts["repository"]
+            return recorded(live.terms) == terms and live.repo["repo"] == facts["repository"]
     except MergeOnlyMoved:
         return False
     except (*_READ_ERRORS, KeyError) as exc:

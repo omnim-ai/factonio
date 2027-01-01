@@ -381,7 +381,7 @@ class TestTheRule(unittest.TestCase):
 
     def test_a_pass_is_for_what_was_promised_then(self) -> None:
         def submitted(version: str, outcome: str) -> list[ledger.New]:
-            terms = {"version": version, "units": [{"id": "u"}], "non_goals": [], "documents": {"spec.md": version, "acceptance.md": version},
+            terms = {"version": version, "units": [{"id": "u", "promise": outcome}], "non_goals": [], "documents": {"spec.md": version, "acceptance.md": version},
                      "criteria": [{"kind": "local", "outcome": outcome, "cases": [], "scope": {"units": ["u"]}}],
                      "card_id": "t_define", "waits": False}
             return submit(self.events, terms)

@@ -13,6 +13,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Collection, Iterable, Mapping, Optional, Sequence
 
+from ..config.config.settings import private_digest
 from ..foundation.change_identity import RepoIdentity
 from ..foundation.registries import KNOWN_FORGE_HOSTS
 from ..foundation.validators import validate_full_sha, validate_idempotency_key, validate_workstream_slug
@@ -107,7 +108,7 @@ def key_digest(key: str) -> str:
 def binding(change: Mapping[str, Any], req: MergeOnlyRequest) -> str:
     """What a delivery key is bound to: the mode, the canonical Change, the Workstream, the source Card, pins and reason."""
     raw = ["merge_only", dict(change), req.workstream, req.card_id, req.head_sha, req.base_sha, req.reason]
-    return hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest()
+    return private_digest(raw)
 
 
 def change_key(repository: RepoIdentity, change_id: int) -> dict[str, Any]:

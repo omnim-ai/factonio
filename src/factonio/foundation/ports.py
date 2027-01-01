@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import re
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from datetime import date
 from pathlib import Path
 from types import MappingProxyType
@@ -160,21 +160,20 @@ class LandResult:
     merged_at: Optional[str] = None
     merged_base_branch: Optional[str] = None
     merge_commit_sha: Optional[str] = None
+    unconfirmed: InitVar[bool] = False
     refused: bool = field(init=False)
     state: str = field(init=False)
 
-    def __post_init__(self) -> None:
-        refused = not self.ok and not self.merged
-        state = "MERGED" if self.merged else ("REFUSED" if refused else "QUEUED")
+    def __post_init__(self, unconfirmed: bool) -> None:
+        refused = not self.ok and not self.merged and not unconfirmed
+        state = "MERGED" if self.merged else "REFUSED" if refused else "UNKNOWN" if unconfirmed else "QUEUED"
         object.__setattr__(self, "refused", refused)
         object.__setattr__(self, "state", state)
 
 
 @dataclass(frozen=True)
 class ChangeMerge:
-    """How one Change merged, as its forge attests it: ``merged_at`` (the forge's timestamp text) and ``merge_sha`` (the
-    full commit the merge put on ``base_branch``) are ``None`` when the forge does not attest them; an unknown
-    ``is_cross_repository`` is ``None`` (callers treat that as a fork)."""
+    """Forge-attested merge. Unknown queue membership is None. Treat unknown cross-repository status as a fork."""
 
     change_id: ChangeId
     state: str
@@ -185,6 +184,7 @@ class ChangeMerge:
     merge_sha: Optional[str] = None
     is_cross_repository: Optional[bool] = None
     url: Optional[str] = None
+    queued: Optional[bool] = None
 
 
 @dataclass(frozen=True)

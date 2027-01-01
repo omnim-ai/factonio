@@ -7,8 +7,13 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import hmac
 import os
+import re
+import secrets
+import shutil
 import stat
+import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from io import BufferedReader
@@ -59,6 +64,51 @@ def read_private(root: Path, path: Path, limit: int) -> bytes:
     if len(raw) > limit:
         raise OSError("the private file is larger than its limit")
     return raw
+
+
+_KEY_BYTES = 32
+_SEAL = b"\n<!-- factonio version %s -->\n"
+_SEAL_RE = re.compile(rb"\n<!-- factonio version [0-9a-f]{32} -->\n\Z")
+SEAL_BYTES = len(_SEAL % (b"0" * 32))
+
+
+def _key(root: Path, path: Path) -> bytes:
+    """The random key in ``path``, alone in its private directory: made once, by whoever needs it first, and never replaced."""
+    try:
+        key = read_private(root, path, _KEY_BYTES)
+    except FileNotFoundError:
+        home = path.parent.parent
+        home.mkdir(parents=True, exist_ok=True)
+        made = Path(tempfile.mkdtemp(prefix=f".{path.parent.name}.", dir=home))
+        try:
+            with open(os.open(made / path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
+                fh.write(secrets.token_bytes(_KEY_BYTES))
+                fh.flush()
+                os.fsync(fh.fileno())
+            with contextlib.suppress(OSError):  # refused when another process was first: a directory with a key is never replaced
+                os.rename(made, path.parent)
+        finally:
+            shutil.rmtree(made, ignore_errors=True)
+        key = read_private(root, path, _KEY_BYTES)
+    if len(key) != _KEY_BYTES:
+        raise OSError("the private digest key is damaged")
+    return key
+
+
+def keyed_digest(root: Path, path: Path, data: bytes) -> str:
+    return hmac.new(_key(root, path), data, "sha256").hexdigest()
+
+
+def seal(data: bytes, mark: str) -> bytes:
+    """``data`` and a last line with 32 digits of its private digest. Whoever can read the file can check its SHA-256; whoever
+    only knows that SHA-256 cannot try out what a withheld part of the text was."""
+    return data + _SEAL % mark[:32].encode("ascii")
+
+
+def unseal(raw: bytes) -> bytes:
+    if not _SEAL_RE.search(raw):
+        raise ValueError("The recorded document is damaged.")
+    return raw[:-SEAL_BYTES]
 
 
 def intact_version(root: Path, path: Path) -> bool:

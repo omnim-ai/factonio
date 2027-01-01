@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import json
 import os
 import stat
 import tempfile
@@ -12,6 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ...foundation.run_files import keyed_digest
 from ...foundation.store_kanban import get_root_hermes_home_path
 from ...foundation.validators import safe_workstream_dirname
 from ...foundation.vocabulary import CONTRACT_VERSIONS_DIR, PLUGIN_ID
@@ -182,6 +184,15 @@ def spec_file_path(workstream: str) -> Path:
 def acceptance_file_path(workstream: str) -> Path:
     """Public acceptance contract for Black-Box cards (Goals, Acceptance Criteria, Non-goals, Verification)."""
     return run_data_dir(workstream) / "acceptance.md"
+
+
+def private_digest(value: Any) -> str:
+    """The fingerprint of text that may hold something the ledger withholds, or of a JSON value with such text. Equal texts are
+    equal and different ones differ, as with a plain digest. But the record shows everything around what it withholds, so a
+    plain digest would let anyone try out a short secret. This one needs a key that is in no ledger, backup or export."""
+    root = get_root_hermes_home_path()
+    data = value if isinstance(value, bytes) else json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode("ascii")
+    return keyed_digest(root, root / "plugin-data" / PLUGIN_ID / "digest-key" / "key", data)
 
 
 def contract_version_path(workstream: str, sha256: str) -> Path:

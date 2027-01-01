@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from .. import ledger
 from ..foundation.store_kanban import WORKSTREAM_SELECT, read_task_row, resolve_kanban_db_path
@@ -14,6 +15,7 @@ from ..ledger.plans import START_LOST, amendment_request, governing_plan
 from ..verification.retry_assessment import DIGEST_REASONS
 from ..ledger.observations import observations
 from . import RepairChanged, command_questions, decisions, repair_facts, review_facts, review_stamp
+from .common import OtherBoard, require_active_board
 from .lost_starts import lost_starts, unreported_starts
 from . import missed_reviews, sync_reviews
 from .driver import handoff_candidates, starting_session
@@ -22,6 +24,19 @@ from .driver import handoff_candidates, starting_session
 # a checked question is not evidence that no new question is due after an answer.
 _Stamps = dict[tuple[str, str], tuple[Any, ...]]
 _checked: _Stamps = {}
+
+
+@contextmanager
+def _apart(what: str) -> Iterator[None]:
+    """Whatever goes wrong with one question or Workstream waits for its own next turn. Every other one goes on in this turn."""
+    try:
+        yield
+    except (RepairChanged, Conflict, OtherBoard):
+        pass
+    except (StateUnknown, OSError) as exc:
+        logging.getLogger(__name__).warning("Cannot check %s yet: %s", what, exc)
+    except Exception:
+        logging.getLogger(__name__).exception("Cannot check %s yet", what)
 
 
 def _due(stream: str, card: Any, card_id: str) -> tuple[str, dict[str, Any] | None] | None:
@@ -67,7 +82,7 @@ def handoff_question(**kwargs: Any) -> bool:
         if not facts or facts["card_id"] != card_id:
             return True
         return not decisions.ask(stream, kind, facts, starting_session(stream))["ok"]
-    except (RepairChanged, Conflict):
+    except (RepairChanged, Conflict, OtherBoard):
         return False
     except (StateUnknown, ledger.LedgerUnavailable) as exc:
         logging.getLogger(__name__).warning("Cannot ask about %s yet: %s", card_id, exc)
@@ -79,10 +94,10 @@ def _missed_plans(current: _Stamps) -> None:
     from ..ledger.plans import adopt_waiting, governing_plan
 
     for stream, events in ledger.histories("plan.submitted").items():
-        plan = governing_plan(events)
-        if not plan.origin or not plan.submission:
-            continue
-        try:
+        with _apart(stream):
+            plan = governing_plan(events)
+            if not plan.origin or not plan.submission:
+                continue
             with plan_approval_lock():
                 from .plan_submission import repair_views
                 key = (stream, "published views")
@@ -97,46 +112,60 @@ def _missed_plans(current: _Stamps) -> None:
             facts = review_facts(stream, "plan", plan.origin.data["repository"], None)
             if facts:
                 decisions.ask(stream, "plan", facts, starting_session(stream))
-        except (Conflict, StateUnknown, OSError):
-            continue
 
 
 def _missed_handoffs(current: _Stamps) -> None:
     """Recover a lost hook without rereading completed Workstreams or polling the forge."""
     from ..foundation.store_kanban import open_board_ro
 
-    command_questions.recover()
-    with open_board_ro() as conn:
+    with _apart("stopped verifications"):
+        command_questions.recover()
+    with _apart("reviews"), open_board_ro() as conn:
         missed_reviews(conn, decisions.finished)
-    _missed_plans(current)
+    with _apart("plans"):
+        _missed_plans(current)
     asked = asked_handoffs()
     for stream, card, run, block in handoff_candidates():
         if stream and (stream, card, run, block) not in asked:
-            handoff_question(task_id=card)
+            with _apart(card):
+                handoff_question(task_id=card)
     for stream, history in ledger.histories("observation.recorded").items():
-        try:
+        with _apart(stream):
             history = _with_lost_starts(stream, history)
             reported = observations(history, "design") + observations(history, "assessment")
-        except ledger.LedgerUnavailable as exc:  # a damaged record stops its own Workstream only
-            logging.getLogger(__name__).warning("Cannot check %s: %s", stream, exc)
-        else:
             again = {e.data["card_id"] for e in reported if e.data["kind"] == "assessment" and lost_starts(history, e.data["card_id"])}
             _missed_results(stream, reported, {a for a in asked if a[1] not in again}, current)
 
 
 def _with_lost_starts(stream: str, history: list[ledger.Event]) -> list[ledger.Event]:
     """Write down which Cards the owner's answers started are deleted. The board is read after the record that names them."""
+    from ..config.config import kanban_spawn_lock
     from ..foundation.store_kanban import open_board_ro
+    from ..ledger.plans import pending_start
+    from .build_delivery import confirm_start
 
-    if not (waiting := unreported_starts(history)):
-        return history
-    with open_board_ro() as conn:
-        gone = [c for c in waiting if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (c,)).fetchone()]
-    if not gone:
-        return history
-    ledger.append(stream, lambda events: [ledger.New("observation.recorded", "system", {"kind": START_LOST, "card_id": card}, cause=action)
-                                          for card, action in unreported_starts(events).items() if card in gone])
-    return ledger.read(stream)
+    require_active_board(stream, history)
+    if pending := pending_start(history):
+        with kanban_spawn_lock(resolve_kanban_db_path()):
+            confirm_start(pending, None)
+        history = ledger.read(stream)
+    if waiting := unreported_starts(history):
+        with open_board_ro() as conn:
+            require_active_board(stream, history, conn)
+            gone = {c for c in waiting if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (c,)).fetchone()}
+        if gone:
+            def mark(events: list[ledger.Event]) -> list[ledger.New]:
+                require_active_board(stream, events)
+                return [ledger.New("observation.recorded", "system", {"kind": START_LOST, "card_id": card}, cause=action)
+                        for card, action in unreported_starts(events).items() if card in gone and waiting[card] == action]
+            ledger.append(stream, mark)
+            history = ledger.read(stream)
+    plan = governing_plan(history)
+    if plan.lost_revision and plan.origin and not any(not q.end and q.asked.data["kind"] == "plan" for q in questions(history).values()):
+        facts = review_facts(stream, "plan", plan.origin.data["repository"], None)
+        if facts and facts.get("lost_revision") == plan.lost_revision:
+            decisions.ask(stream, "plan", facts, starting_session(stream))
+    return history
 
 
 def _missed_results(stream: str, reported: list[ledger.Event], asked: set[tuple[str, str, int | None, int | None]],
@@ -146,17 +175,13 @@ def _missed_results(stream: str, reported: list[ledger.Event], asked: set[tuple[
         if (stream, card, run, None) in asked:
             continue
         key = (stream, card)
-        try:
+        with _apart(card):
             stamp = (review_stamp(stream), run)
             if _checked.get(key) != stamp:
                 kind, facts = _reported(event)
                 if facts and facts["card_id"] == card:
                     decisions.ask(stream, kind, facts, starting_session(stream))
             current[key] = stamp
-        except (RepairChanged, Conflict):
-            continue
-        except (OSError, StateUnknown) as exc:
-            logging.getLogger(__name__).warning("Cannot check %s yet: %s", card, exc)
 
 
 def _reported(event: ledger.Event) -> tuple[str, dict[str, Any] | None]:
@@ -172,7 +197,7 @@ def check_questions() -> None:
         for q in questions(events).values():
             if q.end:
                 continue
-            try:
+            with _apart(f"question {q.asked.id}"):
                 if q.asked.data["kind"] in ("plan", "design"):
                     key = (q.asked.stream, q.asked.id)
                     stamp = review_stamp(q.asked.stream)
@@ -181,10 +206,6 @@ def check_questions() -> None:
                     current[key] = stamp
                 else:
                     decisions.check_question(q)
-            except Conflict:
-                continue
-            except (StateUnknown, OSError) as exc:
-                logging.getLogger(__name__).warning("Question %s stays open: %s", q.asked.id, exc)
     _missed_handoffs(current)
     _checked.clear()
     _checked.update(current)

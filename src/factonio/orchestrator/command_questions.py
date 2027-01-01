@@ -14,10 +14,11 @@ from .. import ledger
 from ..foundation.vocabulary import StateUnknown
 from ..harness import approval as ha
 from ..ledger import Event, New
-from ..ledger.questions import Conflict, Question, bound_terms, questions
+from ..ledger.events import recorded
+from ..ledger.questions import Conflict, Question, questions
 from ..repos.journey_acceptance import journey_evidence
-from ..verification.decision_host import Caller, terms_digest
-from .common import facade
+from ..verification.decision_host import Caller
+from .common import facade, pinned
 
 KINDS = ("commands", "journey_loosened")
 STALE = "The commands or the change under review have changed. Check the change again."
@@ -29,7 +30,7 @@ def _commands(root: Path, head: str) -> dict[str, Any]:
     if manifest is None and md is None:
         raise ValueError("No harness at the head under review.")
     digest, commands = ha.compute_harness_command_digest(manifest, md)
-    return {"command_digest": digest, "commands": ha.display_commands(commands)}
+    return recorded({"command_digest": digest, "commands": ha.display_commands(commands)})
 
 
 RETRY = "The project checks could not be read. The question is still open. Please try again."
@@ -96,7 +97,7 @@ def _terms(kind: str, slug: str, facts: dict[str, Any], grants: list[dict[str, A
     if kind == "journey_loosened" and not journey_only:
         why += " Other checks also changed, so accepting this journey alone cannot clear the review."
         options = [LATER]
-    return {"question": title, "why": ledger.events.stored_text(why, "system"), "options": options,
+    return {"question": title, "why": why, "options": options,
             "recommended": None, "blocks": "Mechanical Verification"}
 
 
@@ -141,7 +142,7 @@ def check(q: Question, *, local: bool) -> None:
             if not local:
                 same = same and _commands(root, target["head_sha"]) == facts
         elif same and not local:
-            same = journey_evidence(data["repo"], ref=target["head_sha"], base_ref=target["base_sha"], proposal=True) == facts
+            same = recorded(journey_evidence(data["repo"], ref=target["head_sha"], base_ref=target["base_sha"], proposal=True)) == facts
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         raise CheckUnavailable(RETRY, q.asked.stream) from exc
     if not same:
@@ -181,7 +182,7 @@ def _ask(row: dict[str, Any]) -> None:
         facts = _commands(root, target["head_sha"])
         live = ha.compute_harness_command_digest(*ha.read_live_harness(root))[0] == facts["command_digest"]
     else:
-        facts = journey_evidence(slug, ref=target["head_sha"], base_ref=target["base_sha"], proposal=True)
+        facts = recorded(journey_evidence(slug, ref=target["head_sha"], base_ref=target["base_sha"], proposal=True))
         live = False
     current = _current(root, target, True)  # Git is never called while the ledger is held for writing
 
@@ -205,7 +206,7 @@ def _ask(row: dict[str, Any]) -> None:
                 writes.append(New("decision.withdrawn", "system", {"reason": STALE}, cause=q.asked.id))
         terms = _terms(kind, slug, facts, grants, journey_only=ev.get("journey_only") is True)
         data = {**terms, "kind": kind, "repo": slug, "session": target["session"], "target": target, "check": facts, "live": live}
-        writes.append(New("decision.asked", "system", {**data, "digest": terms_digest(bound_terms(data))}, key=key))
+        writes.append(New("decision.asked", "system", pinned(data), key=key))
         return writes
 
     ledger.append(stream, offer)

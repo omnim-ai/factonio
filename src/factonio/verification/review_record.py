@@ -10,7 +10,7 @@ from ..foundation.vocabulary import VERIFY_PHASES, parse_iso
 from ..ledger import PREVIOUS, Event, LedgerUnavailable, New, outstanding
 from .panel import classify_phase_from_card
 from ..ledger.builds import UnitBuilds, builds
-from ..ledger.plans import PlanRecord, governing_plan, plan_in_force, unit_promise
+from ..ledger.plans import PlanRecord, governing_plan, plan_in_force, same_promise
 from .panel import panel_roster, summarize_panel, valid_mechanical_checks_receipt
 
 
@@ -90,7 +90,7 @@ def _same_terms(plan: PlanRecord, versions: dict[str, Event], data: dict[str, An
         if any(len(s.data["units"]) != 1 for s in (old, now)):
             return False
         unit = old.data["units"][0]["id"]
-    return any(u["id"] == unit for u in now.data["units"]) and unit_promise(old, unit) == unit_promise(now, unit)
+    return any(u["id"] == unit for u in now.data["units"]) and same_promise(old, now, unit)
 
 
 def _roster(data: dict[str, Any]) -> list[tuple[str, str, int | None, str | None, str | None]]:

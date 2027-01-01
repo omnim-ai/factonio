@@ -824,7 +824,9 @@ class TestDefineHandoffGate(unittest.TestCase):
                 "\n## Request\nx\n"))
             other = kb.create_task(conn, title="plain card")
         self.assertEqual(self._failed(self._complete(arena)), ["outputs_undeclared"])
-        self.assertIsNone(self._complete(quick["task_id"], {**self.clean, "metadata": {"branch": "fix", "head_sha": "a" * 40}}))
+        from tests._repo_fixtures import build_worker
+        with build_worker(quick["task_id"]):
+            self.assertIsNone(self._complete(quick["task_id"], {**self.clean, "metadata": {"branch": "fix", "head_sha": "a" * 40}}))
         for card_id in (other, "t_missing"):
             with self.subTest(card=card_id):
                 self.assertIsNone(self._complete(card_id))
@@ -1663,7 +1665,8 @@ class TestRoleDriftGuard(unittest.TestCase):
             for card in (build, shared, self._start("quick"), "t_missing"):
                 for tool in ("terminal", "read_file"):
                     self.assertIsNone(self._call(card, tool), (card, tool))
-                with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card}):
+                from tests._repo_fixtures import build_worker
+                with build_worker(card), mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card}):
                     args = {"metadata": {"branch": "fix", "head_sha": "a" * 40}}
                     self.assertIsNone(self.hook(tool_name="kanban_complete", args=args), card)
             self.assertEqual(opened.call_count, 4)

@@ -992,9 +992,10 @@ class TestLandedReview(_Home):
 
     def test_a_merged_unit_without_policy_or_roster_reads_nothing_and_serves_null(self):
         from factonio.repos import specialist_gate
-        from tests._repo_fixtures import _set_repo_field
+        from tests._repo_fixtures import _set_repo_field, seed_mode
 
         _set_repo_field("acme-sample", specialist_reviewers=[])
+        seed_mode(WS, "feature", "t_define")
         seed_landing(workstream=WS, repo_slug="acme-sample", phase="merge", why="merged",
                            result="merged", evidence={"change_id": 21, "repo": lg.REPO, "head_sha": SHA})
         with mock.patch.object(specialist_gate, "_Records", wraps=specialist_gate._Records) as rows:

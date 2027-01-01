@@ -51,11 +51,39 @@ class BuildCard:
 def accept_request(stream: str, events: list[ledger.Event], data: dict[str, Any]) -> ledger.New:
     """Check inside the append transaction, even if a rival passed preflight at the same time."""
     from ..foundation.store_kanban import WorkstreamOnOtherBoard, resolve_board
-    from ..ledger.plans import origin_of
+    from ..ledger.plans import origin_of, pending_start
+    if pending_start(events):
+        raise ledger.LedgerUnavailable("An earlier start still needs confirmation. Try again after the next board check.")
     origin = origin_of(events)
     if origin and origin.data.get("board") != data["board"]:
         raise WorkstreamOnOtherBoard(stream, resolve_board(origin.data["board"]), resolve_board(data["board"]), "starting work")
     return ledger.New("request.accepted", "orchestrator", data)
+
+
+def reserve_define(stream: str, board: str | None, card: str, accepted: dict[str, Any]) -> ledger.Event:
+    def reserve(events: list[ledger.Event]) -> list[ledger.New]:
+        proposal = accept_request(stream, events, dict(accepted, board=board_id(board), card_id=card))
+        return [ledger.New("observation.recorded", "system", dict(proposal.data, kind="define_start"))]
+    return ledger.append(stream, reserve)[0]
+
+
+def confirm_start(start: ledger.Event, board: str | None) -> bool:
+    """Under the spawn lock, after the board transaction ended, also on the next turn after a crash."""
+    from ..foundation.store_kanban import WORKSTREAM_SELECT
+    from ..ledger.plans import pending_start
+
+    data = dict(start.data)
+    del data["kind"]
+    if start.actor != "system" or not data.get("card_id") or data.get("board") != board_id(board):
+        raise ledger.LedgerUnavailable("Cannot confirm the start on this board. Check the original board.")
+    with open_board_ro(board) as conn:
+        row = conn.execute(f"SELECT {WORKSTREAM_SELECT} FROM tasks WHERE id=?", (data["card_id"],)).fetchone()
+    if row and row[0] != start.stream:
+        raise ledger.LedgerUnavailable("The Card belongs to another Workstream. Check the original board.")
+    end = (ledger.New("request.accepted", "orchestrator", data, cause=start.id) if row else
+           ledger.New("observation.recorded", "system", {"kind": "start_cancelled"}, cause=start.id))
+    ledger.append(start.stream, lambda events: [end] if pending_start(events) == start else [])
+    return row is not None
 
 
 def start_direct(conn: Any, stream: str, unit: str | None, board: str | None, accepted: dict[str, Any],

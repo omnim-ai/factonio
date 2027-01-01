@@ -8,8 +8,8 @@ from typing import Any
 def publish_terms(d: dict[str, Any]) -> dict[str, Any]:
     mode = "draft" if d["draft"] else "ready for review"
     return {"question": f"Publish {d['repo']} from {d['branch']} into {d['base']}?",
-            "why": f"Local review passed at {d['head']}. Remote: {d['remote']} ({d['host']}). Open as {mode}.\n"
-                   f"Title: {d['title']}\nDescription:\n{d['body']}\n\n{d['marker']}",
+            "why": f"Every Unit passed review or you accepted its review at commit {d['head'][:8]}.\n"
+                   f"Remote: {d['remote']} ({d['host']}). Open as {mode}.\nTitle: {d['title']}\nDescription:\n{d['body']}\n",
             "blocks": "Publication", "recommended": "publish", "options": [
                 {"id": "publish", "label": "Publish", "consequence": "Push this commit and open the change. Do not merge it."},
                 {"id": "not_now", "label": "Not now", "consequence": "Keep the change local. Do not ask again on these terms."}]}

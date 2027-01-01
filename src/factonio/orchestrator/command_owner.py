@@ -9,7 +9,8 @@ from ..harness import approval as ha
 from ..ledger.questions import all_questions, questions
 from ..repos.journey_acceptance import journey_acceptances, journey_evidence
 from ..foundation.validators import require_clean_str
-from ..verification.decision_host import Caller, terms_digest
+from ..verification.decision_host import Caller
+from .common import digest_of
 from . import command_questions, decisions
 
 
@@ -32,7 +33,7 @@ def approve_harness(repo_spec: str, *, caller: Caller, ref: str | None = None, r
         return {**out, **ha.grant_change(ha.grants_from(events), None if revoke else {**out, "approved_at": ha.approval_time()})}
     data = {"kind": "commands", "revoked": revoke, "repository": out["repo"], "command_digest": out["approved_digest"],
             "commands": ha.display_commands(out.get("commands", {})), "commit": out.get("commit"), "ref": ref}
-    identity, digest = "", terms_digest(data)
+    identity, digest = "", digest_of(data)
     for q in questions(events).values():
         if q.end or q.asked.data["kind"] != "commands":
             continue
@@ -60,7 +61,7 @@ def accept_journey_loosening_change(repo: str, *, caller: Caller, ref: str, base
         identity = accepted["decision_id"]
     else:
         data = {"kind": "journey_loosened", "evidence": evidence}
-        stream, question, digest = ha.resolve_approval_key(full), "", terms_digest(data)
+        stream, question, digest = ha.resolve_approval_key(full), "", digest_of(data)
         for q in all_questions():
             if not q.end and q.asked.data.get("check") == evidence:
                 stream, question, digest = q.asked.stream, q.asked.id, q.asked.data["digest"]

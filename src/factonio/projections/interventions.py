@@ -230,6 +230,13 @@ def request_from_args(args: Any, run_id: int) -> tuple[Optional[Request], list[s
     return (request, []) if request is not None and not errors else (None, errors)
 
 
+def never_shown(request: Request, roots: Sequence[str]) -> list[str]:
+    """What names a place on this computer. The owner would not be shown the request, so its Card would wait for an answer that
+    nobody was asked for."""
+    return [f"{path}: names a place on this computer, which the owner is not shown; say what it is, or use a path in the repository"
+            for path, text in _request_strings(request) if _served_all([text], roots) is None]
+
+
 def current_request_id(rows: Sequence[Mapping[str, Any]], card_id: str, run_id: int) -> Optional[str]:
     """The id of the unsuperseded ``intervention_request`` row of ``card_id`` raised in run ``run_id`` (``rows``
     newest first, as `trail.query_decisions_by_name` returns them), else ``None``."""

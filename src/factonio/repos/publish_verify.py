@@ -259,6 +259,12 @@ def _current_base_commit(local: bool, base_branch: Optional[str], cwd: Optional[
 
 def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any], base_branch: Optional[str],
                             cwd: Optional[Path]) -> Optional[str]:
+    outcome = _journey_hold(full_repo, change_id, heads, base_branch, cwd)
+    return outcome.refusal if outcome else None
+
+
+def _journey_hold(full_repo: str, change_id: Any, heads: Sequence[Any], base_branch: Optional[str],
+                  cwd: Optional[Path]) -> VerifyOutcome | None:
     journey: list[dict[str, Any]] = []
     valid_heads = list(dict.fromkeys(str(h).lower() for h in heads if is_full_sha(h)))
     if not valid_heads:
@@ -266,7 +272,7 @@ def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any]
     try:
         runs = checks.all_runs(lambda events: checks.names_change(events, full_repo, [change_id], valid_heads))
     except (LedgerUnavailable, ValueError):
-        return f"the Mechanical Verification receipts at {valid_heads[0][:12]} could not be read"
+        return VerificationUnavailable(f"the Mechanical Verification receipts at {valid_heads[0][:12]} could not be read")
     for head in valid_heads:
         latest = checks.latest(runs, full_repo, change_id, head,
                                only=lambda ev: is_journey_receipt(ev) or claims_acceptance(ev))
@@ -279,7 +285,8 @@ def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any]
         errors = journey_receipt_errors(ev, as_of=utc_today(), base_sha=base) + acceptance_receipt_errors(
             ev, journey_acceptances(full_repo, ev.get("head_sha")) if claims_acceptance(ev) else [], base)
         if errors:
-            return f"Mechanical Verification receipt {row['id']} cannot land: {errors[0]}"
+            refusal = VerifyOutcome if base else VerificationUnavailable
+            return refusal(f"Mechanical Verification receipt {row['id']} cannot land: {errors[0]}")
     return None
 
 
@@ -289,9 +296,8 @@ def verify_gate(
 ) -> tuple[Optional[str], VerifyOutcome]:
     found = read_landing_round(full_repo, {"pr_number": change_id}, claim)
     round_head = found.review.opened.data["head"] if found.review else None
-    journey = journey_receipt_refusal(full_repo, change_id, [live_head, round_head], base_branch, cwd)
-    if journey is not None:
-        return None, VerifyOutcome(journey)
+    if journey := _journey_hold(full_repo, change_id, [live_head, round_head], base_branch, cwd):
+        return None, journey
 
     def judged(unit: LandingRound) -> VerifyOutcome:
         return verify_state_outcome(full_repo, change_id, head_sha=live_head, allow_patch_continuity=allow_patch_continuity,
@@ -309,6 +315,8 @@ def _every_unit(found: LandingRound, judged: Callable[[LandingRound], VerifyOutc
         return None, outcome
     for unit in found.others:
         theirs = judged(unit)
+        if isinstance(theirs, VerificationUnavailable):
+            return None, theirs
         if theirs.refusal and not review_acceptance(theirs, repo, head, base):
             return None, VerifyOutcome(f"{_unit_label(unit)} is in this change too, and its own review does not allow it: {theirs.refusal}")
     return acceptance, outcome
@@ -328,13 +336,15 @@ def local_verification_refusal(full_repo: str, branch: str, sha: str, target_bas
                             base_branch=None, round_id=None, branch=branch, workstream=None)
     full_repo = full_repo.strip()
     found = read_landing_round(full_repo, {"branch": branch}, landing_claim(workstream))
-    outcome = _unit_outcome(found, full_repo, branch, sha, target_base)
     review = found.review
     data = review.opened.data if review else {}
+    base = target_base or data.get("base")
+    _, outcome = _local_units(found, full_repo, branch, sha, base)
     consensus = outcome.panel_round or ("pass" if not outcome.refusal else
                                        "reject" if "reject" in outcome.verdicts.values() else
                                        "inconclusive" if outcome.verdicts else "pending")
     return outcome.refusal, dict(verified=not outcome.refusal, reason=outcome.refusal, consensus=consensus,
+                                 unreadable=isinstance(outcome, VerificationUnavailable),
                                  mode="panel" if data.get("panel_id") else "standard", panel_id=data.get("panel_id"),
                                  base_branch=data.get("base"), round_id=outcome.round_id, branch=branch,
                                  workstream=review.opened.stream if review else None)
@@ -348,11 +358,24 @@ def local_verify_outcome(full_repo: str, branch: str, sha: str, target_base: Opt
 
 def local_verify_gate(full_repo: str, branch: str, sha: str, base: Optional[str], workstream: Optional[str],
                       card_id: Optional[str] = None) -> tuple[Optional[str], VerifyOutcome]:
-    journey = journey_receipt_refusal(full_repo, branch, [sha], base, entry_checkout(get_repo(full_repo)))
-    if journey is not None:
-        return None, VerifyOutcome(journey)
+    if journey := _journey_hold(full_repo, branch, [sha], base, entry_checkout(get_repo(full_repo))):
+        return None, journey
     found = read_landing_round(full_repo, {"branch": branch}, landing_claim(workstream, card_id))
+    return _local_units(found, full_repo, branch, sha, base)
+
+
+def _local_units(found: LandingRound, full_repo: str, branch: str | int, sha: str, base: Optional[str]) -> tuple[Optional[str], VerifyOutcome]:
     return _every_unit(found, lambda unit: _unit_outcome(unit, full_repo, branch, sha, base), full_repo, sha, base)
+
+
+def reviews_allow_offer(repo: str, change: int | str, head: str, stream: str) -> bool:
+    """The review part of a shared Inbox offer. No Git or forge reads."""
+    target = {"branch": change} if isinstance(change, str) else {"pr_number": change}
+    found = read_landing_round(repo, target, landing_claim(stream))
+    if not found.review:
+        return False
+    accepted_id, outcome = _local_units(found, repo, change, head, found.review.opened.data["base"])
+    return bool(accepted_id) or not held_refusal(outcome)
 
 
 def local_gate_refusal(full_repo: str, branch: str, sha: str, base: Optional[str], workstream: Optional[str],

@@ -7,7 +7,7 @@ from typing import Any, Callable, Iterable, Mapping
 from . import Event, LedgerUnavailable, attempts
 from .builds import Attempt, UnitBuilds, builds
 from .landings import Delivery as Delivery, landing_rows
-from .plans import governing_plan, plan_in_force, unit_promise
+from .plans import governing_plan, plan_in_force, same_promise
 from .publications import publication_rows
 
 Row = dict[str, Any]
@@ -175,9 +175,8 @@ def landed_units(events: list[Event], landings: list[Row], publications: list[Ro
     submitted = {e.data["version"]: e for e in events if e.type == "plan.submitted"}
 
     def landed(unit: str | None, group: UnitBuilds) -> Row | None:
-        promise = unit_promise(plan.submission, unit)
         return _landed(group, landings, publications,
-                       lambda version: unit not in plan.unit_ids or unit_promise(submitted.get(version or ""), unit) == promise)
+                       lambda version: unit not in plan.unit_ids or same_promise(submitted.get(version or ""), plan.submission, str(unit)))
 
     return Delivery({unit: landed(unit, group) for unit, group in builds(events).items()}, plan.unit_ids, waiting)
 

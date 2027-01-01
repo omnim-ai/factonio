@@ -630,17 +630,43 @@ def seed_build(stream: str, card: str, unit: str | None, *, repository: str, cre
         _record(stream, events, lambda rows: report(rows, card, data, closed=False))
 
 
+@contextlib.contextmanager
+def build_worker(card: str) -> Iterator[None]:
+    """Bind the Build's run for fixtures that insert their own task_runs row after handoff."""
+    import sqlite3
+    from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+    with contextlib.closing(sqlite3.connect(resolve_kanban_db_path())) as db:
+        row = db.execute("SELECT current_run_id FROM tasks WHERE id=? AND skills LIKE '%factonio:build%'", (card,)).fetchone()
+        if not row:
+            yield
+            return
+        run = row[0] or db.execute("SELECT coalesce(max(id), 0)+1 FROM task_runs").fetchone()[0]
+        with db:
+            db.execute("UPDATE tasks SET current_run_id=? WHERE id=?", (run, card))
+        try:
+            with mock.patch.dict(os.environ, HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(run)):
+                yield
+        finally:
+            with db:
+                db.execute("UPDATE tasks SET current_run_id=? WHERE id=?", (row[0], card))
+
+
+def handoff_build(card: str, meta: dict[str, Any]) -> None:
+    from factonio.entrypoints.agent_tools_verify_handoff import record_build
+    with build_worker(card):
+        record_build(card, meta)
+
+
 def complete_build(stream: str, card: str, **meta: Any) -> None:
     """Hand over a real spawn before completing its Card."""
-    from factonio.entrypoints.agent_tools_verify_handoff import record_build
-
     from factonio.verification.review_correction import parse_mandatory_findings
 
     task = _get_task(card)
     assert task.tenant == stream
     if owed := parse_mandatory_findings(task.body):
         meta.setdefault("corrections", [{"finding_ids": owed, "scope": "input check", "proof": "regression passed"}])
-    record_build(card, meta)
+    handoff_build(card, meta)
     _complete(card, None, **meta)
 
 
@@ -1010,14 +1036,26 @@ def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[st
     return [r for r in query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
 
 
+def stored_bytes(data: bytes) -> bytes:
+    """What the private version file of ``data`` holds in this home: the text and its one closing line (`run_files.seal`)."""
+    from factonio.config.config.settings import private_digest
+    from factonio.foundation.run_files import seal
+
+    return seal(data, private_digest(data))
+
+
+def stored_digest(data: bytes) -> str:
+    return hashlib.sha256(stored_bytes(data)).hexdigest()
+
+
 def assigned_contract(case: unittest.TestCase, result: dict[str, Any], expected: bytes, source: str) -> Path:
     """Open the one contract the stored Behavior Check Card of a Verify ``result`` links, as its worker does, and return
     it: exactly ``expected``, the digest the Card and its receipt name, and no working document anywhere on the Card."""
     [lane] = [lane for lane in (result.get("panel") or {}).get("lanes") or [result] if lane["verify_behavior_task_id"]]
-    card, digest = lane["verify_behavior_task_id"], hashlib.sha256(expected).hexdigest()
+    card, digest = lane["verify_behavior_task_id"], stored_digest(expected)
     body = _get_task(card).body
     [target] = re.findall(r"^- Acceptance Contract: `([^`]+)`", body, re.MULTILINE)
-    case.assertEqual(Path(target).read_bytes(), expected)
+    case.assertEqual(Path(target).read_bytes(), stored_bytes(expected))
     case.assertEqual(re.findall(r"^- Acceptance Contract SHA-256: `([^`]+)`", body, re.MULTILINE), [digest])
     case.assertEqual(body.count(target), 1)
     for working in ("spec.md", "acceptance.md"):

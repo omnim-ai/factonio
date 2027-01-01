@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import subprocess
 import threading
 import time
 from typing import Any, Protocol, Callable
 
 from .. import ledger, summaries
 from ..config.config import in_worker_context, kanban_spawn_lock
-from ..foundation.store_kanban import gate_state, open_board_ro, resolve_kanban_db_path
+from ..foundation.store_kanban import WorkstreamOnOtherBoard, gate_state, open_board_ro, resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
 from ..repos import FinishLand, Landing, Publication
@@ -215,13 +216,16 @@ def finish_landing(cleanup: Event, receipt: dict[str, Any]) -> None:
 
 
 def run(request: Event, board: str | None = None) -> bool:
-    """Try ``request`` once. False when a pause held it: that was no attempt, so the first turn after the pause makes one."""
+    """Try ``request`` once. False when a pause held it or this is another board: that was no attempt, so the first turn after the
+    pause, or the next one of its own board, makes one."""
     try:
         with kanban_spawn_lock(resolve_kanban_db_path(board)), open_board_ro(board) as conn:
             if not request.stream.startswith("repo:") and gate_state(conn, request.stream) is not None:
                 return False
             claimed(request, board=board)
-    except (StateUnknown, OSError, sqlite3.Error, ValueError, KeyError, TypeError, StopIteration):
+    except WorkstreamOnOtherBoard:
+        return False
+    except (StateUnknown, OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, KeyError, TypeError, StopIteration):
         logging.getLogger(__name__).warning("Could not confirm delivery of action %s", request.id)
     return True
 
@@ -302,8 +306,11 @@ def _drain(board: str | None, check_questions: Callable[[], None]) -> None:
             if request.data["kind"] in ("release_hold", "close_change", "archive_workstream"):
                 continue  # only the caller can retry an interrupted command
             if time.monotonic() >= _next_check.get(key, 0):
-                if not run(request, board):
-                    continue
+                try:
+                    if not run(request, board):
+                        continue
+                except Exception:  # a fault in one action must not hold up the others
+                    logging.getLogger(__name__).exception("Could not carry out action %s", key)
                 # New actions: every tick. Older ones: once a minute per hour, capped at fifteen minutes.
                 age = time.time() - parse_iso(request.at).timestamp()
                 _next_check[key] = time.monotonic() + min(900, max(0, age // 60))

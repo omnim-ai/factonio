@@ -10,7 +10,6 @@ decision (`revision_stamp`), due until a newer plan is requested, whatever the a
 
 from __future__ import annotations
 
-import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -111,10 +110,7 @@ class Target:
 class Document:
     name: str
     text: Optional[str]  # None: the producer delivered none
-
-    @property
-    def sha256(self) -> Optional[str]:
-        return None if self.text is None else hashlib.sha256(self.text.encode("utf-8")).hexdigest()
+    sha256: Optional[str] = None  # of its private version file, which ends in a line of its own (`run_files.seal`)
 
 
 @dataclass(frozen=True)
@@ -157,6 +153,7 @@ class Plan:
     units: tuple[str, ...] = ()
     promise: str = ""
     promise_digest: str = ""
+    lost_revision: str | None = None
     acceptance_for: Optional[Callable[[str], str]] = field(default=None, compare=False, repr=False)
 
     def behavior_acceptance(self, unit: str | None) -> str:
@@ -198,7 +195,7 @@ def requested_changes(plan: Plan) -> Optional[OwnerChoice]:
 
 
 def plan_state(plan: Plan) -> str:
-    if isinstance(plan.result, NotReady):
+    if plan.lost_revision or isinstance(plan.result, NotReady):
         return NOT_READY
     if requested_changes(plan):
         return CHANGES_REQUESTED
@@ -215,6 +212,8 @@ _REVISION_WAITS = "New Design and Build work waits until the owner approves the 
 
 def _next_step(plan: Plan, state: str) -> str:
     review = review_command(plan.target.repository, plan.target.workstream)
+    if plan.lost_revision:
+        return "The Define Card was deleted before it handed over a revision. Answer the plan question in the Inbox to start a new one."
     if isinstance(plan.result, NotReady):
         revising = plan.result.revision is not None and plan.checkpoint.policy == ASK
         return f"{plan.result.next_step} {_REVISION_WAITS}" if revising else plan.result.next_step

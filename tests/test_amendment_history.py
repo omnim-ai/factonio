@@ -7,7 +7,6 @@ is only ever an existing Trail row written by hand, never an owner action.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import io
 import json
 import os
@@ -30,7 +29,7 @@ from factonio.foundation import run_files
 from factonio.orchestrator import define_guardrails as dg, run_documents as documents
 from factonio import ledger
 from factonio.ledger.plans import governing_plan
-from tests._repo_fixtures import complete_define
+from tests._repo_fixtures import complete_define, stored_bytes, stored_digest
 from factonio.verification import define_outputs as outputs
 from tests import test_retry_limit as limit
 
@@ -203,7 +202,7 @@ class TestVersions(unittest.TestCase):
         self.assertEqual((_sides(found), found.lifecycle, found.comparison), ((before, after), "completed", comparison))
         for side, data in ((found.original, before), (found.result, after)):
             assert isinstance(side, outputs.Version)
-            self.assertEqual(side.sha256, hashlib.sha256(data).hexdigest())
+            self.assertEqual(side.sha256, stored_digest(data))
 
     def test_a_command_only_change_is_two_contracts_under_one_promise(self):
         from factonio.verification.retry_assessment import promise_digest
@@ -244,7 +243,7 @@ class TestVersions(unittest.TestCase):
             expected = {A, B, C, contract(limit.greeting()), *(json.dumps(raw).encode() for raw in drafts),
                         *(specification_view(limit.checked(raw)).encode() for raw in drafts)}
             paths = list((d.dir / "acceptance-versions").iterdir())
-            self.assertEqual({p.read_bytes() for p in paths}, expected)
+            self.assertEqual({p.read_bytes() for p in paths}, {stored_bytes(data) for data in expected})
             self.assertEqual(len(paths), len(expected))
 
     def test_the_documented_recipe_recovers_and_compares_both_in_a_new_process(self):
@@ -272,7 +271,7 @@ class TestVersions(unittest.TestCase):
             used = run(first)[1]
             second = d.issue()
             d.finish(second, C)
-            (d.dir / "acceptance-versions" / f"{hashlib.sha256(C).hexdigest()}.md").unlink()
+            (d.dir / "acceptance-versions" / f"{stored_digest(C)}.md").unlink()
             done, out = run(second)
             self.assertEqual((done.returncode, _exported(out)), (2, {"before.md": B}), "the sound side is still recovered")
             self.assertIn("after.md unavailable: unreadable", done.stdout)
@@ -297,7 +296,7 @@ class TestVersions(unittest.TestCase):
             stored = assigned.path.stat()
             d.finish(d.issue(), B)
             after = assigned.path.stat()
-            self.assertEqual((assigned.path.read_bytes(), after.st_ino, after.st_mtime_ns), (A, stored.st_ino, stored.st_mtime_ns))
+            self.assertEqual((assigned.path.read_bytes(), after.st_ino, after.st_mtime_ns), (stored_bytes(A), stored.st_ino, stored.st_mtime_ns))
             self.assertTrue(run_files.intact_version(d.home, assigned.path))
             assign_contract(ctx)
             self.assertEqual(ctx["contract"], assigned)
@@ -332,7 +331,7 @@ class TestAttempts(unittest.TestCase):
             self.assertEqual((_sides(found), found.run_id, found.comparison), ((A, C), run, "changed"))
             events = ledger.read(WS)
             changes = [e for e in events if e.type == "plan.submitted" and e.data["card_id"] == card]
-            self.assertEqual([e.data["documents"]["acceptance.md"] for e in changes], [hashlib.sha256(x).hexdigest() for x in (B, C)])
+            self.assertEqual([e.data["documents"]["acceptance.md"] for e in changes], [stored_digest(x) for x in (B, C)])
             self.assertEqual(governing_plan(events).submission, changes[1])
             self.assertEqual(d.records(), set())
 
@@ -392,7 +391,7 @@ class TestAttempts(unittest.TestCase):
             [meta] = [json.loads(r["metadata"]) for r in _runs(card)]
             actual = governing_plan(ledger.read(WS)).submission
             self.assertEqual((meta["note"], actual.id == draft), ("kept", False))
-            self.assertEqual(actual.data["documents"]["acceptance.md"], hashlib.sha256(C).hexdigest())
+            self.assertEqual(actual.data["documents"]["acceptance.md"], stored_digest(C))
 
     def test_a_completion_around_the_checked_handoff_has_no_result(self):
         for metadata in (None, {"define_submission": "x"}, {"define_submission": "0" * 32}, {"define_submission": [1]}):
@@ -641,7 +640,7 @@ class TestBoundaries(unittest.TestCase):
             with self.subTest(side=side, damage=damage), desk() as d:
                 card = d.issue()
                 d.finish(card, B)
-                path = d.dir / "acceptance-versions" / f"{hashlib.sha256((A, B)[side]).hexdigest()}.md"
+                path = d.dir / "acceptance-versions" / f"{stored_digest((A, B)[side])}.md"
                 damage(path)
                 before, want = d.tree(), [A, B]
                 want[side] = "unreadable"  # type: ignore[call-overload]
@@ -654,7 +653,7 @@ class TestBoundaries(unittest.TestCase):
             d.finish(card, A)
             self.assertEqual(d.read(card).comparison, "unchanged")
             from factonio.projections import plan_source
-            path = d.dir / "acceptance-versions" / f"{hashlib.sha256(A).hexdigest()}.md"
+            path = d.dir / "acceptance-versions" / f"{stored_digest(A)}.md"
             for data in (None, A + b"changed"):
                 path.unlink()
                 if data:
@@ -662,7 +661,7 @@ class TestBoundaries(unittest.TestCase):
                     path.chmod(0o400)
                 self.assertEqual((_sides(d.read(card)), d.read(card).comparison), (("unreadable", "unreadable"), None))
                 path.unlink(missing_ok=True)
-                path.write_bytes(A)
+                path.write_bytes(stored_bytes(A))
                 path.chmod(0o400)
                 self.assertEqual(d.read(card).comparison, "unchanged", "a restored record counts again")
             with _failing(plan_source, "read_private"):
@@ -675,7 +674,7 @@ class TestBoundaries(unittest.TestCase):
         with desk() as d:
             card = d.issue()
             d.finish(card, B)
-            path = d.dir / "acceptance-versions" / f"{hashlib.sha256(B).hexdigest()}.md"
+            path = d.dir / "acceptance-versions" / f"{stored_digest(B)}.md"
             from factonio.projections.plan_source import recorded_document
             digest, _ = documents.store_contract(WS, largest)
             self.assertEqual(recorded_document(WS, "acceptance.md", digest).text.encode(), largest)
@@ -685,7 +684,7 @@ class TestBoundaries(unittest.TestCase):
             self.assertEqual((_sides(d.read(card)), d.read(card).comparison), ((A, "unreadable"), None))
             with _counted_reads(path, grow=True) as got:
                 self.assertEqual(_sides(d.read(card)), (A, "unreadable"))
-            self.assertEqual(got, [bound + 1])
+            self.assertEqual(got, [bound + run_files.SEAL_BYTES + 1])
 
     def test_an_assigned_version_of_any_size_is_checked_in_small_pieces(self):
         with desk() as d:
@@ -761,7 +760,7 @@ class TestBoundaries(unittest.TestCase):
             self.assertEqual({(p.stat().st_mode & 0o777, p.stat().st_nlink) for p in folder.iterdir()}, {(0o400, 1)})
             self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
             submission = governing_plan(ledger.read(WS)).submission
-            self.assertEqual(submission.data["documents"]["acceptance.md"], hashlib.sha256(B).hexdigest())
+            self.assertEqual(submission.data["documents"]["acceptance.md"], stored_digest(B))
             shared = json.dumps([[e.data for e in limit._amendments()], [r["metadata"] for r in _runs(card)]])
             self.assertNotRegex(shared, r"(?i)count is one")
             self.assertNotIn("--verify", shared)

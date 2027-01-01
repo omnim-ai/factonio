@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -14,6 +13,7 @@ from typing import Any
 
 from .. import ledger
 from ..config.config import get_repo, resolve_publish_policy, single_line
+from ..config.config.settings import private_digest
 from ..foundation import host_bindings
 from ..foundation.ports import ChangeCreatedError, CreateChangeReq
 from ..foundation.validators import (
@@ -32,7 +32,7 @@ from .git_ops import (
 from .pause_gate import delivery_held, forge_pause_refusal
 from .publish_body import read_confined_body_file
 from .publish_remote import check_base, git_read, push_commit, push_destination
-from .publish_verify import local_round_id, local_verification_refusal, local_verify_gate
+from .publish_verify import VerificationUnavailable, local_round_id, local_verification_refusal, local_verify_gate
 from .specialist_clearance import SpecialistClearance
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
 
@@ -47,8 +47,7 @@ def _echo(value: Any) -> str:
 
 def _pin(entry: Row, destination: str | None) -> str:
     # Never store a checkout path, URL rewrite or credential.
-    return hashlib.sha256(json.dumps([str(repo_identity(entry)), entry.get("path"), entry.get("default_branch"),
-                                      destination]).encode()).hexdigest()
+    return private_digest([str(repo_identity(entry)), entry.get("path"), entry.get("default_branch"), destination])
 
 
 def _checkout(spec: str) -> tuple[Row, Path]:
@@ -69,8 +68,12 @@ def _checkout(spec: str) -> tuple[Row, Path]:
 def _review_refusal(d: Row, r: Row) -> tuple[str | None, Row]:
     repo, branch, sha, base, ws = d["repo"], d["branch"], d["head"], d["base"], d["workstream"] or None
     refusal, status = local_verification_refusal(repo, branch, sha, base, ws)
+    if status.get("unreadable"):
+        raise OSError("Cannot check the reviews now. Try again later.")
     if refusal:
         acceptance, outcome = local_verify_gate(repo, branch, sha, base, ws)
+        if isinstance(outcome, VerificationUnavailable):
+            raise OSError("Cannot confirm the review now. Try again later.")
         if acceptance and outcome.round_id == local_round_id(status, branch=branch, workstream=ws):
             r["countersign_decision_id"] = acceptance
             return None, status
@@ -101,12 +104,7 @@ def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance, *, propos
     round_id = local_round_id(status, branch=branch, workstream=ws)
     review = clearance.decide(lambda: specialist_review(repo, {"branch": branch}, live_head=sha,
                                                         target_base=base, verify_round_id=round_id))
-    if review_applies(review):
-        r.update(specialist_row_evidence(review), specialist_review=review)
-    initial = d.get("initial", {}).get("specialist_review", {})
-    if initial and initial.get("generation") != review.get("generation") and review["state"] == "pass":
-        r["check"] = "specialist_review"
-        raise ValueError("The required specialist evidence changed after authorization.")
+    _check_specialist(d, r, review)
     decision = publish_authorization(head_status="exact", local_verified=refusal is None, specialist_state=review["state"], **consent)
     # Admission can propose a verified change. Execution always needs the actual approval.
     awaiting_owner = proposing and decision.check == "publish_policy" and consent == {"publish_policy": "ask", "approval": "none"}
@@ -120,6 +118,17 @@ def _verify(d: Row, r: Row, cwd: Path, clearance: SpecialistClearance, *, propos
         r["check"] = "ambiguous_ref"
         raise ValueError(f"Cannot exclude a local ref named after {sha}; git push could send its tip")
     r.pop("check", None)
+
+
+def _check_specialist(d: Row, r: Row, review: Row) -> None:
+    if review.get("unreadable") and "initial" in d:
+        raise OSError("Cannot check the specialist review now.")
+    if review_applies(review):
+        r.update(specialist_row_evidence(review), specialist_review=review)
+    initial = d.get("initial", {}).get("specialist_review", {})
+    if initial and initial.get("generation") != review.get("generation") and review["state"] == "pass":
+        r["check"] = "specialist_review"
+        raise ValueError("The required specialist evidence changed after authorization.")
 
 
 def _description(cwd: Path, r: Row, body: str | None, body_file: str | None) -> str:
@@ -321,11 +330,22 @@ class Publication:
     @staticmethod
     def recheck(d: Row) -> None:
         """The local facts must still hold. Pause and forge availability govern execution, not the answer."""
-        entry, cwd = _checkout(d["slug"])
-        dest = push_destination(entry, cwd, d["remote"])
-        if not dest or _pin(entry, dest) != d["target"]:
-            raise ValueError("The registered destination changed.")
-        _verify(d, {}, cwd, SpecialistClearance(), proposing=True)
+        try:
+            entry, cwd = _checkout(d["slug"])
+            dest = push_destination(entry, cwd, d["remote"])
+        except ValueError as exc:
+            raise OSError("Cannot confirm the publication destination.") from exc
+        if not dest and not git_read(cwd, "remote", "get-url", "--push", "--all", "--", d["remote"], absent=(2,)).strip():
+            raise OSError("Cannot confirm the publication destination")
+        if _pin(entry, dest) != d["target"]:
+            raise ValueError("The registered destination changed. Check it before publishing again.")
+        status: Row = {}
+        try:
+            _verify(d, status, cwd, SpecialistClearance(), proposing=True)
+        except ValueError as exc:
+            if status.get("head_sha") and status["head_sha"] != d["head"]:
+                raise ValueError("The source branch now points to a different commit. Review it before publishing.") from exc
+            raise
 
     def __init__(self, request: ledger.Event | ledger.New, events: list[ledger.Event]):
         self.request, self.d = request, request.data
@@ -354,6 +374,7 @@ class Publication:
                  "why": reason, "blocks": "Publication", "recommended": "leave", "options": [
                     {"id": "use", "label": "Use", "consequence": "Confirm only this matching open request. Send nothing."},
                     {"id": "leave", "label": "Leave", "consequence": "Stop without changing anything."}]}
+        terms = ledger.events.recorded(terms)
         self.question = dict(terms, kind="publication", digest=terms_digest(terms), repo=d["slug"], session="", number=number)
         self.result.update(change_id=number, waiting_for_owner=True)
         return self.stop(self.result.get("check", "readback_mismatch"), reason + " Waiting for the owner's decision.", "unknown")
@@ -383,6 +404,8 @@ class Publication:
         try:
             entry, cwd = _checkout(d["slug"])
             dest = push_destination(entry, cwd, d["remote"])
+            if not dest and (self.stage or self.number):
+                return self._unchecked()
             if _pin(entry, dest) != d["target"]:
                 return self.stop("target_changed", "The registered destination changed.")
             # Looked up first, since the screens show it. Judged last, so that a base that is gone does not hide a push that arrived.
@@ -498,7 +521,9 @@ class Publication:
                 if moved:
                     return self.stop("specialist_review", moved)
                 current, here = _checkout(d["slug"])
-                if _pin(current, push_destination(current, here, remote)) != d["target"] or _pin(entry, dest) != d["target"]:
+                if not (destination := push_destination(current, here, remote)):
+                    return self._unchecked()
+                if _pin(current, destination) != d["target"] or _pin(entry, dest) != d["target"]:
                     return self.stop("target_changed", "The registered destination changed.")
                 if d["agent"] and resolve_publish_policy(repo=current) != d["consent"]["publish_policy"]:
                     return self.stop("publish_policy", "Publication policy changed.")

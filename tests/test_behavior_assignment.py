@@ -15,7 +15,8 @@ from unittest import mock
 
 from tests._env import isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _register_repo
-from tests._repo_fixtures import _cli, _complete, _get_task, assigned_contract, definition, seed_plan
+from factonio.config.config.settings import private_digest
+from tests._repo_fixtures import _cli, _complete, _get_task, assigned_contract, definition, seed_plan, stored_bytes, stored_digest
 from tests.test_v2_trail_ledger import API, _client, _insert, _row, _ts
 from tests.test_verify_identity import HEAD
 from tests.test_verify_panel import SPECIALISTS, TWO_VENDORS
@@ -29,7 +30,7 @@ RIGORS: dict[str, dict[str, Any]] = {"standard": {}, "high": {"rigor": "high", "
 
 
 def _sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+    return stored_digest(data)
 
 
 def _run_dir() -> Path:
@@ -65,7 +66,7 @@ def _versions() -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in folder.iterdir()} if folder.is_dir() else {}
 
 
-LEAK, LOST = "/srv/private/PAYLOAD-7f3a", _sha(b"never stored")
+LEAK, LOST = "/srv/private/PAYLOAD-7f3a", hashlib.sha256(b"never stored").hexdigest()
 
 
 def _assignment(sha: str, source: str = DOCUMENT, **over: Any) -> dict[str, Any]:
@@ -201,7 +202,7 @@ class TestBehaviorAssignment(_Rounds):
                 create = verify.create_verify_card
 
                 def checked(*a: Any, name=name, original=original, create=create, **kw: Any) -> str:
-                    self.assertEqual(_versions()[name], original)
+                    self.assertEqual(_versions()[name], stored_bytes(original))
                     _replace("acceptance.md", B)
                     return create(*a, **kw)
 
@@ -227,8 +228,9 @@ class TestBehaviorAssignment(_Rounds):
                 equal = _tool(unit="rows", **args)
                 self.assertFalse(set(_cards(equal)) & set(_cards(first)))
                 self.assertEqual(assigned_contract(self, equal, original, DOCUMENT), target)
+                self.assertEqual(target.name, name)
                 targets.append(target.name)
-        self.assertEqual(targets, [name] * 2)
+        self.assertEqual(len(set(targets)), 2, "equal text has another digest in another home")
 
     def test_source_boundaries(self) -> None:
         with self._home():
@@ -449,7 +451,7 @@ class TestBehaviorAssignment(_Rounds):
 
         with self._home(specialists=SPECIALISTS):
             spec = _run_dir() / "spec.md"
-            whole = {"specification": _sha(spec.read_bytes())}
+            whole = {"specification": private_digest(spec.read_bytes())}
             seen = []
             for data in (A, B, b""):
                 _replace("acceptance.md", data)
@@ -468,7 +470,7 @@ class TestBehaviorAssignment(_Rounds):
             draft = b"# Draft\n\n## Goals and acceptance criteria\n- second\n"
             _replace("spec.md", draft)
             assigned_contract(self, _tool(), DIRECT, REQUEST)
-            self.assertEqual(pinned(), (seen[0][0], {"specification": _sha(draft)}))
+            self.assertEqual(pinned(), (seen[0][0], {"specification": private_digest(draft)}))
 
         with isolated_hermes_home(stores=True) as home, _offline():
             repo, _, head = _feature_repo(home, globs=["svc/*.py"])

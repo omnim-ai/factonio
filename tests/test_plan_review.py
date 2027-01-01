@@ -23,12 +23,14 @@ from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker
 from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
 from tests._repo_fixtures import (
     TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows, complete_define,
+    stored_bytes, stored_digest,
 )
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.entrypoints import commands_plan  # noqa: E402
+from factonio.foundation.run_files import SEAL_BYTES  # noqa: E402
 from factonio.orchestrator.handoffs import check_questions  # noqa: E402
 from factonio.runtime import decision_host as dh  # noqa: E402
 from factonio.verification import decision_host as core_dh  # noqa: E402
@@ -444,7 +446,7 @@ class TestPlanCore(DesktopPlanCases):
                 self.assertEqual(core.inert_lines(text, places), (lines, shortened))
 
     def test_a_review_is_every_line_behind_its_identity(self) -> None:
-        docs = (core.Document("spec.md", "One\n/srv/a/x\n"), core.Document("acceptance.md", None))
+        docs = (core.Document("spec.md", "One\n/srv/a/x\n", "2" * 64), core.Document("acceptance.md", None))
         plan = core.Plan(self.TARGET, self.PRODUCER, docs, {"/srv/a": "<repository>"}, version="1" * 64, adopted=True)
         shown = core.render_review(plan)
         self.assertEqual(shown, (
@@ -543,6 +545,7 @@ class TestReview(unittest.TestCase):
                 code, out, err = fx.review()
                 json_code, json_out, shown = fx.review("--json")
                 self.assertEqual(_files(fx.home), before)
+                digests = [status["version"], *(stored_digest(text.encode()) for text in (SPEC, ACCEPTANCE))]
         self.assertEqual((set(status), status["state"]), ({"ok", "state", "version", "next_step"}, "auto"))
         self.assertIn(f"hermes factonio plan review acme/svc {WS}", status["next_step"])
         self.assertEqual((code, err, json_code, shown), (0, "", 0, out))
@@ -552,7 +555,7 @@ class TestReview(unittest.TestCase):
             self.assertIn("".join(f"| {line}\n" for line in text.splitlines()), out)
         for identity in ("Repository: acme/svc", f"Workstream: {WS}", f"Define Card {card}, run "):
             self.assertIn(identity, out)
-        for digest in (status["version"], core.Document("spec.md", SPEC).sha256, core.Document("acceptance.md", ACCEPTANCE).sha256):
+        for digest in digests:
             self.assertEqual(len(digest), 64)
             self.assertIn(digest[:12], out)
             self.assertNotIn(digest, out)
@@ -654,7 +657,7 @@ class TestReview(unittest.TestCase):
                         self.assertEqual(fx.status()["state"], "auto")
             exact = "x" * ((1 << 20) - len(SPEC.encode()) + len(PLAN.approach))
             complete_define(WS, fx.start(), seeded=migration(exact))
-            self.assertEqual(fx.kept("spec.md").stat().st_size, 1 << 20)
+            self.assertEqual(fx.kept("spec.md").stat().st_size, (1 << 20) + SEAL_BYTES)
             self.assertEqual(fx.status()["state"], "auto")
             self.assertIn(exact + "\n| ```", fx.review()[1])
             fx.dir.rename(fx.runs / "moved")
@@ -672,7 +675,7 @@ class TestReview(unittest.TestCase):
             from factonio.projections import plan_source
             read = plan_source.recorded_document
             def hostile_document(stream, name, digest):
-                return core.Document(name, text) if name == "spec.md" else read(stream, name, digest)
+                return core.Document(name, text, digest) if name == "spec.md" else read(stream, name, digest)
             with mock.patch.object(plan_source, "recorded_document", hostile_document):
                 code, out, _ = fx.review()
             home = str(fx.home)
@@ -846,7 +849,7 @@ class TestCheckpoint(_Refusals):
                              [(held["decision_id"], "hold_plan", "owner", "plan", card, held["version"]),
                               (approved["decision_id"], "approve_plan", "owner", "plan", card, held["version"])])
             self.assertNotIn("Rows move", json.dumps([{k: v for k, v in r.items() if k != "facts"} for r in rows]))
-            self.assertEqual(rows[1]["facts"]["documents"]["spec.md"], core.Document("spec.md", SPEC).sha256)
+            self.assertEqual(rows[1]["facts"]["documents"]["spec.md"], stored_digest(SPEC.encode()))
             for unit in ("ledger-copy", "ledger-switch"):
                 built = fx.build(unit=unit)
                 self.assertTrue(built["ok"], built)
@@ -860,7 +863,7 @@ class TestCheckpoint(_Refusals):
             self.assertEqual((evidence["plan_version"], evidence["plan_decision_id"]),
                              (held["version"], approved["decision_id"]))
             fx.write(approach="Switch first.")
-            self.assertEqual((pinned.read_text(), stat.S_IMODE(pinned.stat().st_mode)), (SPEC, 0o400))
+            self.assertEqual((pinned.read_bytes(), stat.S_IMODE(pinned.stat().st_mode)), (stored_bytes(SPEC.encode()), 0o400))
             self.assertEqual(fx.status()["state"], "approved", "a draft does not change the plan")
             complete_define(WS, card, seeded=migration("Switch first."))
             self.assertEqual(fx.status()["state"], "awaiting", "a plan-only submission needs a fresh approval")
@@ -897,9 +900,8 @@ class TestCheckpoint(_Refusals):
                                                             side_effect=skipped_mechanical_verify):
             define, head = fx.defined(), "a" * 40
             build = fx.build(unit="ledger-copy")["task_id"]
-            from factonio.entrypoints.agent_tools_verify_handoff import record_build
-            record_build(build, dict(repo="acme/svc", pr_number=7, head_sha=head))
-            _complete(build, None, repo="acme/svc", pr_number=7, head_sha=head)
+            from tests._repo_fixtures import complete_build
+            complete_build(WS, build, repo="acme/svc", pr_number=7, head_sha=head)
             lanes = json.loads(_tools()["factonio_spawn_verify"]["handler"]({
                 "repo": "acme/svc", "workstream": WS, "unit": "ledger-copy", "change_id": 7, "head_sha": head,
                 "impl_card_id": build}))
@@ -1297,7 +1299,7 @@ class TestCheckpoint(_Refusals):
                     copy.chmod(0o400)
                 self.assertIn("could not be read", fx.build()["error"])
                 copy.unlink()
-            copy.write_text(SPEC)
+            copy.write_bytes(stored_bytes(SPEC.encode()))
             copy.chmod(0o400)
             self.assertEqual(_trail_rows("spawn_build"), [])
             self.assertTrue(fx.build()["ok"])
@@ -1650,12 +1652,11 @@ class TestRevision(unittest.TestCase):
 
 class TestIndependentDesign(_Refusals):
     def _pinned_spec(self, **fields: Any) -> Path:
-        from hashlib import sha256
         from factonio.config.config import contract_version_path
 
         expected = specification_view(decode_definition(json.dumps(migration(**fields)).encode())).encode()
-        path = contract_version_path(WS, sha256(expected).hexdigest())
-        self.assertEqual(path.read_bytes(), expected)
+        path = contract_version_path(WS, stored_digest(expected))
+        self.assertEqual(path.read_bytes(), stored_bytes(expected))
         return path
 
     def _no_design(self, fx: _Fixture, needle: str, **args: Any) -> None:

@@ -6,8 +6,8 @@ from .. import ledger
 from ..config.config import resolve_merge_policy, resolve_publish_policy
 from ..ledger import New
 from ..ledger.questions import Conflict, questions
+from .common import digest_of
 from ..repos import Publication
-from ..verification.decision_host import terms_digest
 from .land_questions import same_land
 from .publish_questions import same_publish
 
@@ -41,11 +41,11 @@ def command(stream: str, data: Row) -> tuple[str, str]:
             if q.end or q.asked.data["kind"] != kind:
                 continue
             proposal = q.asked.data[FIELD[kind]]
-            if SAME[kind](proposal, data):
+            if SAME[kind](proposal, ledger.events.recorded(data)):
                 return q.asked.id, q.asked.data["digest"]
             if (proposal["repo"], proposal["head"]) == (data["repo"], data["head"]):
                 raise Conflict(f"Answer the open {FIELD[kind]} question {q.asked.id} first.")
-    return "", terms_digest(data)
+    return "", digest_of(data)
 
 
 def propose(data: Row) -> Row | None:

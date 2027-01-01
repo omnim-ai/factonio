@@ -382,6 +382,30 @@ class GitLabForgeAdapter:
             raise ForgeError(f"glab api returned !{found.change_id}, not !{iid}")
         return found
 
+    def inspect_landing(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
+        """Only a pending landing needs the train lookup. Ordinary inspect_merge stays one command."""
+        iid = self._iid(change_id)
+        mr = self._mr(repo, iid)
+        if mr.get("iid") != iid or mr.get("state") == "locked":
+            raise ForgeError("Cannot confirm the merge request. Check again later.")
+        found = merge_from_mr(mr)
+        return replace(found, queued=self._queued(repo, mr)) if found.state == "open" else found
+
+    def _queued(self, repo: RepoIdentity, mr: Mapping[str, Any]) -> bool | None:
+        auto = mr.get("merge_when_pipeline_succeeds")
+        if auto is True:
+            return True
+        if auto is not False or not _project_id(mr.get("iid")):
+            return None
+        try:
+            train = self._paged(repo, "/merge_trains", {"scope": "active"})
+        except ForgeError:
+            return None
+        numbers = [_project_id(dict_field(car, "merge_request").get("iid")) for car in train]
+        if mr["iid"] in numbers:
+            return True
+        return None if None in numbers else False
+
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
         iid = self._iid(change_id)
         mr = self._mr(repo, iid)
@@ -502,17 +526,23 @@ class GitLabForgeAdapter:
         try:
             iid, sha = validated_land(req, self.id)
             return self._land(req, int(iid), sha, self.change_url(req.repo, iid))
-        except (ValueError, ForgeError) as exc:
+        except ForgeError:
+            return LandResult(False, req.change_id, req.method, False, unconfirmed=True, error="Cannot check the merge request now.")
+        except ValueError as exc:
             return land_refusal(req, req.change_id, str(exc))
 
     def _land_precheck(self, req: LandReq, iid: int, sha: str) -> Optional[str]:
         mr = self._mr(req.repo, iid)
+        if mr.get("iid") != iid or not full_sha_or_none(mr.get("sha")) or mr.get("state") not in _LISTED_MR_STATES:
+            raise ForgeError("Cannot confirm the merge request.")
         if mr.get("state") != "opened":
-            return f"!{iid} is {text_field(mr, 'state') or 'unknown'}, not open"
+            return f"!{iid} is {text_field(mr, 'state')}, not open"
         if text_field(mr, "sha").lower() != sha:
             return f"HEAD drift: !{iid} is at {mr.get('sha')}, not {sha}"
         if req.method == "rebase":
             merge_method = self.inspect_repo(req.repo).merge_method
+            if merge_method not in (*_LINEAR_MERGE_METHODS, "merge", "rebase_merge"):
+                raise ForgeError("Cannot confirm the project's merge method.")
             if merge_method not in _LINEAR_MERGE_METHODS:
                 return (f"project merge method {merge_method!r} cannot land a rebase; configure fast-forward "
                         "merges, or land with merge / squash")
@@ -534,9 +564,17 @@ class GitLabForgeAdapter:
             after = self._mr(req.repo, iid)
         except ForgeError as exc:
             prefix = f"{failure}; " if failure else ""
-            return land_refusal(req, iid, f"{prefix}merge state unverified, check !{iid} before retrying: {exc}", url)
+            return LandResult(False, iid, req.method, False, url=url, unconfirmed=True,
+                              error=f"{prefix}merge state unverified, check !{iid} before retrying: {exc}")
+        if after.get("iid") != iid or not full_sha_or_none(after.get("sha")):
+            return LandResult(False, iid, req.method, False, url=url, unconfirmed=True, error="Cannot confirm the merge request.")
         if after.get("state") != "merged":
-            return land_refusal(req, iid, failure or f"glab api merge readback: !{iid} is not merged", url)
+            if after.get("state") == "closed":
+                return land_refusal(req, iid, "The merge request closed without landing. Check it before trying again.", url)
+            if after.get("state") == "opened" and after["sha"].lower() == sha and self._queued(req.repo, after):
+                return LandResult(True, iid, req.method, False, url=url)
+            return LandResult(False, iid, req.method, False, url=url, unconfirmed=True,
+                              error=failure or f"glab api merge readback: !{iid} is not merged")
         if text_field(after, "sha").lower() != sha:
             return land_refusal(req, iid, f"!{iid} was merged at {after.get('sha')}, not the requested {sha}", url)
         landed = text_field(after, "merge_commit_sha") or text_field(after, "squash_commit_sha") or sha

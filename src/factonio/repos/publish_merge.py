@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from .. import ledger
 from ..config.config import get_repo, resolve_land_method, resolve_merge_policy
+from ..config.config.settings import private_digest
 from ..foundation import host_bindings
 from ..foundation.ports import LandReq
 from ..foundation.store_kanban import query_local_build_title, resolve_kanban_db_path
@@ -17,14 +18,14 @@ from ..foundation.validators import is_full_sha, normalize_repo, validate_change
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
 from ..metrics import capture_metrics_snapshot
-from ..verification.decision_host import Caller, terms_digest
+from ..verification.decision_host import Caller
 from ..verification.land_gate import (
     GATE_CHECKS, UNREAD_VERIFY, VerifyOutcome as VerifyOutcome, approval_status, decision_refusal, forge_gate_facts,
     gate_refusal, held_refusal, land_authorization, merge_refusal, pr_gate_facts, stacked_refusal, verify_facts,
 )
 from .absorbed_stack import parent_landing, settle_absorbed_children
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
-from .git_ops import gh_call_kwargs, gh_repo_arg, repo_host, sync_local_default_branch, verify_commit
+from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, repo_host, sync_local_default_branch, verify_commit
 from .land_children import Inventory, list_children, local_protection, protect_children
 from .land_evidence import deferral_gate, land_store_refusal
 from .pause_gate import delivery_held, forge_pause_refusal, live_head_refusal, newer_plan_refusal
@@ -35,7 +36,7 @@ from .pr_gate import (
 from .publish_body import read_confined_body_file
 
 from .publish_verify import (
-    exact_head_proof, local_gate_refusal,
+    VerificationUnavailable, exact_head_proof, local_gate_refusal,
     local_verification_refusal as local_verification_refusal, local_verify_gate, local_verify_outcome as local_verify_outcome,
     verify_gate, verify_state_outcome as verify_state_outcome, verify_state_refusal as verify_state_refusal,
 )
@@ -122,6 +123,8 @@ def _authorization_refusal(res: Row, entry: Row, gate: Row, sha: str, facts: Row
     review = (clearance or SpecialistClearance()).decide(lambda: specialist_review(
         str(entry["repo"]), target, live_head=gate.get("head_sha"), target_base=gate.get("base_branch"),
         verify_round_id=outcome.round_id, claim=claim))
+    if isinstance(outcome, VerificationUnavailable) or review.get("unreadable"):
+        res["blocked_by"] = "state_unknown"
     if review_applies(review):
         res["specialist_review"] = review
     checked = verify_facts(outcome, countersigned=bool(accepted))
@@ -149,7 +152,7 @@ def _target(cid: Any) -> Row:
 
 
 def _pin(entry: Row) -> str:
-    return terms_digest({k: entry.get(k) for k in ("slug", "repo", "forge", "host", "path", "default_branch")})
+    return private_digest({k: entry.get(k) for k in ("slug", "repo", "forge", "host", "path", "default_branch")})
 
 
 def _inspect(d: Row, entry: Row) -> tuple[Any, Row]:
@@ -191,7 +194,7 @@ def _check(d: Row, r: Row, entry: Row, clearance: SpecialistClearance) -> Row:
     if d["expected"] and sha != d["expected"]:
         r["patch_continuity"] = gate.get("patch_continuity")
     if not is_full_sha(sha) or not gate.get("base_branch"):
-        return _refusal(r, "The live head SHA or base branch is missing.")
+        return _refusal(r, "Cannot confirm the commit or target branch. Try again later.", blocked_by="state_unknown")
     return _authorize_gate(d, r, entry, clearance, sha, conclusions)
 
 
@@ -221,9 +224,9 @@ def _authorize_gate(d: Row, r: Row, entry: Row, clearance: SpecialistClearance, 
     if d["forge"] == "local" and (why := _bind_local_workstream(r, entry, gate, sha, d["claimed_card"])):
         return _refusal(r, why)
     if unreadable or (why := _authorization_refusal(r, entry, gate, sha, facts, d["claimed_card"], clearance)):
-        return _refusal(r, unreadable or str(why))
+        return _refusal(r, unreadable or str(why), **({"blocked_by": "state_unknown"} if unreadable else {}))
     if lost := land_store_refusal(d["repo"], _target(cid), claim):
-        return _refusal(r, f"Change {cid} failed the Verify gate: {lost}", check="verify_state")
+        return _refusal(r, f"Change {cid} failed the Verify gate: {lost}", check="verify_state", blocked_by="state_unknown")
     r.update(ok=True, refused=False)
     return r
 
@@ -233,7 +236,7 @@ def _base(entry: Row, gate: Row) -> str | None:
         return gate.get("base_sha")
     cwd = entry_checkout(entry)
     if not cwd or not (sha := verify_commit(cwd, f"refs/heads/{gate['base_branch']}")):
-        raise ValueError("Cannot confirm the target branch.")
+        raise OSError("Cannot confirm the target branch.")
     return sha
 
 
@@ -265,6 +268,8 @@ def _prepare(d: Row, entry: Row, method: Any, approved: str | None) -> Row:
         _pin_checked_change(d, r, entry)
     except ValueError as exc:
         return _refusal(r, str(exc))
+    except OSError:
+        return _refusal(r, "Cannot check the landing now. Try again later.", blocked_by="state_unknown")
     return r
 
 
@@ -272,6 +277,8 @@ def _pin_checked_change(d: Row, r: Row, entry: Row) -> None:
     gate = r.pop("gate")
     d.update(head=r["head_sha"], base=r["base_branch"], branch=r["head_branch"], base_sha=_base(entry, gate),
              source=gate.get("head_repository"), workstream=r.get("workstream") or d["workstream"])
+    if any(ledger.events.stored_text(name, "system") != name for name in (d["base"], d["branch"]) if name):
+        raise ValueError("A branch name contains private text that cannot be recorded. Rename the branch before landing.")
     if d["agent"]:
         if not d["branch"] or any(c in d["branch"] + d["base"] for c in "\r\n\t"):
             raise ValueError("The source and target branches cannot be read.")
@@ -317,7 +324,7 @@ def land_change(repo_spec: str, change_id: Any, *, expected_head_sha: str | None
                 return {**_refusal({}, stale["error"]), **stale}
             from ..ledger.landings import previous
             if prior := previous(d):
-                return host_bindings.submit_delivery(d, caller, session, prior)
+                return _resume(d, method, prior, caller, session)
             r = _prepare(d, entry, method, approved_head_sha)
             if not r["refused"] and not d.get("head"):
                 r.pop("refused")  # an unreachable forge is not a gate refusal
@@ -330,6 +337,51 @@ def land_change(repo_spec: str, change_id: Any, *, expected_head_sha: str | None
             return host_bindings.submit_delivery({**d, "initial": r}, caller, session)
     except (StateUnknown, ValueError, PermissionError) as exc:
         return _refusal({}, f"Could not record landing: {exc}", check="record_failed", recorded=False)
+
+
+def _resume(new: Row, method: str | None, prior: tuple[Event, Row | None], caller: Caller | None, session: str | None) -> Row:
+    if prior[1] is None:
+        new["method"] = resolve_land_method(forge=new["forge"], repo_slug=new["slug"], override=method)
+        if mismatch := _different_options(prior[0].data, new):
+            return _refusal({}, mismatch, check="landing_mismatch")
+    return host_bindings.submit_delivery(new, caller, session, prior)
+
+
+def _different_options(old: Row, new: Row) -> str | None:
+    changes = []
+    if old["method"] != new["method"]:
+        changes.append(f"use {old['method']} instead of {new['method']}")
+    for key, yes, no in (
+        ("delete_branch", "release the local source branch", "keep the local source branch"),
+        ("allow_stacked_merge", "allow landing into a parent branch", "block landing into a parent branch"),
+        ("allow_patch_continuity", "allow a proven identical patch", "require the exact commit"),
+    ):
+        if old[key] != new[key]:
+            changes.append(yes if old[key] else no)
+    if changes:
+        return f"The unfinished landing will {' and '.join(changes)}. Wait for it or repeat the original command."
+    return None
+
+
+def _github_queued(d: Row, host: str | None) -> bool | None:
+    owner, name = d["repo"].split("/")
+    query = """query($owner:String!, $name:String!, $number:Int!) {
+      repository(owner:$owner, name:$name) { pullRequest(number:$number) {
+        state headRefOid mergeQueueEntry { id } autoMergeRequest { enabledAt }
+      } }
+    }"""
+    args = ["api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={d['change_id']}"]
+    proc = _facade._run_gh(gh_api_args(args, host), **gh_call_kwargs(host))
+    if proc.returncode:
+        return None
+    try:
+        answer = json.loads(proc.stdout)
+        pr = answer["data"]["repository"]["pullRequest"]
+        if answer.get("errors") or pr["state"] != "OPEN" or pr["headRefOid"] != d["head"]:
+            return None
+        return pr["mergeQueueEntry"] is not None or pr["autoMergeRequest"] is not None
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def _run_gh_merge(gate: Row, pr_number: int, method: str, host: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -360,8 +412,11 @@ def _land_with_adapter(res: Row, entry: Row, cid: Any, sha: str, method: str, ga
     except FORGE_ERRORS as exc:
         res.update(ok=False, merged=False, error=f"land failed: {exc}", refused=False)
         return False
+    error = landed.error
+    if landed.state == "UNKNOWN":
+        error = "The forge did not confirm the merge. Factonio will check again."
     res.update(ok=landed.ok, merged=landed.merged, queued=landed.state == "QUEUED", refused=landed.refused,
-               landed_sha=landed.landed_sha, url=landed.url or res["url"], error=landed.error, merged_at=landed.merged_at,
+               landed_sha=landed.landed_sha, url=landed.url or res["url"], error=error, merged_at=landed.merged_at,
                merged_base_branch=landed.merged_base_branch, merge_commit_sha=landed.merge_commit_sha)
     return True
 
@@ -375,6 +430,10 @@ def _current(d: Row) -> Row:
 
 class _Changed(ValueError):
     """Read and found different. Any other failure to read decides nothing: the change may have landed already."""
+
+
+def _held(r: Row) -> bool:
+    return bool(r.get("blocked_by") or r.get("check") in ("state_unknown", "workstream_paused"))
 
 
 class Landing:
@@ -403,7 +462,7 @@ class Landing:
             r.update(ok=False, error="The repository's checkout cannot be read. Factonio looks again when it can.")
             return "wait"
         if not (tip := verify_commit(cwd, f"refs/heads/{d['base']}")):
-            return self._stop("The target branch cannot be found.")
+            return "wait"
         landed = self.prepared.get("commit") or r.get("landed_sha") or d["head"]
         proc = _facade._run_git_ro(["--no-replace-objects", "merge-base", "--is-ancestor", landed, tip], cwd=cwd)
         if proc.returncode == 0:
@@ -411,7 +470,9 @@ class Landing:
             return "done"
         if proc.returncode != 1:
             return "wait"
-        if tip != d["base_sha"] or verify_commit(cwd, f"refs/heads/{d['branch']}") != d["head"]:
+        if not (source := verify_commit(cwd, f"refs/heads/{d['branch']}")):
+            return "wait"
+        if tip != d["base_sha"] or source != d["head"]:
             return self._stop("The source or target branch moved.")
         return "merge"
 
@@ -429,7 +490,9 @@ class Landing:
             return "wait"
         state = str(live.get("state") or "").upper()
         if state == "CLOSED":
-            return self._stop("PR is CLOSED without merging after gh pr merge")
+            return self._stop("The pull request is CLOSED without landing. Reopen it before trying again.")
+        if "headRefOid" in live and not is_full_sha(live["headRefOid"]):
+            return "wait"
         if live.get("headRefOid", d["head"]) != d["head"]:
             return self._stop("The pull request head changed.")
         if state == "MERGED" and live.get("mergedAt"):
@@ -441,10 +504,18 @@ class Landing:
             return "done"
         if state != "OPEN":
             return "wait"
+        return self._github_open(live, host)
+
+    def _github_open(self, live: Row, host: str | None) -> str:
+        d, r = self.d, self.result
+        if not self.sent and not all(live.get(k) for k in ("headRefOid", "baseRefName", "headRefName")):
+            return "wait"
         if live.get("baseRefName", d["base"]) != d["base"] or live.get("headRefName", d["branch"]) != d["branch"]:
             return self._stop("The pull request branches changed.")
+        if r["queued"] and _github_queued(d, host) is False:
+            return self._stop("The pull request left the merge queue without landing. Check it and try landing again.")
         if self.sent or r["queued"]:
-            r.update(ok=True, queued=True, state=state, local_synced=False, local_sync_note="skipped: PR queued or not yet merged")
+            r.update(ok=True, queued=True, state="OPEN", local_synced=False, local_sync_note="skipped: PR queued or not yet merged")
             return "wait"
         return "merge"
 
@@ -454,28 +525,43 @@ class Landing:
             entry = _current(d)
             if d["forge"] == "local":
                 return self._local(entry)
-            if d["forge"] == "github" and (self.sent or self.prepared or r.get("already_merged")):
+            if d["forge"] == "github" and (self.sent or self.prepared or r.get("already_merged") or r["queued"]):
                 return self._github(entry)
+            if r["queued"]:
+                return self._confirmed_merge(entry)
             _, gate = _inspect(d, entry)
-            if not gate.get("ok"):
+            if not gate.get("ok") or not is_full_sha(gate.get("head_sha")) or not gate.get("base_branch"):
                 return "wait"
             if gate.get("head_sha") != d["head"] or pin_refusal(gate, d["base"], d["branch"]):
                 return self._stop("The change or its target moved.")
             if gate.get("state") == "MERGED":
-                if d["forge"] == "github":
-                    return self._github(entry)
-                return self._confirmed_merge(entry)
+                return self._github(entry) if d["forge"] == "github" else self._confirmed_merge(entry)
             if gate.get("state") == "CLOSED":
                 return self._stop("The change closed without merging.")
-            return "wait" if r["queued"] else "merge"
+            return "merge"
         except _Changed as exc:
             return self._stop(str(exc))
         except FORGE_ERRORS:
             return "wait"
 
     def _confirmed_merge(self, entry: Row) -> str:
-        merge = repo_forge(entry).inspect_merge(repo_identity(entry), self.d["change_id"])
-        if merge.head_sha != self.d["head"] or not merge.merged_at:
+        adapter = repo_forge(entry)
+        # A forge without this lookup cannot say whether the change is still queued. It can still confirm the merge.
+        inspect = getattr(adapter, "inspect_landing", adapter.inspect_merge)
+        merge = inspect(repo_identity(entry), self.d["change_id"])
+        if not is_full_sha(merge.head_sha) or not merge.base_branch or not merge.head_branch:
+            return "wait"
+        if merge.head_sha != self.d["head"] or merge.state == "closed":
+            return self._stop("The merge request changed or closed. Check it before landing again.")
+        if merge.state == "open":
+            if merge.queued is True:
+                self.result.update(queued=True, ok=True)
+            if merge.queued is not False:
+                return "wait"
+            if self.result["queued"]:
+                return self._stop("The merge request left the merge queue without landing. Check it and try landing again.")
+            return "merge"
+        if merge.state != "merged" or not merge.merged_at:
             return "wait"
         self.result.update(merged=True, ok=True, queued=False, landed_sha=merge.merge_sha, merged_at=merge.merged_at,
                            merged_base_branch=merge.base_branch, merge_commit_sha=merge.merge_sha)
@@ -506,7 +592,10 @@ class Landing:
             if changed := changed_review(d["initial"].get("specialist_review"), clearance.review):
                 r.update(check="specialist_review", countersigned=False, countersign_decision_id=None)
                 return changed
-        if (r["head_sha"] != d["head"] or r["head_repository"] != d["source"] or _base(entry, r["gate"]) != d["base_sha"]
+        base = _base(entry, r["gate"])
+        if (d["base_sha"] and not base) or (d["source"] and not r["head_repository"]):
+            raise OSError("Cannot confirm the landing target.")
+        if (r["head_sha"] != d["head"] or r["head_repository"] != d["source"] or base != d["base_sha"]
                 or r.get("authorization", {}).get("round") != d["initial"]["authorization"]["round"]):
             return "The change, destination or review round changed."
         return None
@@ -517,7 +606,8 @@ class Landing:
             entry = _current(d)
             clearance = SpecialistClearance()
             r = self.result = _check(d, dict(d["initial"]), entry, clearance)
-            if r.get("check") == "workstream_paused":
+            if _held(r):
+                r.update(ok=False, refused=False)
                 return "wait"
             if not r["ok"]:
                 return "refused" if r["refused"] else "wait"
@@ -525,6 +615,8 @@ class Landing:
                 return None
             if changed := self._changed(entry, clearance):
                 return self._stop(changed)
+            if self.prepared and d["forge"] == "gitlab" and (state := self._confirmed_merge(entry)) != "merge":
+                return state
             gate = r["gate"]
             local = d["forge"] == "local"
             if not local:
@@ -541,6 +633,9 @@ class Landing:
             return "wait"
 
     def _adapter_result(self, local: bool) -> str | None:
+        if _held(self.result):
+            self.result.update(ok=False, refused=False)
+            return "wait"
         if self.result.get("refused"):
             return "refused"
         if local:
@@ -553,12 +648,20 @@ class Landing:
             if moved:
                 return self._stop(moved)
             if stale := self._stale(gate):
-                self.result.update(stale)
+                self.result.update(stale, ok=False)
+                if _held(self.result):
+                    return "wait"
                 return self._stop(stale["error"])
             proc = _run_gh_merge(gate, self.d["change_id"], self.d["method"], repo_host(entry))
         self.result.update(ok=False)
         if proc.returncode:
-            self.result.update(error=(proc.stderr or proc.stdout or f"gh merge exit {proc.returncode}").strip())
+            error = (proc.stderr or proc.stdout or "").strip()
+            method = self.d["method"]
+            subject = {"squash": "Squash merges", "merge": "Merge commits", "rebase": "Rebase merges"}[method]
+            denial = f"{subject} are not allowed on this repository"
+            if error.removeprefix("GraphQL: ").removesuffix(" (mergePullRequest)").removesuffix(".") == denial:
+                return self._stop(f"{denial}. Choose another merge method and try again.")
+            self.result.update(error="The forge did not confirm the merge. Factonio will check again.")
             return "wait"
         self.sent = True
         return None
@@ -576,18 +679,39 @@ class Landing:
 
     @staticmethod
     def recheck(d: Row) -> None:
-        entry = _current(d)
-        proposal = dict(d, consent={"merge_policy": "auto", "approval": "none"})
-        r = _check(proposal, dict(d["initial"]), entry, SpecialistClearance())
-        if not r["ok"] and not r["refused"]:
-            raise OSError("Cannot read the forge.")
-        if r.get("head_sha") != d["head"]:
-            raise ValueError("The source branch now points to a different commit. Review it before landing.")
-        if not r["ok"] or r.get("already_merged"):
-            raise ValueError("The change is no longer open and ready to land.")
-        if (_base(entry, r["gate"]) != d["base_sha"] or r["head_repository"] != d["source"]
-                or r["authorization"] != d["initial"]["authorization"] or resolve_merge_policy(repo=entry) != "ask"):
-            raise ValueError("The landing target, checks or policy changed. Review the change again.")
+        try:
+            entry = _current(d)
+            proposal = dict(d, consent={"merge_policy": "auto", "approval": "none"})
+            r = _check(proposal, dict(d["initial"]), entry, SpecialistClearance())
+            _check_question_target(d, r, entry)
+            if resolve_merge_policy(repo=entry) != "ask":
+                raise _Changed("The landing policy changed. Check the policy before landing.")
+            shown, now = (ledger.events.recorded(facts) for facts in (d["initial"]["authorization"], r.get("authorization") or {}))
+            if not r["ok"] or now != shown:  # a check can have a name that the record withholds
+                raise _Changed("The reviews or checks changed. Review the change again.")
+        except _Changed:
+            raise
+        except FORGE_ERRORS as exc:
+            raise StateUnknown("Cannot check the landing now. Try again later.", d["workstream"]) from exc
+
+
+def _check_question_target(d: Row, r: Row, entry: Row) -> None:
+    gate = r.get("gate") or {}
+    if r.get("check") == "plan":
+        raise _Changed("A newer plan was requested. Review it before landing.")
+    if _held(r) or not gate.get("ok") or gate.get("state") not in ("OPEN", "CLOSED", "MERGED"):
+        raise OSError("Cannot confirm the change state.")
+    if gate["state"] != "OPEN":
+        raise _Changed("The change has already landed." if gate["state"] == "MERGED" else "The change was closed without landing.")
+    if not is_full_sha(r.get("head_sha")) or not r.get("base_branch") or not r.get("head_branch"):
+        raise OSError("Cannot confirm the branches.")
+    if r["head_sha"] != d["head"]:
+        raise _Changed("The source branch now points to a different commit. Review it before landing.")
+    base = _base(entry, gate)
+    if (d["base_sha"] and not base) or (d["source"] and not r["head_repository"]) or gate.get("mergeable") == "UNKNOWN":
+        raise OSError("Cannot confirm the landing target.")
+    if base != d["base_sha"] or r["head_repository"] != d["source"] or r["base_branch"] != d["base"] or r["head_branch"] != d["branch"]:
+        raise _Changed("The landing target changed. Review the change again.")
 
 
 def _release_landed(res: Row, entry: Row, cid: Any, sha: str, gate: Row) -> None:

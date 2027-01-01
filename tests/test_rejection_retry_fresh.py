@@ -218,7 +218,7 @@ class TestRetirementFollowsTheUnitsBuilds(_PanelBoard):
         self.assertEqual(self.lanes(), ({key: ("needs_you", True, True)}, 1))
         self.card("t_30dd11d0", BUILD, "build", 1797713610, None)
         self.assertEqual(self.lanes(), ({key: ("handled", False, False)}, 0))
-        from factonio.entrypoints.agent_tools_verify_handoff import record_build
+        from tests._repo_fixtures import handoff_build as record_build
         self.status("t_30dd11d0", "running")
         record_build("t_30dd11d0", TARGET)
         self.status("t_30dd11d0", "done")
@@ -377,7 +377,7 @@ class TestFreshSpecialistRejection(_SpecialistBoard):
         item, count, _ = self.read()
         assert item is not None
         self.assertEqual((item["lane"], item["needs_you"], item["sign"]["enabled"], count), ("handled", False, False, 0))
-        from factonio.entrypoints.agent_tools_verify_handoff import record_build
+        from tests._repo_fixtures import handoff_build as record_build
         record_build(retry, {"repo": lg.REPO, "pr_number": 21, "head_sha": lg.SHA})
         self.status(retry, "done")
         self.assertEqual(self.read()[:2], (None, 0))

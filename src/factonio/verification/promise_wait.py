@@ -9,10 +9,9 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
+from ..config.config.settings import private_digest
 from .findings_ledger import (
     newest_round_has_evidence, review_reports, unfinished_verify_cards, unit_builds, unit_receipts,
 )
@@ -141,4 +140,4 @@ def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict
            [[r["card_id"], r["run_id"], r["lane"], r["verdict"], r["head_sha"]] for r in reports],
            [str(r["id"]) for r in unit_receipts(facts.receipts, facts.unit)],
            base_records, facts.retries_used, facts.max_retries, facts.spec]
-    return {"digest": hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest(), "reviewed": reviewed}
+    return {"digest": private_digest(raw), "reviewed": reviewed}

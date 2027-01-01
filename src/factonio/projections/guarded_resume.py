@@ -17,6 +17,7 @@ from dataclasses import dataclass, fields
 from typing import Any, Literal, Optional
 
 from ..foundation.vocabulary import WORKER_PROFILE
+from ..ledger.events import recorded
 from . import interventions as iv
 
 # Events that may follow the block without touching the wait. Every other kind, known or not, refuses.
@@ -78,7 +79,7 @@ class Grant:
 
 def terms_digest(request: iv.Request) -> str:
     """The binding of a saved answer to the exact terms of a validated request (`interventions.validate_request`)."""
-    return hashlib.sha256(json.dumps(request, sort_keys=True).encode("utf-8")).hexdigest()
+    return hashlib.sha256(json.dumps(recorded(dict(request)), sort_keys=True).encode("utf-8")).hexdigest()
 
 
 # --- the board -------------------------------------------------------------------------------------------------------

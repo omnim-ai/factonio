@@ -25,6 +25,7 @@ from ..foundation.validators import validate_idempotency_key
 from ..trail.store import board_claim
 from ..verification.decision_host import terms_digest
 from .change_looks import look
+from .common import digest_of
 from .pause_actions import require_archive_board
 
 DONE_ACTORS: tuple[str, ...] = ("cli", "human", "agent", "system")
@@ -145,7 +146,7 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
         return {**res, "error": str(exc)}
     res["workstream"] = clean
     who = {"agent": "orchestrator", "system": "system"}.get(actor, "owner")
-    request = terms_digest({"actor": who, "why": clean_why})
+    request = digest_of({"actor": who, "why": clean_why})
     row: dict[str, Any] = {"evidence": {}}
     try:
         path = real_board_path(resolve_kanban_db_path(board))

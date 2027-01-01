@@ -87,14 +87,18 @@ def _snapshot(path: Path, *, backup_file: bool = False) -> Iterator[sqlite3.Conn
 
 
 def _initialize(path: Path) -> None:
-    # SQLite copies the database permissions to its WAL and shared memory files.
-    path.touch(mode=0o600, exist_ok=False)
-    with closing(_connect(path)) as db, db:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("BEGIN IMMEDIATE")
-        for statement in _SCHEMA:
-            db.execute(statement)
-        db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+    # Publish only a closed database, including its schema. link never replaces an existing ledger.
+    with TemporaryDirectory(dir=path.parent) as folder:
+        draft = Path(folder) / path.name
+        draft.touch(mode=0o600, exist_ok=False)
+        with closing(_connect(draft)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for statement in _SCHEMA:
+                db.execute(statement)
+            db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            db.commit()
+            db.execute("PRAGMA journal_mode=WAL")
+        os.link(draft, path)
 
 
 @contextmanager

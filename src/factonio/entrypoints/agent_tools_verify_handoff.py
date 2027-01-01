@@ -129,9 +129,11 @@ def record_build(card_id: str, metadata: Any) -> None:
     from ..ledger.builds import builds, report
     from ..verification.review_correction import correction_failures, correction_handoff_message
 
-    row = read_task_row(resolve_kanban_db_path(), card_id, f"status, {WORKSTREAM_SELECT}")
+    row = read_task_row(resolve_kanban_db_path(), card_id, f"status, current_run_id, {WORKSTREAM_SELECT}")
     if not row or not row["workstream"]:
         raise ValueError("Cannot identify the Build's Workstream.")
+    if row["status"] not in INACTIVE_CARD_STATUSES:
+        assigned_run(row, "Build")
     meta = metadata if isinstance(metadata, dict) else {}
 
     def write(events: list[ledger.Event]) -> list[ledger.New]:

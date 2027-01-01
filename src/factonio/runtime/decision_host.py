@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import re
 import sqlite3
 import sys
 from dataclasses import dataclass
@@ -31,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import ancestor_environs, in_worker_context
-from ..foundation.validators import validate_idempotency_key
+from ..foundation.validators import valid_session, validate_idempotency_key
 from ..summaries import get_plugin_host, inject_session_notice
 from ..trail import decision_host as store
 from ..trail import scrub_public
@@ -72,7 +71,6 @@ PROBE_EFFECTS = {False: "Records your choice on the Decision Trail. No session i
                  True: ("Records your choice on the Decision Trail, then makes one attempt to queue a fixed notice for "
                         "the session named when the probe was opened (delivery is not guaranteed and is never "
                         "retried). Nothing else changes.")}
-_SESSION_KEY_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,255}\Z")
 class DecisionRefused(Exception):
     """A refused decision-host request: nothing was written. ``status`` follows the public error contract."""
 
@@ -171,12 +169,6 @@ _UNCHECKED = ("The Decision Trail is unavailable, so this choice could not be ch
               "submission of it may already be recorded. Check the probe's status before choosing again.")
 _UNRESERVED = ("The Decision Trail is unavailable, so this attempt could not be checked or reserved now; an earlier "
                "request may already have reserved it.")
-
-
-def valid_session(driver_session: Optional[str]) -> bool:
-    """A well-formed key the Trail stores verbatim (a key its public scrub would rewrite could never be notified)."""
-    return driver_session is None or (bool(_SESSION_KEY_RE.fullmatch(driver_session))
-                                      and scrub_public(driver_session) == driver_session)
 
 
 def _probe_evidence(driver_session: Optional[str], expires: str) -> dict[str, Any]:

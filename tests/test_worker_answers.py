@@ -102,6 +102,8 @@ class TestCore(_Boards):
         stream = self._item(card)["workstream"]
         facts = shell.worker_facts(stream, card)
         self.assertIsNotNone(facts)
+        from tests._repo_fixtures import seed_mode
+        seed_mode("another-stream", "feature", "t_other")
         self.assertIsNone(shell.worker_facts("another-stream", card))
         with shell.open_board_ro() as conn:
             event = shell.intervention_reads.current_block(conn, card)

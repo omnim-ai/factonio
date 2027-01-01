@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from pathlib import Path
 from typing import Any, Mapping
 
 from ..config.config import PLAN_APPROVAL_INVALID, contract_version_path, get_root_hermes_home_path, stored_plan_approval
-from ..foundation.run_files import DOCUMENT_MAX_BYTES, document_text, read_private
+from ..foundation.run_files import DOCUMENT_MAX_BYTES, SEAL_BYTES, document_text, read_private, unseal
 from ..ledger import Event
-from ..ledger.plans import governing_plan
+from ..ledger.plans import governing_plan, pending_start
 from ..verification.definition import Definition, decode_definition
 from ..verification.plan_review import (
     ACCEPTANCE_NAME, DEFINE, SPEC_NAME, SYNTHESIS, Checkpoint, Document, NotReady, OwnerChoice, Plan,
@@ -32,11 +33,10 @@ def plan_excerpt(plan: Plan) -> str:
 def recorded_document(stream: str, name: str, digest: str) -> Document:
     if not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("Invalid plan fingerprint.")
-    raw = read_private(get_root_hermes_home_path(), contract_version_path(stream, digest), DOCUMENT_MAX_BYTES)
-    doc = Document(name, document_text(raw))
-    if doc.sha256 != digest:
+    raw = read_private(get_root_hermes_home_path(), contract_version_path(stream, digest), DOCUMENT_MAX_BYTES + SEAL_BYTES)
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("The recorded document is damaged.")
-    return doc
+    return Document(name, document_text(unseal(raw)), digest)
 
 
 def recorded_definition(event: Event) -> Definition:
@@ -44,19 +44,25 @@ def recorded_definition(event: Event) -> Definition:
     return decode_definition((doc.text or "").encode())
 
 
-def observe_plan(repo: Mapping[str, Any], workstream: str, events: list[Event]) -> Plan:
-    record = governing_plan(events)
-    if not record.origin or record.origin.data["repo"] != repo["slug"] or not record.request:
-        raise PlanNotFound("That Repository has no such Workstream.")
-    target = Target(record.origin.data["board"], str(repo["repo"]), workstream)
+def _checkpoint(repo: Mapping[str, Any], choices: tuple[OwnerChoice, ...]) -> Checkpoint:
     setting = stored_plan_approval(repo)
     if setting.policy == PLAN_APPROVAL_INVALID:
         raise PlanUnavailable("The Repository's stored plan approval setting is invalid, so Design and Build wait. The "
                               f"owner sets it with `{policy_command(str(repo['repo']))} --set ask` or `--set auto`.")
+    return Checkpoint(setting.policy, setting.period, choices)
+
+
+def observe_plan(repo: Mapping[str, Any], workstream: str, events: list[Event]) -> Plan:
+    if pending_start(events):
+        raise PlanUnavailable("A new start is not confirmed yet. Try again after the next board check.")
+    record = governing_plan(events)
+    if not record.origin or record.origin.data["repo"] != repo["slug"] or not record.request:
+        raise PlanNotFound("That Repository has no such Workstream.")
+    target = Target(record.origin.data["board"], str(repo["repo"]), workstream)
     choices = tuple(OwnerChoice(end.id, end.data["option"], asked.data["facts"]["version"],
                                 asked.data["facts"]["period"], end.data["note"])
                     for asked, end in record.decisions if asked.data["repo"] == repo["slug"])
-    checkpoint = Checkpoint(setting.policy, setting.period, choices)
+    checkpoint = _checkpoint(repo, choices)
     kind = record.request.data.get("kind")
     subject = record.submission or record.returned
     if not subject:
@@ -71,16 +77,19 @@ def observe_plan(repo: Mapping[str, Any], workstream: str, events: list[Event]) 
         elif kind == "plan":
             revision = Revision(record.card_id or "", str(record.request.cause))
             reason = (f"Define Card {record.card_id} revises this plan as the owner requested (decision "
-                      f"{record.request.cause}) and has not completed." if record.card_id else
+                      f"{record.request.cause}) and has not completed. Wait for the revision. If the Card was deleted, "
+                      "check the Inbox after the next board check." if record.card_id else
                       "The owner requested changes. No Define Card delivers the request yet. Factonio will try again.")
         else:
             reason = (f"The newest Define Card {record.card_id} has not completed. Finish it, or ask the Workstream's "
                       "driving session for a new Define result, then check the status again.")
+            reason += " If the amendment Card was deleted, check the Inbox after the next board check." if kind == "amendment" else ""
         return Plan(target, NotReady(reason, revision), checkpoint=checkpoint, direct=record.direct,
                     request=record.origin.data["request"])
     data = subject.data
-    if record.returned and not any(c.row_id == record.request.cause and c.choice == "change_plan" and
-                                   c.version == data["version"] for c in choices):
+    if record.returned and not (kind == "amendment" and record.request.data.get("version") == data["version"] or
+                                kind == "plan" and any(c.row_id == record.request.cause and c.choice == "change_plan" and
+                                                       c.version == data["version"] for c in choices)):
         raise PlanUnavailable("The change request does not match the recorded plan.")
     producer = Producer(data["card_id"], data["run_id"], SYNTHESIS if kind == "define_arena" else DEFINE)
     docs = tuple(recorded_document(workstream, name, data["documents"][name]) for name in (SPEC_NAME, ACCEPTANCE_NAME))
@@ -93,7 +102,7 @@ def observe_plan(repo: Mapping[str, Any], workstream: str, events: list[Event]) 
     text = recorded_document(workstream, "definition.json", data["documents"]["definition.json"]).text or ""
     definition = decode_definition(text.encode())
     return Plan(target, producer, docs, _places(repo), checkpoint, data["version"], record.adoption is not None, data["has_ui"],
-                definition_text=text, units=tuple(u.id for u in definition.units), promise=promise_text(definition),
+                definition_text=text, units=tuple(u.id for u in definition.units), promise=promise_text(definition), lost_revision=record.lost_revision,
                 promise_digest=promise_digest(definition), acceptance_for=lambda unit: unit_acceptance_view(definition, unit))
 
 

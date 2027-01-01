@@ -993,14 +993,13 @@ class TestReplacedFindings(FindingRetryCase):
             self.assertNotIn("old finding", body)
 
     def test_the_round_records_what_a_later_replacement_must_prove(self):
-        import hashlib
-
         from factonio.config.config import spec_file_path
+        from factonio.config.config.settings import private_digest
 
         with self.factory(reviewers=REVIEWERS):
             self.verify(self.build())
             pins = rounds()[-1]["evidence"]["review_pins"]
-            digest = hashlib.sha256(spec_file_path(WS).read_bytes()).hexdigest()
+            digest = private_digest(spec_file_path(WS).read_bytes())
         self.assertEqual((pins["schema_version"], pins["inputs"]), (1, {"specification": digest}))
         self.assertRegex(pins["base_commit"], r"\A[0-9a-f]{40}\Z")
 

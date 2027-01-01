@@ -10,6 +10,7 @@ from ..foundation.run_files import scan_scenarios
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event
+from ..ledger.events import recorded
 from ..ledger.questions import Conflict, NoteNeeded
 from ..projections.plan_source import plan_excerpt
 from ..verification.define_outputs import references_scenarios
@@ -18,7 +19,7 @@ from ..verification.plan_review import (
     Producer, build_refusal, feedback_failure, plan_state, review_command,
 )
 from .plan_design import current_design
-from .common import facade
+from .common import facade, require_active_board
 
 
 def review_stamp(stream: str) -> tuple[Any, ...]:
@@ -54,6 +55,13 @@ def check_note(stream: str, note: str, *, exact: bool) -> None:
 
 
 def plan_terms(f: dict[str, Any]) -> dict[str, Any]:
+    if f.get("lost_revision"):
+        return {"question": "What should Define change in this plan?",
+                "why": "The Define Card was deleted before it handed over a revision. Give Define a new note to continue."
+                       + (f"\nPrevious note: {f['note']}" if f["note"] else "") + f"\n\n{f['excerpt']}",
+                "blocks": "New Design and Build work", "recommended": REQUEST_CHANGES,
+                "options": [{"id": REQUEST_CHANGES, "label": "Request changes", "needs_note": True,
+                             "consequence": "Start a new Define Card with your new note instead of the deleted Card."}]}
     options: list[dict[str, Any]] = [{"id": APPROVE, "label": "Approve plan", "consequence": CHOICE_EFFECTS[APPROVE]}]
     if not f["held"]:
         options.append({"id": HOLD, "label": "Hold", "consequence": CHOICE_EFFECTS[HOLD], "still_waits": True})
@@ -140,7 +148,9 @@ def _can_revise(plan: Any) -> bool:
 
 def review_facts(stream: str, kind: str, repository: str, unit: str | None) -> dict[str, Any] | None:
 
+    from .. import ledger
     try:
+        require_active_board(stream, ledger.read(stream))
         repo = facade().get_repo(repository)
         if not repo:
             raise StateUnknown("Cannot read the Card's Repository.", stream)
@@ -150,16 +160,22 @@ def review_facts(stream: str, kind: str, repository: str, unit: str | None) -> d
             identity = current_design(stream, slug)
             if identity and identity["version"] != facade().current_plan(repository, stream).version:
                 return None
-            return dict(base, **identity) if identity else None
+            return recorded(dict(base, **identity)) if identity else None
+        plan = facade().current_plan(repository, stream)
+        if plan.lost_revision and isinstance(plan.result, Producer):
+            from ..verification.plan_review import requested_changes
+            previous = requested_changes(plan)
+            return recorded(dict(base, version=plan.version, period=plan.checkpoint.period, lost_revision=plan.lost_revision,
+                                 card_id=plan.result.card_id, run_id=plan.result.run_id, excerpt=plan_excerpt(plan) or "",
+                                 note=previous.why if previous else ""))
         if live_plan_approval(slug).policy != ASK:
             return None
-        plan = facade().current_plan(repository, stream)
         state = plan_state(plan)
         if not isinstance(plan.result, Producer) or not plan.checkpoint.period or state not in (AWAITING, HELD):
             return None
-        return dict(base, version=plan.version, period=plan.checkpoint.period, held=state == HELD, revise=_can_revise(plan),
+        return recorded(dict(base, version=plan.version, period=plan.checkpoint.period, held=state == HELD, revise=_can_revise(plan),
                     documents={doc.name: doc.sha256 for doc in plan.documents},
-                    card_id=plan.result.card_id, run_id=plan.result.run_id, excerpt=plan_excerpt(plan) or "")
+                    card_id=plan.result.card_id, run_id=plan.result.run_id, excerpt=plan_excerpt(plan) or ""))
     except (PlanUnavailable, ValueError, OSError) as exc:
         raise StateUnknown("Cannot check the plan or Design. Try again.", stream) from exc
     except PlanRefused:

@@ -250,7 +250,7 @@ def specialist_review(repo_spec: str, target: Row, *, live_head: Any, target_bas
     except (ledger.LedgerUnavailable, ValueError, OSError, TypeError, KeyError) as exc:
         if raise_unavailable:
             raise SpecialistStoreUnavailableError(str(exc)) from exc
-        return _empty(f"Specialist review evidence is unusable: {exc}")
+        return dict(_empty(f"Specialist review evidence is unusable: {exc}"), unreadable=not isinstance(exc, ValueError))
 
 
 def _landed_rounds(saved: Row, rounds: list[Round]) -> list[Round]:

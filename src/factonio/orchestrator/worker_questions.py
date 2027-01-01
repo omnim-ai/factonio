@@ -9,12 +9,13 @@ from typing import Any
 from ..foundation.store_kanban import WORKSTREAM_SELECT, board_id, board_mark, continues_from, open_board_ro, read_snapshot
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event
+from ..ledger.events import recorded
 from ..ledger.questions import questions
 from ..projections import intervention_reads, interventions
 from ..projections.guarded_resume import SavedWait, terms_digest
 from ..trail.store import query_trail_ro, resolve_db_path
 from . import guarded_resume as guard
-from .common import facade
+from .common import facade, require_active_board
 
 
 def worker_terms(f: dict[str, Any]) -> dict[str, Any]:
@@ -27,6 +28,8 @@ def worker_terms(f: dict[str, Any]) -> dict[str, Any]:
 
 
 def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | None = None) -> dict[str, Any] | None:
+    from .. import ledger
+    require_active_board(stream, ledger.read(stream), conn)
     task = conn.execute(f"SELECT status, {WORKSTREAM_SELECT} FROM tasks WHERE id=?", (card,)).fetchone()
     if not task or task[0] != "blocked" or task[1] != stream:
         return None
@@ -48,10 +51,10 @@ def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | No
         return None
     if mark is not None and not continues_from(conn, mark):
         return None
-    return dict(card_id=card, run_id=event["run_id"], block=event["id"], request_id=row["id"], key=brief["request_key"],
+    return recorded(dict(card_id=card, run_id=event["run_id"], block=event["id"], request_id=row["id"], key=brief["request_key"],
                 board=board_id(), board_mark=mark if mark is not None else board_mark(conn),
                 slug=repo["slug"], repository=repo["repo"], unit=unit, terms=terms_digest(request),
-                **{k: brief[k] for k in ("headline", "why", "options", "recommendation")})
+                **{k: brief[k] for k in ("headline", "why", "options", "recommendation")}))
 
 
 def _worker_scope(stream: str, card: str) -> tuple[str | None, str | None]:

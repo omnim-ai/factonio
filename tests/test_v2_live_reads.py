@@ -18,6 +18,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests import test_v2_owner_gates as gates
+from tests._repo_fixtures import seed_mode
 from tests._env import isolated_hermes_home
 from tests.test_plan_review import WS, _owner
 from tests.test_summary_api_enrichment import OTHER, WORKSTREAM, _seed_cards
@@ -269,8 +270,8 @@ class TestOverlappingReads(unittest.TestCase):
         _, client = _client()
         route = f"{API}/v2/workstreams/{OTHER}"
         stores = {path.name: path for path in (home / "kanban.db", trail.trail_db_path())}
-        if reader == "plan":
-            ledger.append(OTHER, lambda _: [ledger.New("note.recorded", "owner", {"text": "Other work"})])
+        if reader in ("plan", "promise"):
+            seed_mode(OTHER, "feature", "t_other")
             stores["ledger.db"] = ledger.ledger_path()
         files, fetch, data = _files(home), metrics.thread_cards, [path.read_bytes() for path in stores.values()]
         self.assertEqual([f for f in files if f.endswith(("-wal", "-shm"))], [])

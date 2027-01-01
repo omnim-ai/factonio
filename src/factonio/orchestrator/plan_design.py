@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any, Mapping, Optional
 from .. import ledger
 from ..arena.arena.manifests import runs_root
 from ..config.config import design_dir_path, live_plan_approval, resolve_design_provider
+from ..config.config.settings import private_digest
 from ..foundation.confined_fs import observed_absent, read_confined
 from ..foundation.run_files import DOCUMENT_MAX_BYTES
 from ..foundation.store_kanban import WORKSTREAM_SELECT, query_workstream_cards, read_task_row, resolve_kanban_db_path
@@ -64,7 +64,7 @@ def _files(stream: str, design: DesignFacts) -> dict[str, Any]:
                                       f"than {limit >> 20} MB. Make it smaller, then hand over the Design again.")
                 if path == directory / "DESIGN.md" and not data.strip():
                     raise PlanRefused("Write a nonblank DESIGN.md before handing over the Design.")
-                files[str(path.relative_to(directory))] = hashlib.sha256(data).hexdigest()
+                files[str(path.relative_to(directory))] = private_digest(data)
     except OSError as exc:
         if not observed_absent(exc):
             raise PlanUnavailable("The Design files could not be read.") from exc

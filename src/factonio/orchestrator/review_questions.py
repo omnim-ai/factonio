@@ -16,7 +16,7 @@ from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
 from ..ledger.events import Cause, stored_text
-from ..ledger.questions import Conflict, Question, bound_terms, questions
+from ..ledger.questions import Conflict, Question, questions
 from ..ledger.reviews import KIND
 from ..ledger.store import review_versions
 from ..projections.covered_failures import finding_texts
@@ -29,10 +29,9 @@ from ..ledger.builds import builds as build_records
 from ..ledger.landings import landing_rows
 from ..ledger.publications import publication_rows
 from ..verification.review_record import Round, reviews as recorded_reviews
-from ..verification.decision_host import terms_digest
 from ..verification.rounds import SubjectClaim
 from ..verification.specialist_rerun import parse_request, rerun_availability
-from .common import facade
+from .common import OtherBoard, facade, pinned, require_active_board
 from .retry_limit import load_unit_retry_context
 
 Row = dict[str, Any]
@@ -71,8 +70,7 @@ def terms(f: Row) -> Row:
 
 
 def _data(f: Row, session: str) -> Row:
-    data = {**terms(f), "kind": KIND, "repo": f["slug"], "session": session, "facts": f}
-    return {**data, "digest": terms_digest(bound_terms(data))}
+    return pinned({**terms(f), "kind": KIND, "repo": f["slug"], "session": session, "facts": f})
 
 
 def lock(review: bool) -> ContextManager[Any]:
@@ -244,7 +242,7 @@ def _current(stream: str, *, local: bool, retired: dict[tuple[str, str], str]) -
                               and (e.data["repository"], e.data["unit"]) == (repository, unit)), successor)
             if successor:
                 retired[row["id"], review["scope"]] = successor
-            found.append(review)
+            found.append(ledger.events.recorded(review))
     pending = {t["id"] for t in tasks if t["status"] in ("todo", "ready", "running")}
     return [f for f in found if retired.get((f["round"], f["scope"])) in pending | {None}]
 
@@ -281,6 +279,7 @@ def check_local(q: Question) -> None:
     f = q.asked.data["facts"]
     if isinstance(f["change_id"], int):
         return
+    require_active_board(q.asked.stream, ledger.read(q.asked.stream))
     try:
         repo = facade().get_repo(f["slug"])
         if repo and not _live(f, repo, local=True):
@@ -291,8 +290,9 @@ def check_local(q: Question) -> None:
 
 def authorize(q: Question, choice: dict[str, str], events: list[Event]) -> Row:
     stream, data = q.asked.stream, q.asked.data
+    require_active_board(stream, events)
     f = data["facts"]
-    if terms(f) != q.terms() or not any(_same(f, live) for live in _read(stream, local=False)):
+    if ledger.events.recorded(terms(f)) != q.terms() or not any(_same(f, live) for live in _read(stream, local=False)):
         ledger.append(stream, lambda current: [_withdraw(q)] if events == current else [])
         raise Conflict(_MOVED)
     if choice["id"].startswith("retry_"):
@@ -305,6 +305,7 @@ def sync(stream: str, finished: Callable[[str], bool]) -> None:
     from .driver import starting_session
 
     history = ledger.read(stream)
+    require_active_board(stream, history)
     retired: dict[tuple[str, str], str] = {}
     current = [] if finished(stream) else _read(stream, local=True, retired=retired)
     asked = [q for q in questions(history).values() if q.asked.data["kind"] == KIND]
@@ -346,6 +347,8 @@ def missed(conn: sqlite3.Connection, finished: Callable[[str], bool]) -> None:
         try:
             sync(stream, finished)
             _checked[stream] = cards, token
+        except OtherBoard:
+            continue
         except StateUnknown as exc:
             logging.getLogger(__name__).warning("Cannot check reviews for %s yet: %s", stream, exc)
 

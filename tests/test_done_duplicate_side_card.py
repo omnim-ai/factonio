@@ -75,8 +75,8 @@ def _spawned(workstream: str, **kw: Any) -> tuple[str, str]:
 
 def _record_done(card_id: str, **meta: Any) -> None:
     """Complete ``card_id`` with the whole duplicate record."""
-    from factonio.entrypoints.agent_tools_verify_handoff import record_build
-    record_build(card_id, {**RECORD, **meta})
+    from tests._repo_fixtures import handoff_build
+    handoff_build(card_id, {**RECORD, **meta})
     with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
         conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (card_id,))
         conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) VALUES "

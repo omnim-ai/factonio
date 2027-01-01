@@ -13,7 +13,7 @@ from tests._repeat_fixtures import BLOCKER
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run
 from tests.test_orchestrator_unit_guards import _call_tool, _tools
 from tests.test_retry_limit import _cards, _db, _rows
-from factonio.entrypoints.agent_tools_verify_handoff import record_build
+from tests._repo_fixtures import handoff_build as record_build
 from factonio.verification.retry_assessment import ledger_open_code_ids
 
 
@@ -122,6 +122,7 @@ class TestCorrectionSourceRun(unittest.TestCase):
                 with contextlib.closing(_db()) as conn, conn:
                     for cid, at, record in ((lanes[rerun], 111, rejected), (repair, 113, fixed)):
                         if cid == repair:
+                            conn.commit()  # the rerun precedes the repair worker's claim
                             record_build(cid, json.loads(record["metadata"]))
                             conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (repair,))
                         conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, "

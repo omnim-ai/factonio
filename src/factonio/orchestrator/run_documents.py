@@ -22,15 +22,16 @@ from ..projections.plan_source import observe_plan, recorded_document
 from ..verification.define_outputs import AmendmentRevision, Gap, Version, UNREADABLE, UNFINISHED
 from ..verification.plan_review import Plan, PlanRefused
 from ..config.config import contract_version_path, get_root_hermes_home_path
+from ..config.config.settings import private_digest
 from ..foundation.confined_fs import open_parent
 from ..foundation.host_bindings import CardFence
-from ..foundation.run_files import intact_version
+from ..foundation.run_files import intact_version, seal
 from ..foundation.store_kanban import board_id as board_id
 from ..foundation.validators import validate_workstream_slug
 from ..harness.checked_directory import open_checked_dir, publish_new_file
 from ..verification.use_cases import ACCEPTANCE_DOCUMENT
 
-REQUEST_RECORD = "<!-- factonio direct-build request sha256:{} -->"
+REQUEST_RECORD = "<!-- factonio direct-build request {} -->"
 
 DIGEST_MAX_BYTES = 1 << 26  # per file; a larger review input has no digest, so nothing can prove it unchanged
 DIGEST_MAX_FILES = 1000
@@ -80,10 +81,9 @@ def _starts_with(path: Path, prefix: bytes) -> bool:
 
 
 def request_record(request: str) -> str:
-    """The first line of a direct Build Specification: the digest of the owner's original (stripped) request, which
+    """The first line of a direct Build Specification: the private digest of the owner's original (stripped) request, which
     identifies a retried start without reading the request back from document text."""
-    digest = hashlib.sha256(request.strip().encode("utf-8")).hexdigest()
-    return REQUEST_RECORD.format(digest)
+    return REQUEST_RECORD.format(private_digest(request.strip().encode("utf-8")))
 
 
 def render_direct_spec(request: str, *, title: str, mode: str, workstream: str) -> str:
@@ -171,8 +171,9 @@ def publish_private(path: Path, data: bytes) -> None:
 
 
 def store_contract(workstream: str, data: bytes) -> tuple[str, Path]:
-    """``(SHA-256, private file)`` of the content-addressed version holding ``data``, stored once; `OSError` unless it is
-    that exact version."""
+    """``(SHA-256, private file)`` of the content-addressed version holding ``data`` and its last line (`run_files.seal`), stored
+    once; `OSError` unless it is that exact version."""
+    data = seal(data, private_digest(data))
     home, digest = get_root_hermes_home_path(), hashlib.sha256(data).hexdigest()
     path = contract_version_path(workstream, digest)
     if not intact_version(home, path):
@@ -319,20 +320,20 @@ def require_specification(path: Path) -> None:
                          f"{reason}. {action}, then run Verify again.")
 
 
-def input_sha256(raw: Optional[bytes]) -> Optional[str]:
-    """The digest of one review input read up to one byte past `DIGEST_MAX_BYTES`; ``None``: it proves nothing."""
-    return None if raw is None or len(raw) > DIGEST_MAX_BYTES else hashlib.sha256(raw).hexdigest()
+def input_digest(raw: Optional[bytes]) -> Optional[str]:
+    """The private digest of one review input read up to one byte past `DIGEST_MAX_BYTES`; ``None``: it proves nothing."""
+    return None if raw is None or len(raw) > DIGEST_MAX_BYTES else private_digest(raw)
 
 
-def _file_sha256(path: Path) -> Optional[str]:
-    return input_sha256(_read_regular_prefix(path, DIGEST_MAX_BYTES + 1))
+def _file_digest(path: Path) -> Optional[str]:
+    return input_digest(_read_regular_prefix(path, DIGEST_MAX_BYTES + 1))
 
 
 def _raise(error: OSError) -> None:
     raise error
 
 
-def _tree_sha256(root: Path) -> Optional[str]:
+def _tree_digest(root: Path) -> Optional[str]:
     """The digest of every file name and content under ``root``; ``None`` when any entry cannot be read whole as a
     regular file (a symbolic link included)."""
     try:
@@ -342,15 +343,14 @@ def _tree_sha256(root: Path) -> Optional[str]:
         return None
     if root.is_symlink() or not found or len(found) > DIGEST_MAX_FILES:
         return None
-    listed = {os.fsencode(p.relative_to(root)).hex(): _file_sha256(p) for p in found}
-    return None if None in listed.values() else \
-        hashlib.sha256("\n".join(f"{k} {v}" for k, v in sorted(listed.items())).encode("ascii")).hexdigest()
+    listed = {os.fsencode(p.relative_to(root)).hex(): _file_digest(p) for p in found}
+    return None if None in listed.values() else private_digest(listed)
 
 
 def review_input_digests(ctx: Mapping[str, Any]) -> dict[str, Optional[str]]:
-    """The SHA-256 of the Specification and, when the round links one, the approved Design directory its Code Check and
+    """The private digest of the Specification and, when the round links one, the approved Design directory its Code Check and
     specialist Cards name (never a path): what proves later that a reviewer would read the same inputs. ``None``: that
     input could not be read whole, so it proves nothing."""
     design = ctx["common"]["design_dir"]
-    return {"specification": _file_sha256(Path(ctx["common"]["spec_path"])),
-            **({} if design is None else {"design": _tree_sha256(Path(design))})}
+    return {"specification": _file_digest(Path(ctx["common"]["spec_path"])),
+            **({} if design is None else {"design": _tree_digest(Path(design))})}

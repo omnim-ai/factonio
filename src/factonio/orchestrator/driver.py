@@ -7,6 +7,7 @@ from typing import Any, Mapping, Sequence
 from ..foundation.kanban_subscribe import subscription_reads
 from ..foundation.store_kanban import open_board, open_kanban_ro, resolve_kanban_db_path, subscribe_driver
 from ..foundation.store_kanban import resolve_board
+from ..foundation.validators import valid_session
 
 
 def wake_session_key(session_id: Any, subs: Sequence[Any], profile: str | None) -> str | None:
@@ -48,11 +49,13 @@ def _starter(workstream: str) -> tuple[str, Path | None] | None:
 
 
 def starting_session(workstream: str) -> str | None:
+    """Who hears the owner's answer. Nobody when its key cannot receive one: the owner is asked all the same."""
     from .. import ledger
     from ..ledger.plans import governing_plan
 
     origin = governing_plan(ledger.read(workstream)).origin
-    return origin.data.get("session") if origin else None
+    session = origin.data.get("session") if origin else None
+    return session if valid_session(session) else None
 
 
 def handoff_candidates() -> list[Any]:

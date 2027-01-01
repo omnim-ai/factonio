@@ -249,7 +249,8 @@ def _change(args: Any, as_json: bool, display: TextIO) -> None:
         plan = current_plan(args.repo, stream)
         effect = plan_change_effect(plan, finished)
         if not effect or not plan.version:
-            emit_error_and_exit("There is no plan in force to change. Check `hermes factonio plan status`.", as_json)
+            from ..verification.plan_review import build_refusal
+            emit_error_and_exit(build_refusal(plan) or "This plan cannot be changed here. Check `hermes factonio plan status`.", as_json)
         check_plan_note(stream, note)
         _show(render_review(plan, "Change plan"), display, as_json)
         fields = (stream, "", "change_plan", note, plan.version)

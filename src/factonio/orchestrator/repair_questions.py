@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import sqlite3
 import subprocess
 from collections.abc import Callable, Iterator
@@ -14,6 +12,7 @@ from typing import Any
 from ..config.config import (
     PLUGIN_ID, load_settings, plan_approval_lock, repos_store_lock, settings_lock, run_data_dir,
 )
+from ..config.config.settings import private_digest
 from ..verification.definition import Definition
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, board_id, board_mark, board_txn, check_card_creation, continues_from, host_add_comment, open_board, open_board_ro,
@@ -21,20 +20,19 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, LedgerUnavailable
-from ..ledger.events import stored_text
+from ..ledger.events import recorded
 from ..ledger.questions import Question, questions
 from ..metrics.card_scope import read_retry_records
 from ..projections.intervention_reads import current_block
 from ..repos.delivery_target import live_repair_head
 from ..repos.publish_remote import git_read
 from ..verification import retry_assessment as rules
-from ..verification.decision_host import terms_digest
 from ..verification.merge_only import repair_cards
 from ..verification.promise_wait import RetryFacts, awaits_reply, retry_terms
 from ..verification.review_correction import ReviewTarget, RetryRoute, stack_parent_on
 from .lost_starts import lost_starts
 from .build import spawn_build_locked
-from .common import facade
+from .common import facade, pinned, require_active_board
 from .finding_retry import base_records, finding_facts
 from .guards import AutomaticStart, PRIVATE_PROMISE, public_promise, StoreUnreadable, mechanical_receipts, resolved_mode
 from .plan_checkpoint import PlanApprovalRequired
@@ -43,10 +41,6 @@ from .retry_limit import spawn_amendment_locked, unit_retry_entry
 
 class Changed(ValueError):
     """The evidence was read successfully, and is no longer the evidence shown."""
-
-
-def _digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def _delivery(repo: dict[str, Any], target: ReviewTarget) -> ReviewTarget:
@@ -108,9 +102,9 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
     return {"unit": unit, "card_id": card_id, "run_id": run, "review": proof["digest"], "mode": mode,
             "round": review["round"], "retries_used": checked.retries_used, "max_retries": limit,
             "build": build["id"], "route": route._asdict(), "target": live._asdict(), "reviewed": review["reviewed_head_sha"],
-            "why": stored_text(meta["why"], "worker"), "recommendation": stored_text(meta["recommendation"], "worker"),
+            "why": meta["why"], "recommendation": meta["recommendation"],
             "recommended": meta["outcome"], "listed": not rules.retry_choice_failures(meta, ids, "complete_fix"),
-            "assessment": card["report_id"], "lost": lost, "context": _digest([build["report_id"], facts.ledger, facts.rounds])}
+            "assessment": card["report_id"], "lost": lost, "context": private_digest([build["report_id"], facts.ledger, facts.rounds])}
 
 
 def _promise(unit: str | None, tasks: list[dict[str, Any]], runs: dict[str, Any],
@@ -125,7 +119,7 @@ def _promise(unit: str | None, tasks: list[dict[str, Any]], runs: dict[str, Any]
     original, shown = public_promise(before), public_promise(after)
     if not original or not shown:
         raise Changed(PRIVATE_PROMISE)
-    return {"unit": unit, "card_id": card_id, "block": block["id"], "wait": _digest(block),
+    return {"unit": unit, "card_id": card_id, "block": block["id"], "wait": private_digest(block),
             "run_id": rules.newest_run_id(runs.get(card_id)), "original": digest,
             "proposed": proposed, "before": original, "promise": shown}
 
@@ -140,20 +134,21 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
                known_head: str | None = None, mark: list[Any] | None = None) -> dict[str, Any]:
     """The same read at handoff, before accepting an answer and inside the Card's commit fence."""
     try:
+        from .. import ledger
+        events = ledger.read(stream)
         db = resolve_kanban_db_path(None)
         with open_board_ro() as conn, read_snapshot(conn):
+            require_active_board(stream, events, conn)
             board = _checked_mark(conn, mark)
             status, groups, runs = query_workstreams_cards(db, workstreams=[stream], conn=conn, include_card_fields=True)
             if status != "ok":
                 raise StoreUnreadable("Cannot read the board.")
             tasks = groups.get(stream, [])
             block = current_block(conn, card_id) if kind == "promise_change" else None
-        from .. import ledger
         from ..ledger.observations import assessment_inputs
         from ..ledger.plans import governing_plan
         from ..projections.plan_source import recorded_definition, recorded_document
         from .define_guardrails import read_definition
-        events = ledger.read(stream)
         tasks = assessment_inputs(events, tasks)
         asking = next((t for t in tasks if t["id"] == card_id), {})
         record = governing_plan(events)
@@ -162,7 +157,7 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
         if not repo or repo["repo"] != stamped:
             raise Changed("The newest assessment is not finished." if not stamped and kind == "retry_limit" else
                           "The question no longer names one registered Repository.")
-        settings = _digest([repo, load_settings(use_root=True)])
+        settings = private_digest([repo, load_settings(use_root=True)])
         if kind == "promise_change":
             if (not record.request or record.card_id != card_id or record.submission or
                     record.request.data["reason"] not in rules.DIGEST_REASONS):
@@ -187,7 +182,7 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
             data = _assessment(repo, stream, unit, joined, runs, token, local, known_head, events)
             # Even an identical Specification can answer a different plan request.
             data["submission"] = record.submission.id if record.submission else None
-        return dict(data, slug=repo["slug"], repository=stamped, settings=settings, request=token, board=board_id(), board_mark=board)
+        return recorded(dict(data, slug=repo["slug"], repository=stamped, settings=settings, request=token, board=board_id(), board_mark=board))
     except Changed:
         raise
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, ImportError) as exc:
@@ -239,7 +234,7 @@ def refreshed(q: Question, *, local: bool = False) -> tuple[dict[str, Any] | Non
     if old == facts:
         return data, ""
     terms = (limit_terms if kind == "retry_limit" else promise_terms)(facts)
-    return dict(data, **terms, repo=facts["slug"], digest=terms_digest(terms), facts=facts), "The facts changed."
+    return pinned(dict(data, **terms, repo=facts["slug"], facts=facts)), "The facts changed."
 
 
 class Repair:
@@ -271,7 +266,9 @@ class Repair:
     def look(self) -> str:
         promise = self.request.data["kind"] == "promise_change"
         with open_board_ro() as conn:
-            if board_id() != self.facts["board"] or not continues_from(conn, self.facts["board_mark"]):
+            if board_id() != self.facts["board"]:
+                return "wait"
+            if not continues_from(conn, self.facts["board_mark"]):
                 self.result = {"error": "The board of this decision changed."}
                 return "refused"
             if promise:

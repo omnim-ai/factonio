@@ -41,12 +41,11 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import shlex
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
+from ..config.config.settings import private_digest
 from ..foundation.vocabulary import (
     AMENDMENT_REASONS as AMENDMENT_REASONS, ASSESS_PHASE, REJECT_VERDICTS, RETRY_OUTCOMES as OUTCOMES,
     contains_holdout_reference,
@@ -656,7 +655,7 @@ def promise_digest(definition: Definition) -> str:
     """Ordering, names and the method of checking a promise are not its terms."""
     terms = sorted((c.kind, c.outcome, sorted(c.scope.units) if isinstance(c.scope, UnitScope) else None,
                     sorted((case.start, case.action, case.expected) for case in c.cases)) for c in definition.criteria)
-    return hashlib.sha256(json.dumps([terms, sorted(definition.non_goals)]).encode()).hexdigest()
+    return private_digest([terms, sorted(definition.non_goals)])
 
 
 def promise_text(definition: Definition) -> str:

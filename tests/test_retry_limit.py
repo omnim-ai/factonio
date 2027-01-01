@@ -705,7 +705,8 @@ class TestOwnerDecision(unittest.TestCase):
             body, assessed = _cards()[build_id]["body"], ra.ledger_open_code_ids(_cards()[assess_id]["body"])
             self.assertEqual(rc.parse_mandatory_findings(body), assessed)
             self.assertEqual(recorded(build_id).decision, _answers()[0]["id"])
-            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": build_id}):
+            from tests._repo_fixtures import build_worker
+            with build_worker(build_id):
                 inventory_only = verify_handoff_gate({"metadata": {"inventory": _full_fix(assess_id)["inventory"]}})
                 done = verify_handoff_gate({"metadata": {"head_sha": SHA2, "pr_number": 7, "corrections": [
                     {"finding_ids": assessed, "scope": "the assessed class", "proof": "probe per id passes"}]}})

@@ -373,9 +373,6 @@ def start_workstream(
             trail.log_decision_once("start_workstream", existing=start_board_claim(conn, workstream),
                                     workstream=workstream, repo_slug=slug, phase=phase, card_id=task_id,
                                     why=short_title, evidence=evidence, result="spawned")
-            if not go_direct:
-                from .run_documents import record_request
-                record_request(workstream, board, card_id=task_id, **accepted)
             return task_id
 
         accepted = dict(repo=slug, repository=full_repo, mode=canon_mode, title=short_title, session=effective_session_id,
@@ -388,8 +385,18 @@ def start_workstream(
             task_id, replay = start_direct(conn, workstream, clean_unit, board, accepted, plan["title"],
                                            repo.get("default_branch") or "main", create)
         else:
-            with board_txn(conn):
-                task_id = create()
+            from .build_delivery import confirm_start, reserve_define
+
+            pending = None
+            try:
+                with board_txn(conn):
+                    task_id = create()
+                    pending = reserve_define(workstream, board, task_id, accepted)
+            finally:
+                if pending:
+                    confirmed = confirm_start(pending, board)
+            if not confirmed:
+                raise ValueError("The Define Card did not start. Try starting the Workstream again.")
         subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
     ctx, card_title = plan["ctx"], plan["title"]
     spec_path, holdout_dir = plan["spec_path"], plan["holdout_dir"]

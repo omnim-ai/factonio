@@ -96,6 +96,16 @@ def _token(match: re.Match[str]) -> str:
 
 
 def stored_text(value: str, actor: str) -> str:
+    """``value`` as the ledger holds it. Withholding the same text again changes nothing, so a fact equals its own record."""
+    for _ in range(5):
+        text = _withhold(value, actor)
+        if text == value:
+            return text
+        value = text
+    return WITHHELD_BARRIER
+
+
+def _withhold(value: str, actor: str) -> str:
     if actor != "owner" and contains_holdout_path(value):
         return WITHHELD_BARRIER
     text = re.sub(r"(?<=://)[^/\s@]+@", "<credential>@", value)
@@ -117,6 +127,13 @@ def _clean(value: Any, actor: str) -> Any:
     if value is None or type(value) in (bool, float, int):
         return value
     raise ValueError("Event data must contain only JSON values.")
+
+
+def recorded(data: dict[str, Any], actor: str = "orchestrator") -> dict[str, Any]:
+    """``data`` as the ledger will hold it. Facts are compared and fingerprinted only in this form: redacted text never equals
+    the raw text it came from, and a digest of the raw text would let a withheld secret be guessed from the words around it."""
+    clean: dict[str, Any] = _clean(data, actor)
+    return clean
 
 
 def _envelope(kind: str, actor: str, key: str | None) -> None:

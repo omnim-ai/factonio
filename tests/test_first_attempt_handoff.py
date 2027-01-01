@@ -444,7 +444,8 @@ def _worker() -> Iterator[Callable[[str, dict[str, Any]], Optional[str]]]:
     hook = agent_tools.make_pre_tool_call_hook(None)
 
     def submit(card_id: str, args: dict[str, Any]) -> Optional[str]:
-        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card_id, "HERMES_PROFILE": ""}):
+        from tests._repo_fixtures import build_worker
+        with build_worker(card_id), mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card_id, "HERMES_PROFILE": ""}):
             out = hook(tool_name="kanban_complete", args=args)
         return None if out is None else str(out["message"])
     yield submit

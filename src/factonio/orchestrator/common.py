@@ -15,7 +15,23 @@ from ..foundation.registries import resolve_repo_forge_id
 from ..repos.forge import repo_forge, repo_identity
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from ..foundation.validators import validate_unit_slug
+from ..foundation.vocabulary import StateUnknown
 from ..verification.panel import parse_unit_slug, unit_slug_anywhere
+
+
+class OtherBoard(StateUnknown):
+    """This Workstream lives on another board. Nothing is wrong: its own board's turn looks after it."""
+
+
+def require_active_board(stream: str, events: list[ledger.Event], conn: Any = None) -> None:
+    """Absence is evidence only on the board that accepted this Workstream."""
+    from ..foundation.store_kanban import board_file, board_id, resolve_kanban_db_path
+    from ..ledger.plans import origin_of
+
+    origin = origin_of(events)
+    if (not origin or origin.data.get("board") != board_id() or
+            conn is not None and board_file(conn) != str(resolve_kanban_db_path().resolve())):
+        raise OtherBoard("Select the board where this Workstream started and try again.", stream)
 
 
 def facade() -> ModuleType:
@@ -290,3 +306,18 @@ def shell_block(command: str) -> str:
 
 def mapping_or_empty(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def digest_of(data: dict[str, Any]) -> str:
+    """The fingerprint of ``data`` as the ledger will hold it (`ledger.events.recorded`)."""
+    from ..verification.decision_host import terms_digest
+
+    return terms_digest(ledger.events.recorded(data))
+
+
+def pinned(question: dict[str, Any]) -> dict[str, Any]:
+    """A question as the ledger will hold it, with the digest of exactly those terms."""
+    from ..ledger.questions import bound_terms
+
+    data = ledger.events.recorded(question)
+    return {**data, "digest": digest_of(bound_terms(data))}

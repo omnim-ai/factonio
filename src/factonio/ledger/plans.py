@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -10,8 +9,21 @@ from . import PREVIOUS, Event, New, attempts
 from .questions import questions
 
 
+def pending_start(events: Sequence[Event]) -> Event | None:
+    """The board is reserved before commit. Only the exact Card can confirm that start."""
+    for event in reversed(events):
+        if event.type == "observation.recorded" and event.data["kind"] == "define_start":
+            if any(e.cause == event.id and (e.type == "request.accepted" or
+                   e.type == "observation.recorded" and e.data["kind"] == "start_cancelled") for e in events):
+                return None
+            return event
+    return None
+
+
 def origin_of(events: list[Event]) -> Event | None:
-    """A pending direct delivery already reserved its board. A refused delivery did not."""
+    """A pending delivery already reserved its board. A refused delivery did not."""
+    if pending := pending_start(events):
+        return pending
     refused = {action.cause for action, end in attempts(events, "build_card")
                if action.data.get("direct") and end and end.data["outcome"] == "refused"}
     requests = {e.cause for e in events if e.id in refused}
@@ -27,6 +39,7 @@ class PlanRecord:
     adoption: Event | None
     returned: Event | None  # what the owner sent back, until a Define Card has the request; never buildable
     decisions: tuple[tuple[Event, Event], ...]
+    lost_revision: str | None
 
     @property
     def unit_ids(self) -> tuple[str, ...]:
@@ -37,15 +50,11 @@ class PlanRecord:
         return bool(self.request and self.request.data.get("skip_define"))
 
 
-def unit_promise(submission: Event | None, unit: str | None) -> str | None:
-    """What a plan promises for one Unit, to compare with another plan. Neither the names, the order and the approach nor the way
-    a promise is checked is part of it."""
-    if not submission:
-        return None
-    data = submission.data
-    terms = sorted((c["kind"], c["outcome"], sorted((case["start"], case["action"], case["expected"]) for case in c["cases"]))
-                   for c in data["criteria"] if unit in c["scope"].get("units", (unit,)))
-    return json.dumps([terms, sorted(data["non_goals"])])
+def same_promise(one: Event | None, other: Event | None, unit: str) -> bool:
+    """Whether two plans promise a Unit the same. The text on record is redacted, so this compares the private digest of each
+    original (`plan_submission`). Without one nobody knows."""
+    marks = [next((u.get("promise") for u in plan.data["units"] if u["id"] == unit), None) if plan else None for plan in (one, other)]
+    return marks[0] is not None and marks[0] == marks[1]
 
 
 def _adopts(event: Event, submission: Event, by_id: dict[str, Event]) -> bool:
@@ -91,7 +100,7 @@ START_LOST = "start_lost"  # the Card an answer of the owner started was deleted
 
 def governing_plan(events: Sequence[Event]) -> PlanRecord:
     origin = request = submission = adoption = returned = None
-    card_id = None
+    card_id = lost_revision = None
     earlier: tuple[Event | None, Any, Event | None, Event | None, Event | None] = (None, None, None, None, None)
     by_id = {}
     for event in events:
@@ -101,18 +110,22 @@ def governing_plan(events: Sequence[Event]) -> PlanRecord:
         if direct or (event.type == "request.accepted" and "identity" not in data and not data.get("first_card")):
             origin = request = direct or event
             card_id = data["result"]["build_card_id"] if direct else data.get("card_id")
-            submission = adoption = returned = None
+            submission = adoption = returned = lost_revision = None
         elif event.type == "action.requested" and (data["kind"] in ("plan", "amendment") or data.get("requests_plan")):
-            earlier = request, card_id, submission, adoption, returned
+            # Retry reopens its question on loss. Other revisions keep only the draft, never permission to build.
+            earlier = ((request, card_id, submission, adoption, returned) if data.get("requests_plan") else
+                       (event, None, None, None, submission or returned))
             returned = (submission or returned) if data["kind"] == "plan" else None
             request = event
-            card_id = submission = adoption = None
+            card_id = submission = adoption = lost_revision = None
         elif request and event.cause == request.id:
             if event.type == "action.settled" and data["outcome"] == "done":
                 card_id = data["result"]["card_id"]
                 returned = None
-            elif event.type == "observation.recorded" and data["kind"] == START_LOST and not submission:
-                request, card_id, submission, adoption, returned = earlier  # nobody will write that plan: the one before still holds
+            elif (event.type == "observation.recorded" and event.actor == "system" and data["kind"] == START_LOST
+                  and not submission and card_id and data["card_id"] == card_id and request.type == "action.requested"):
+                lost_revision = None if request.data.get("requests_plan") else card_id
+                request, card_id, submission, adoption, returned = earlier
             elif event.type == "observation.recorded" and data["kind"] == "arena_judge":
                 card_id = data["card_id"]
             elif event.type == "plan.submitted" and event.actor == "worker" and card_id and data["card_id"] == card_id:
@@ -125,7 +138,7 @@ def governing_plan(events: Sequence[Event]) -> PlanRecord:
     decisions = tuple((terms, end) for end in events
                       if subject and end.type == "decision.made" and end.actor == "owner" and end.data["kind"] == "plan"
                       and (terms := history[end.cause].asked if end.cause else end).seq > subject.seq)
-    return PlanRecord(origin, request, card_id, submission, adoption, returned, decisions)
+    return PlanRecord(origin, request, card_id, submission, adoption, returned, decisions, lost_revision)
 
 
 def plan_in_force(events: Sequence[Event]) -> PlanRecord:

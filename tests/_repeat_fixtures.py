@@ -35,7 +35,7 @@ def _db() -> sqlite3.Connection:
 
 def _complete(card_id: str, meta: dict[str, Any], status: str = "done") -> None:
     from factonio import ledger
-    from factonio.entrypoints.agent_tools_verify_handoff import record_build
+    from tests._repo_fixtures import handoff_build as record_build
     from factonio.ledger.builds import builds
     from tests._repo_fixtures import seed_assessment, seed_check
 

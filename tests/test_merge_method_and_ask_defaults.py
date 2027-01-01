@@ -1114,7 +1114,11 @@ class TestPolicyGate(unittest.TestCase):
             first = j.agent("publish")
             self.assertRegex(first["question_id"], r"^e_[0-9a-f]{12}$")
             shown = w.owner("questions")["questions"][0]
-            for part in ("feat: value", "into main", "ready for review", "Remote: origin", "Description:\n\n", j.head):
+            from factonio import ledger
+            asked = next(e for e in ledger.read(j.id) if e.id == first["question_id"])
+            self.assertEqual(asked.data["publication"]["head"], j.head)
+            self.assertNotIn(j.head, shown["question"] + shown["why"])
+            for part in ("feat: value", "into main", "ready for review", "Remote: origin", "Description:\n\n", j.head[:8]):
                 self.assertIn(part, shown["question"] + shown["why"])
             for bad in ({"branch": "feat/b"}, {"base_branch": "dev"}, {"remote": "fork"}, {"body_file": "/tmp/body.md"}):
                 self.assertNotIn("question_id", j.agent("publish", **bad))
