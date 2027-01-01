@@ -1088,7 +1088,7 @@ Factonio's own pipeline as OpenTelemetry traces, off by default ([Manual](https:
 - File sink: one `\n`-terminated JSON line per payload, appended under an exclusive `flock` with `O_APPEND`. Missing parent directories are created `0700` and the file `0600`.
 - A symlinked or non-regular final path component is refused (skipped with a warning), never written through.
 - **HTTP sink:** `POST <traces URL>` with `Content-Type: application/json`, a 2 s timeout and no redirect following (3xx is a failure).
-- The first connection failure ends the pass. Live retries wait 2 seconds, doubling to a minute. HTTP 400, 401, 403, 404 and 413 pause live delivery until the endpoint or settings change. Check `factonio.otlp` for the status.
+- The first connection failure ends the pass. Live retries wait 2 seconds, doubling to a minute. HTTP 401, 403 and 404 pause live delivery until the endpoint or settings change. HTTP 400, 413 and 422 skip only the refused event, which stays in the ledger. Check `factonio.otlp` for the status.
 - A 2xx reply ends delivery. If the collector reports rejected spans, Factonio logs their count without resending the accepted ones. If the reply is lost, the collector must deduplicate by `Idempotency-Key` (the event id).
 - **Auth headers:** only from the environment, `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (wins per case-insensitive key) over `OTEL_EXPORTER_OTLP_HEADERS`. Header values are never stored, logged, printed or served.
 - The format is W3C Baggage `key=value,key2=value2`: members trimmed, `;` properties ignored, values percent-decoded as UTF-8.

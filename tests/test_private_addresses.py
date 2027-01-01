@@ -24,6 +24,8 @@ HIDE = (
     (f"https://hooks.slack.com/services/T0AB/B0AB/{MIXED}", MIXED),
     ("https://hooks.slack.com/services/T0/B0/x9", "B0/x9"),
     (f"https://hooks.slack.com:443/services/T0AB/B0AB/{MIXED}", MIXED),
+    ("https://hooks.slack.com/triggers/T0AB/456/0123456789abcdef0123456789abcdef", "0123456789abcdef"),
+    (f"https://www.figma.com/file/x?token={MIXED}", MIXED), (f"https://figma.com.evil.test/file/{MIXED}", MIXED),
     (f"hooks.slack.com/services/T0AB/B0AB/{MIXED}", MIXED),
     (f"HTTPS://HOOKS.SLACK.COM/services/T0AB/B0AB/{MIXED}", MIXED),
     (f"https://hooks.slack.com/%73ervices/T0AB/B0AB/{MIXED}", MIXED),
@@ -81,6 +83,10 @@ HIDE_FOLDER = (  # a registered checkout, wherever it is
     "http://localhost/@x?f=%2Fworkspace%2Fshop%2Fprice.py", f"Fails in {CHECKOUT}/price.py", f"http://localhost{CHECKOUT}/price.py")
 
 KEEP = (
+    # Documents that people share by link.
+    "Use the layout at https://www.figma.com/design/x9KqT2mLw8ZrB4vNc7Ydxy/Shop?node-id=12-345", "https://figma.com/file/x9KqT2mLw8ZrB4vNc7Ydxy/Shop",
+    "https://docs.google.com/document/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit#heading=h.gjdgxs",
+    "https://drive.google.com/file/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlb/view", "https://www.loom.com/share/0123456789abcdef0123456789abcdef",
     # Words that only contain `key`, `code`, `sig` or `auth`, and those names with an ordinary value.
     "GET /search?keyword=red", "/shop?country_code=PT", "https://a.test/?design=1&zipcode=90210", "/list?sort_key=name&monkey=1",
     "https://docs.stripe.com/api/errors?author=ann", "/items?key=name", "/errors?code=404", "/shop?code=PT", "/posts?authors=2&signal=on",

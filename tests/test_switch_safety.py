@@ -939,7 +939,7 @@ class TestUpgrades(SwitchCase):
             ("unfinished", [("spawn_assessment", "spawned", {}), ("retry_limit_decision", "recorded", {})]),
             ("unfinished", [("plan_decision", "approved", {"choice": "approve"})]),
             (None, [publish, landed]), (None, [other, ("archive_workstream", "archived", {})]),
-            (None, [other, ("close_workstream", "done", {})]), (None, [publish, ("close_change", "abandoned",
+            (None, [other, ("close_workstream", "done", {})]), ("unfinished", [publish, ("close_change", "abandoned",
                 {"change_id": 71, "change_closed": True})]),
         ]
         matrix = {f"local-app-{name}-{i}": rows for name in NAMES for i, (_, rows) in enumerate(cases)}

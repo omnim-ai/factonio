@@ -323,6 +323,8 @@ class TestForgeReplies(unittest.TestCase):
         """The refusal of PR #512 was read as a server error and sent again without end."""
         from factonio.repos.publish_merge import _merge_refused
         for reply in ("Pull request acme/app#512 is not mergeable: the base branch policy prohibits the merge.",
+                      "Pull request acme/network#12 is not mergeable: the base branch policy prohibits the merge.",
+                      "Pull request my.org/connection-pool#3 is not mergeable: the merge commit cannot be cleanly created.",
                       "Pull request acme/app#408 is not mergeable: the merge commit cannot be cleanly created.",
                       "GraphQL: 2 of 512 required status checks have not succeeded. (mergePullRequest)",
                       'GraphQL: Required status check "network-tests" is expected. (mergePullRequest)',

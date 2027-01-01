@@ -17,10 +17,12 @@ _PRIVATE = re.compile("|".join((
     *(rf"(?<={q}){_START}[^{q}\r\n]*(?={q})" for q in "\"'`"),
     rf"(?<![\w./~-])(?:{_START}|(?:\.\.[/\\])+{_ROOT}[/\\]){LINE_TAIL}",
     rf"(?<!\S)\S*?(?i:\.hermes|hermes[_-]home|plugin-data){LINE_TAIL}", _ADDRESS)))
-_SERVICES = ((r"hooks\.slack(?:-gov)?\.com", "services/"), (r"(?:\w+\.)?discord(?:app)?\.com", r"api/(?:v\d+/)?webhooks/"),
+_SERVICES = ((r"hooks\.slack(?:-gov)?\.com", "(?:services|triggers|workflows)/"), (r"(?:\w+\.)?discord(?:app)?\.com", r"api/(?:v\d+/)?webhooks/"),
              (r"api\.telegram\.org", r"(?:file/)?bot\d+:"), (r"(?:[\w-]+\.)?webhook\.office\.com", "webhook"),
              (r"webhook\.site", r"[a-f0-9-]{36}"), (r"hook\.[\w-]+\.make\.com", "."),
              (r"hooks\.zapier\.com", "hooks/catch/"), (r"maker\.ifttt\.com", "trigger/"))
+# Documents that people share by link. Their ids look random.
+_PUBLIC = re.compile(r"(?:www\.)?(?:figma\.com/(?:design|file|proto|board)|loom\.com/share)/|docs\.google\.com/\w+/d/|drive\.google\.com/file/d/")
 # A parameter with one of these words in its name goes, unless its value or another word of the name only describes it.
 _SECRET = set("token secret signature sig password passwd pwd otp jwt apikey accesskey credential bearer".split())
 _DESCRIBES = set("type required has is count expires expired expiry ttl status enabled policy length max min mode name version".split())
@@ -88,7 +90,8 @@ def _address(raw: str, folders: Sequence[str], depth: int = 0) -> str:
     if (depth > 3 or "@" in authority or _FOLDER.search(plain) or any(re.search(f, plain) for f in folders)
             or local and re.match(r"(?:root|tmp|var|opt|mnt|srv|etc|usr|run|Library)/[^/]+/", path)
             or any(re.fullmatch(domain, host) and re.match(start, path, re.I) for domain, start in _SERVICES)
-            or any(_random(p, bool(_words("-".join(parts[max(i - 1, 0):i + 1])) & _HINT)) for i, p in enumerate(parts) if len(p) >= 16)
+            or not _PUBLIC.match(f"{host}/{path}") and any(
+                _random(p, bool(_words("-".join(parts[max(i - 1, 0):i + 1])) & _HINT)) for i, p in enumerate(parts) if len(p) >= 16)
             or (_address(plain, folders, depth + 1) != plain if re.search(r"[?#&]", plain) else CREDENTIAL_RE.search(path))):
         return MARK
 

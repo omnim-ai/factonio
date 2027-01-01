@@ -259,7 +259,9 @@ def trail_rows(path: Path) -> tuple[str, list[tuple[Any, ...]]]:
                 db.text_factory = lambda raw: raw.decode(errors="surrogateescape")
                 if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     status = "damaged"
-                query = ("SELECT id, workstream, repo_slug, decision, result, card_id, evidence_json, ts, phase, actor, why "
+                columns = {row[1] for row in db.execute("PRAGMA table_info(decisions)")}
+                name = "tenant" if "tenant" in columns and "workstream" not in columns else "workstream"  # until v0.4.2
+                query = (f"SELECT id, {name}, repo_slug, decision, result, card_id, evidence_json, ts, phase, actor, why "
                          "FROM decisions NOT INDEXED WHERE id NOT IN (SELECT supersedes_id FROM decisions NOT INDEXED "
                          "WHERE supersedes_id IS NOT NULL) ORDER BY rowid")
                 for row in db.execute(query):

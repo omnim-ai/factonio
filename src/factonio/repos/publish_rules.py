@@ -182,7 +182,7 @@ def merge_failure(code: int, reply: str) -> str:
     cause, _ = failed_cause(code, reply)
     if not reply.strip() or code < 0 or cause in ("timeout", "unreachable", "server_error", "incomplete", "unreadable"):
         return "uncertain"
-    reply = re.sub(r"""#\d+|"[^"\n]*"|'[^'\n]*'|`[^`\n]*`""", "", reply)  # a PR number or the name of a check says nothing about the network
+    reply = re.sub(r"""[\w./-]*#\d+|"[^"\n]*"|'[^'\n]*'|`[^`\n]*`""", "", reply)  # a repository, a PR or a check says nothing about the network by its name
     if re.search(r"\(mergePullRequest\.|\b(?:timeout|timed out|network|connection|dns|tls|eof|broken pipe|disconnect\w*|"
                  r"dial tcp|no route to host|could not resolve host|temporary failure|server error|something went wrong|bad gateway|service unavailable|"
                  r"status(?: code)?:? *(?:408|5\d\d))\b", reply, re.I):
