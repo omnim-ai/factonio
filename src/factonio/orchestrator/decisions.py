@@ -220,8 +220,8 @@ def read_question(identity: str) -> dict[str, Any] | None:
         if not q.end:
             if finished(stream):
                 return {**view, "state": "finished"}
-            from ..projections.worker_wait import current_question
-            if data["kind"] not in _KINDS or terms_digest(bound_terms(data)) != data["digest"] or not current_question(q):
+            from ..projections.worker_wait import still_asked
+            if data["kind"] not in _KINDS or terms_digest(bound_terms(data)) != data["digest"] or not still_asked(q):
                 return {**view, "state": "changed"}
         elif q.end.type == "decision.withdrawn":
             return view

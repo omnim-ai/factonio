@@ -74,12 +74,14 @@ def proven(conn: sqlite3.Connection, history: list[ledger.Event], stream: str, f
 
 def waiting(request: ledger.Event, history: list[ledger.Event]) -> str:
     """The same pending receipt for Inbox, chat and terminal."""
-    from ..foundation.store_kanban import gate_state
+    from ..foundation.store_kanban import WorkstreamOnOtherBoard, gate_state
 
     try:
         with open_board_ro() as conn:
             if gate_state(conn, request.stream) is not None:
                 return "The Card is waiting. Resume the paused Workstream to let it continue."
+    except WorkstreamOnOtherBoard as exc:
+        return f"The Card is waiting on board {exc.recorded}. It continues when Hermes uses that board."
     except (StateUnknown, sqlite3.Error, OSError):
         return "Factonio cannot check the pause yet. It will try again automatically."
     progress: dict[str, Any] = next((e.data["progress"] for e in reversed(history) if e.cause == request.id
@@ -87,12 +89,24 @@ def waiting(request: ledger.Event, history: list[ledger.Event]) -> str:
     return str(progress.get("error") or "The Card is waiting. Factonio will try again automatically.")
 
 
-def current_question(q: Question) -> bool:
-    """Never offer an old worker question while the dispatcher catches up."""
+def still_asked(q: Question) -> bool:
+    """Never offer an old worker question while the dispatcher catches up. ``StateUnknown`` when the board cannot be read: that is
+    not the same as no question."""
+    stream = q.asked.stream
     if q.asked.data["kind"] != "worker_question":
         return True
     try:
         with open_board_ro() as conn, read_snapshot(conn):
-            return proven(conn, ledger.read(q.asked.stream), q.asked.stream, q.asked.data["facts"])
-    except (StateUnknown, sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+            return proven(conn, ledger.read(stream), stream, q.asked.data["facts"])
+    except (sqlite3.Error, OSError) as exc:
+        raise StateUnknown("Cannot read the board, so it is not known whether a worker waits for your answer. Try again.", stream) from exc
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def current_question(q: Question) -> bool:
+    """For a button: what cannot be checked gets none."""
+    try:
+        return still_asked(q)
+    except StateUnknown:
         return False

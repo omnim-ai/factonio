@@ -12,6 +12,7 @@ from tests._promise_world import _host, nothing_is_asked
 from tests.test_v2_trail_ledger import _unlocked
 from tests.test_worker_choice import AskedCase
 from factonio import ledger
+from factonio.foundation import store_kanban
 from factonio.foundation.vocabulary import StateUnknown
 from factonio.orchestrator import guarded_resume as guard
 from factonio.orchestrator.actions import receipt
@@ -216,7 +217,10 @@ class TestSecondQuestion(AskedCase):
         key = inbox["pins"]["question"]
         unread = mock.patch.object(worker_wait, "open_board_ro", side_effect=OSError("disk"))
         with unread:
-            self.assertEqual((self.inbox()["actions"], self.chat(key)["actions"], self.w.owner("questions")["questions"]), ([], [], []))
+            self.assertEqual(self.inbox()["actions"], [])
+            self.assertEqual(self.w.api("GET", f"/v2/questions/{key}")[0], 503)
+            said = self.w.owner("questions")
+            self.assertEqual((said["ok"], said["blocked_by"], said["exit"], "questions" in said), (False, "state_unknown", 1, False))
         self.assertEqual(len(self.inbox()["actions"]), 2, "the question comes back with the board")
         with mock.patch.object(guard, "resume_saved_wait", side_effect=KeyboardInterrupt):
             self.assertEqual(self.w.press(inbox)[0], 201)
@@ -224,6 +228,21 @@ class TestSecondQuestion(AskedCase):
             self.assertIn("cannot check the pause yet", self.w.press(inbox)[1]["message"])
         self.w.tick()
         self.check_releases(1)
+
+    def test_an_answer_that_waits_on_another_board_says_so_and_breaks_nothing(self) -> None:
+        inbox, _ = self.ask_again()
+        with mock.patch.object(guard, "resume_saved_wait", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.w.press(inbox)[0], 201)
+        elsewhere = store_kanban.WorkstreamOnOtherBoard(self.job.id, "shop", "default")
+        gate = store_kanban.gate_state
+        with mock.patch.object(store_kanban, "gate_state", side_effect=lambda conn, stream: self.raises(elsewhere) if stream == self.job.id else gate(conn, stream)):
+            self.assertIn("waiting on board shop", self.inbox()["sentence"])
+            self.assertIn("waiting on board shop", self.w.press(inbox)[1]["message"])
+        self.w.tick()
+        self.check_releases(1)
+
+    def raises(self, error: Exception) -> Any:
+        raise error
 
     def test_a_saved_answer_is_never_reported_as_lost(self) -> None:
         """The answer is in the ledger. Only reading it back fails."""
