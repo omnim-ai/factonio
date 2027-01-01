@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginRestOptions, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Hit, HostNode, Mounted, QueryResult } from './harness'
-import { byAttr, deferred, env, find, findAll, get, makeEvent, mountArea, must, normText, setLocation, tick } from './harness'
+import { byAttr, cls, deferred, env, find, findAll, get, makeEvent, mountArea, must, normText, setLocation, tick } from './harness'
 import type { EvidenceDraftResponse, LedgerItem, LedgerResponse } from '../types/api.generated'
 
 const { applyEvidenceDraft, decisionBody, draftedWith, newDraft } = await import('../views/ledger/draft')
@@ -94,6 +94,9 @@ const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
 const row = (tree: unknown, id: string): HostNode => get(tree, n => n.type === 'li' && n.props['data-id'] === id, `row ${id}`)
 const formHit = (tree: unknown): Hit => must(find(tree, n => n.type === 'form'), 'composer')
 const form = (tree: unknown): HostNode => formHit(tree).node
+/** Every class token of a node, sorted: only order and spacing are free. */
+const classes = (n: HostNode): string[] => cls(n).split(/[ \t\n\f\r]+/).filter(Boolean).sort()
+const hasClass = (c: string) => (n: HostNode): boolean => classes(n).includes(c)
 const byClass = (tree: unknown, c: string) => get(tree, byAttr('className', c), c)
 const postsTo = (m: Mounted, path: string) => m.posts().filter(p => p.path === path).map(p => p.opts?.body as Rec)
 const evInputs = (tree: unknown) => findAll(tree, n => String(n.props['aria-label']).startsWith('Evidence ') && n.type === 'input').map(h => h.node.props['value'])
@@ -199,11 +202,11 @@ describe('Flagged rows', () => {
     let tree = l.at()
     for (const id of ['d_fix', 'd_res', 'd_gate']) click(get(row(tree, id), byAttr('data-action', 'toggle-row')))
     tree = l.at()
-    const line = (id: string) => [normText(byClass(row(tree, id), 'fc2-led-finding-text')), findAll(byClass(row(tree, id), 'fc2-led-finding'), n => n.type === 'button').map(h => [h.node.props['data-action'], h.node.props['className'], normText(h.node)])]
-    expect(line('d_fix')).toEqual(['The evidence names no verifiable artifact. A correction with evidence closes it.', [['add-evidence', 'fc2-btn fc2-btn--sm', 'Add evidence']]])
-    expect(line('d_res')).toEqual(['No evidence was recorded. This escalation was never closed. A correction cannot close it; you can add a note.', [['add-note', 'fc2-btn fc2-btn--sm', 'Add note']]])
-    expect(line('d_gate')[0]).toBe('A harness gate was loosened. A correction with evidence closes it.')
-    expect(find(row(tree, 'd_ok'), byAttr('className', 'fc2-led-finding'))).toBeNull()
+    const line = (id: string) => [normText(get(row(tree, id), hasClass('fc2-led-finding-text'))), findAll(get(row(tree, id), hasClass('fc2-led-finding')), n => n.type === 'button').map(h => [h.node.props['data-action'], classes(h.node), normText(h.node)])]
+    expect(line('d_fix')).toEqual(['The evidence names no verifiable artifact. A correction with evidence closes it.', [['add-evidence', ['fc2-btn', 'fc2-btn--sm'], 'Add evidence']]])
+    expect(line('d_res')).toEqual(['No evidence was recorded. This escalation was never closed. A correction cannot close it; you can add a note.', [['add-note', ['fc2-btn', 'fc2-btn--sm'], 'Add note']]])
+    expect(line('d_gate')).toEqual(['A harness gate was loosened. A correction with evidence closes it.', [['add-evidence', ['fc2-btn', 'fc2-btn--sm'], 'Add evidence']]])
+    expect(find(row(tree, 'd_ok'), hasClass('fc2-led-finding'))).toBeNull()
     const all = normText(tree)
     expect(CODES.filter(c => all.includes(c))).toEqual([])
   })
@@ -250,7 +253,7 @@ describe('anchored composer', () => {
     expect([find(f, byAttr('name', 'fc2-led-kind')), find(f, n => String(n.props['className']).includes('fc2-led-target'))]).toEqual([null, null])
     expect(normText(f)).toContain('Text (required)')
     expect(normText(byClass(f, 'fc2-led-foot'))).toBe('Add correction Cancel Nothing is recorded until you click Add correction.')
-    expect(act(f, 'save').props['className']).toBe('fc2-btn fc2-btn--pri')
+    expect(classes(act(f, 'save'))).toEqual(['fc2-btn', 'fc2-btn--pri'])
     const keyInput = get(f, byAttr('aria-label', 'Evidence 1 key'))
     const list = get(f, n => n.type === 'datalist')
     expect([keyInput.props['list'], list.props['id'], findAll(list, n => n.type === 'option').map(h => h.node.props['value'])]).toEqual(['fc2-led-keys', 'fc2-led-keys', KEYS])
