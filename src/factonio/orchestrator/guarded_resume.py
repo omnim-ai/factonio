@@ -37,7 +37,6 @@ from ..foundation.store_kanban import (
     open_kanban_ro,
     read_snapshot,
     resolve_kanban_db_path,
-    resume_amendment,
 )
 from ..foundation.store_kanban import host_add_comment as host_add_comment  # what `worker_questions` writes on `answer_board`
 from .. import ledger
@@ -59,20 +58,31 @@ from ..ledger.store import held_history
 # unsupported until its difference is reviewed, that suite passes on it and its whole host is added.
 _HERMES_050B618B: dict[str, str] = {
     "hermes_cli.kanban_db": "9ae254f82e7953b733b3cb02e80737276c4106fd28f9b8737b0a77449a1e2ea2",
+    "hermes_cli.kanban_db_schedule": "5fc29ac5e043f7b31d19f4d472b46a223cd1bea5d7cd9381ec266c4b656c9ded",
     "hermes_cli.kanban_db_connect": "cf9dbcb4e928b704ec9b93f02a2989578f11003857a81991e1942755c20b9e70",
     "hermes_cli.sqlite_util": "803ad632ef26c311b1ceabd18b6b32195f9618ab5a19d46cebe89a6934a2d694",
     "hermes_cli.sqlite_safe_read": "310faa6338af035ba81645e04677e6d46030065ab005f06bcb1b01a054a0ff91",
     "sqlite_support": "756ba10bc0b084b7b33bb0c5b47f5f65b1ca8630d073c2fe0492edf5a60d6ae2",
     "agent.delegation_context": "91a4457268f157ec106a4888ca2c2b8b2fd339c72b6d35529a86108861846ba3",
 }
+_HOLD = "hermes_cli.kanban_triage.hold"
+_PROMOTE = "hermes_cli.kanban_triage.promote"
+_HERMES_DB7E4D38 = {**_HERMES_050B618B,
+                     "hermes_cli.kanban_db": "e2411bc70675ba0f86606098eeeccd6788eb897f34c2b3fcae789446c4638429"}
 QUALIFIED_HOSTS: tuple[dict[str, str], ...] = (
     _HERMES_050B618B,
     # 1.1.0 (064c0c9d): only `kanban_db.build_worker_context` differs, which no resume runs.
     {**_HERMES_050B618B,
      "hermes_cli.kanban_db": "fdce2eee58186f015e4b0aa8b765183dfb66ccde78ad830022c3ad15645c7dec"},
-    # db7e4d38: beside that, only `kanban_db._claim_and_open_run` differs, which notes the model of the run. No resume runs it.
+    _HERMES_DB7E4D38,
+    # 1.1.2 (d8778557) and 1.1.3 (2973acab). recompute_ready also runs wake_due_scheduled.
+    {**_HERMES_DB7E4D38,
+     "hermes_cli.kanban_db_schedule": "7946d9af41f7a9a12372499cf9445b156ed957977c8299627fe6608e23b8cbbf"},
     {**_HERMES_050B618B,
-     "hermes_cli.kanban_db": "e2411bc70675ba0f86606098eeeccd6788eb897f34c2b3fcae789446c4638429"},
+     "hermes_cli.kanban_db": "189eea8eca44f6cae931df8a4509243f4436f651f00dd05a08da8f23b7912b95",
+     "hermes_cli.kanban_db_schedule": "94372f2890de09588a7718a6c77afa576f226dae27b70d29224dba7832cc08e4",
+     _HOLD: "3c409d0273f119488a748aaea15425d387ba4929ba429bb3dc18ad7f4f0374f3",
+     _PROMOTE: "f42ca587bbef776b1bd9521ce8ba7f25018c64bd68eba826db05ae0d5599c47c"},
 )
 # `_schema_shape` of a board those sources initialize.
 QUALIFIED_SCHEMA = "42d29ec4609dcd3aa6fe8aa6198289e9a9d542350f1c996bba5b1356e48e50ee"
@@ -81,15 +91,15 @@ WAIT_FOR_HOST = "To deliver your answer, the worker must wait until you update F
 _WAIT_MS = 5000  # one lock wait on the board or the Trail; Hermes retries its own ``BEGIN`` a fixed number of times
 _GUARD = "factonio_exact_wait"
 _GUARD_ARGS = ("OLD.id", "NEW.id", "NEW.status", "NEW.current_run_id", "NEW.scheduled_until",
-               "OLD.title IS NEW.title AND OLD.body IS NEW.body AND OLD.assignee IS NEW.assignee")
+               "OLD.title IS NEW.title AND OLD.body IS NEW.body AND OLD.assignee IS NEW.assignee "
+               "AND OLD.skills IS NEW.skills AND NEW.claim_lock IS NULL AND NEW.claim_expires IS NULL AND NEW.worker_pid IS NULL",
+               "NEW.block_kind", "NEW.block_recurrences")
 _TRIGGER = (f"{_GUARD} BEFORE UPDATE ON main.tasks BEGIN SELECT RAISE(ABORT, 'factonio: not the saved wait') "
             f"WHERE {_GUARD}({', '.join(_GUARD_ARGS)}) IS NOT 1; END")
 # What Hermes's open would rewrite on a board an older version left behind.
 _PENDING_MIGRATION_SQL = (
     "SELECT 1 FROM task_events WHERE kind IN ('ready', 'priority', 'spawn_auto_blocked') "
     "UNION ALL SELECT 1 FROM tasks WHERE status = 'running' AND current_run_id IS NULL LIMIT 1")
-
-Unblock = Callable[[Any, str], bool]
 
 
 class _Refused(Exception):
@@ -121,20 +131,44 @@ def _runs_source(module: ModuleType, source: bytes) -> bool:
     return all(isinstance(f, FunctionType) and f.__code__ == functions[name] for name, f in live.items())
 
 
-def _qualified_host() -> tuple[Callable[..., Any], Unblock]:
-    """Hermes's public ``(connect_closing, unblock_task)``, only from exactly the sources of one qualified host."""
+class _Host(NamedTuple):
+    connect: Callable[..., Any]
+    unblock: Callable[..., bool]
+    specify: Callable[..., bool]
+    loop_park: bool
+
+
+def _qualified_host() -> _Host:
+    """Only load version-specific modules after matching the common sources, including kanban_db."""
     hosts = QUALIFIED_HOSTS
-    for name in _HERMES_050B618B:
-        module = importlib.import_module(name)
-        source = Path(str(module.__file__)).read_bytes()
-        digest = hashlib.sha256(source).hexdigest()
-        hosts = tuple(host for host in hosts if host[name] == digest)
-        if not hosts or not _runs_source(module, source):
-            raise _Refused("host_unsupported")
+    checked: dict[str, ModuleType] = {}
+    try:
+        while hosts:
+            name = next((key for key in hosts[0] if key not in checked), None)
+            if name is None:
+                break
+            module = importlib.import_module(name)
+            source = Path(str(module.__file__)).read_bytes()
+            digest = hashlib.sha256(source).hexdigest()
+            hosts = tuple(host for host in hosts if host.get(name) == digest)
+            if not hosts or not _runs_source(module, source):
+                raise _Refused("host_unsupported")
+            checked[name] = module
+    except (ImportError, OSError, SyntaxError) as exc:
+        raise _Refused("host_unsupported") from exc
+    if not hosts:
+        raise _Refused("host_unsupported")
     from hermes_cli.kanban_db import unblock_task
     from hermes_cli.kanban_db_connect import connect_closing
 
-    return connect_closing, unblock_task
+    db = checked["hermes_cli.kanban_db"]
+    promote = checked.get(_PROMOTE, db)
+    if _HOLD in checked:
+        hold = checked[_HOLD]
+        if (db.restore_loop_triage is not hold.restore_loop_triage or db.is_loop_parked is not hold.is_loop_parked
+                or promote.release_loop_park is not hold.release_loop_park or promote.is_loop_parked is not hold.is_loop_parked):
+            raise _Refused("host_unsupported")
+    return _Host(connect_closing, unblock_task, promote.specify_triage_task, _PROMOTE in checked)
 
 
 def _require_same_file(wait: SavedWait | BoardFile, conn: sqlite3.Connection | None = None) -> None:
@@ -187,8 +221,17 @@ def host_supported() -> bool:
     """Whether this process runs a qualified Hermes, checked again when a source file changes. For display only: every
     write proves its host itself."""
     try:
-        stats = [os.stat(str(getattr(find_spec(name), "origin", None))) for name in _HERMES_050B618B]
-        return _supported(tuple((st.st_ino, st.st_mtime_ns, st.st_size) for st in stats))
+        # A missing optional module is normal on older hosts. Qualification still requires every matched pin.
+        stamps = []
+        for name in dict.fromkeys(key for host in QUALIFIED_HOSTS for key in host):
+            try:
+                spec = find_spec(name)
+            except ModuleNotFoundError:
+                spec = None
+            if spec and spec.origin:
+                st = os.stat(spec.origin)
+                stamps.append((st.st_ino, st.st_mtime_ns, st.st_size))
+        return _supported(tuple(stamps))
     except (ImportError, OSError, SyntaxError, ValueError):
         return False
 
@@ -223,18 +266,15 @@ def _require_trail(history: list[ledger.Event], wait: SavedWait) -> None:
         raise _Refused(refusal)
 
 
-def _preflight(wait: SavedWait) -> tuple[Callable[..., Any], Unblock]:
+def _preflight(wait: SavedWait) -> _Host:
     """Every check that needs no Hermes connection, so an unsupported or stale attempt never opens one."""
     host = _qualified_host()
     _require_same_file(wait)
     board_health(Path(wait.board))
-    board = _read_board(wait, qualify=True)
-    refusal = board_refusal(wait, board)
+    refusal = board_refusal(wait, _read_board(wait, qualify=True))
     if refusal is not None:
         raise _Refused(refusal)
     _proof(wait)
-    if board["task"]["status"] == "triage":
-        return host[0], lambda conn, card: resume_amendment(conn, card, triage=True)
     return host
 
 
@@ -264,7 +304,7 @@ def _ledger_refusal(exc: ledger.LedgerUnavailable) -> str:
 def answer_board() -> Iterator[tuple[sqlite3.Connection, BoardFile]]:
     """Factonio's board in one Hermes write transaction and its identity: a clean exit commits, an exception rolls
     back. Host, file and schema are proven as for a release (`Refused`), before Hermes opens the board."""
-    connect, _ = _qualified_host()
+    connect = _qualified_host().connect
     real = os.path.realpath(resolve_kanban_db_path())
     reader = open_kanban_ro(real, strict=True)
     if reader is None:
@@ -301,6 +341,7 @@ class _Guard:
     def __init__(self, wait: SavedWait) -> None:
         self.wait = wait
         self.grant: Optional[Grant] = None
+        self.reset_pending = False
         self.refusal: Optional[str] = None
         self._conn: Optional[sqlite3.Connection] = None
         self._trail = ExitStack()
@@ -335,7 +376,8 @@ class _Guard:
             self.refusal = "proof_unavailable"
         return 1 if self.refusal is None else 0
 
-    def _prove(self, old_id: Any, new_id: Any, landing: Any, run_pointer: Any, schedule: Any, unchanged: Any) -> None:
+    def _prove(self, old_id: Any, new_id: Any, landing: Any, run_pointer: Any, schedule: Any, unchanged: Any,
+               kind: Any, count: Any) -> None:
         wait, conn = self.wait, self._conn
         if conn is None or not conn.in_transaction:
             raise _Refused("guard_unproven")
@@ -343,20 +385,39 @@ class _Guard:
             raise _Refused("unexpected_update")
         _require_same_file(wait, conn)
         board = _board_facts(conn, wait)
+        task = board["task"]
+        if self.grant is not None and self.reset_pending:
+            self._prove_reset(board, landing, kind, count)
+            return
+        if (kind, count) != (task["block_kind"], task["block_recurrences"]):
+            raise _Refused("unexpected_update")
         if self.grant is not None:
             # specify_triage_task commits before its board-wide recompute_ready. Veto unrelated writes:
             # that second transaction can roll back without undoing the release.
             if not promotion_allowed(wait, board, self.grant, landing):
                 raise _Refused("unexpected_update")
             return
-        refusal = board_refusal(wait, board)
+        # A person can now unblock a triaged Card too. Never let a call chosen for a blocked
+        # Card cross that boundary if another run parked it after preflight.
+        expected = "triage" if wait.recurrences > 1 else "blocked"
+        refusal = board_refusal(wait, board) if task["status"] == expected else "not_waiting"
         if refusal is not None:
             raise _Refused(refusal)
         if not landing_allowed(wait, board, landing):
             raise _Refused("unexpected_update")
         _proof(wait, self._trail)
         last = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'task_events'").fetchone()
-        self.grant = Grant(landing=landing, event_id=int(last[0]) + 1)
+        # The receipt names specified, not the preceding triage_escalation_recovered.
+        self.grant = Grant(landing, int(last[0]) + (2 if self.reset_pending else 1), self.reset_pending)
+
+    def _prove_reset(self, board: dict[str, Any], landing: Any, kind: Any, count: Any) -> None:
+        """release_loop_park clears only this loop's counter, before either audit event."""
+        task = board["task"]
+        prior = dict(board, task=dict(task, status="triage"))
+        if ((task["status"], landing, kind, count) != ("todo", "todo", None, 0)
+                or board_refusal(self.wait, prior) is not None):
+            raise _Refused("unexpected_update")
+        self.reset_pending = False
 
     def release_trail(self) -> None:
         self._trail.close()
@@ -366,11 +427,16 @@ class _Guard:
 
 
 def _attempt(wait: SavedWait, guard: _Guard) -> bool:
-    connect, unblock = _preflight(wait)
-    with connect(db_path=Path(wait.board)) as conn:
+    host = _preflight(wait)
+    triage = wait.recurrences > 1  # proven against the block event and status in preflight and again by the trigger
+    release = host.specify if triage else host.unblock
+    with host.connect(db_path=Path(wait.board)) as conn:
+        guard.reset_pending = triage and host.loop_park
         guard.arm(conn)
         try:
-            return unblock(conn, wait.card_id)
+            if host.loop_park:
+                return release(conn, wait.card_id, allow_loop_parked=True)
+            return release(conn, wait.card_id)
         finally:
             guard.release_trail()
 

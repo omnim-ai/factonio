@@ -76,3 +76,15 @@ hermes plugins install --force --enable --ref <new commit> https://github.com/om
 ## Automatic updates
 
 Hermes updates plugins by itself, but holds this update until you approve it, because it adds a tool. Factonio needs Hermes v0.23.0 or later, so update Hermes first. `hermes --version` shows which one you have.
+
+## When you update Hermes to v1.1.3
+
+Hermes v1.1.3 stops a Card that asked several times and lets only a person move it on. It does not recognize such a Card if an older Hermes already continued it. The Card then goes back to `triage`, and the Inbox shows it without a button.
+
+Finish the Cards that are waiting or running before you update Hermes. If one is stuck afterwards, continue it by hand:
+
+```bash
+hermes kanban unblock <Card>
+```
+
+Hermes v1.1.3 also starts only one Card at a time in the same folder. Define, Build and Verify Cards have folders of their own and still run side by side. Design Cards work in the folder of the Repository, so they now run one after another, also when they belong to different Workstreams.

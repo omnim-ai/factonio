@@ -38,6 +38,7 @@
     "src/factonio/foundation/store_kanban.py hermes_cli.kanban_db: only public hermes_sdk imports are allowed": 2,
     "src/factonio/foundation/store_kanban.py hermes_cli.kanban_db_connect.connect_closing: only public hermes_sdk imports are allowed": 1,
     "src/factonio/foundation/store_kanban.py hermes_cli.kanban_db_connect.write_txn: only public hermes_sdk imports are allowed": 1,
+    "src/factonio/foundation/store_kanban.py hermes_cli.kanban_triage.promote.specify_triage_task: only public hermes_sdk imports are allowed": 1,
     "src/factonio/foundation/store_kanban.py hermes_constants.get_hermes_home: only public hermes_sdk imports are allowed": 1,
     "src/factonio/orchestrator/guarded_resume.py hermes_cli.kanban_db.unblock_task: only public hermes_sdk imports are allowed": 1,
     "src/factonio/orchestrator/guarded_resume.py hermes_cli.kanban_db_connect.connect_closing: only public hermes_sdk imports are allowed": 1,

@@ -31,7 +31,7 @@ When an import goes away, remove its finding from the baseline and correct its r
 | Group and files | Findings |
 | --- | --- |
 | **Plugin load:** `src/factonio/__init__.py` | 2 |
-| **Board access:** `src/factonio/foundation/store_kanban.py`, `src/factonio/orchestrator/guards.py`, `src/factonio/entrypoints/agent_tools_intervention.py`, `src/factonio/repos/close_archive.py` | 12 |
+| **Board access:** `src/factonio/foundation/store_kanban.py`, `src/factonio/orchestrator/guards.py`, `src/factonio/entrypoints/agent_tools_intervention.py`, `src/factonio/repos/close_archive.py` | 13 |
 | **Pause and resume:** `src/factonio/orchestrator/pause.py`, `src/factonio/orchestrator/pause_owner.py`, `src/factonio/orchestrator/pause_resume.py` | 14 |
 | **Guarded resume:** `src/factonio/orchestrator/guarded_resume.py` | 2 |
 | **Session routing:** `src/factonio/foundation/kanban_subscribe.py` | 4 |
