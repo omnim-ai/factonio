@@ -2,6 +2,19 @@
 
 Use the smallest test that fails when the behavior breaks. Keep a real end-to-end case for each boundary you rely on.
 
+## Run checks from a Worktree
+
+- Run `bun install --frozen-lockfile` first. A new Worktree has no `node_modules`, and the browser tests load React from it.
+- Start [the runner](../tools/run_tests.py) with the Python that runs Hermes, and put the Hermes revision CI pins (`HERMES_REF` in [ci.yml](../.github/workflows/ci.yml)) on `PYTHONPATH`. Another Python can lack Pydantic or compress the generated watermark differently, and then tests fail for reasons unrelated to your change.
+- Set `CHROME_BIN` to an installed Chromium. Tests run in an empty home, so they do not find Playwright's cached browser. Without one the browser tests skip, and the run still ends in `OK`.
+- Keep `TMPDIR` out of `/dev/shm`. Host paths there are not recognized as such, and `tests.test_v2_interventions` fails. The default works, and so does a directory under `/tmp` or `~/.cache`.
+- Leave the `HERMES_*` worker markers set for every command, tests included. Each test process clears its own copy.
+- Do not export `FACTONIO_BASE_REF` for the suite. Fixture repositories have no such ref, so Harness tests fail. Give it only to the checks that compare with a base: `FACTONIO_BASE_REF=origin/main bun run desktop:mutation` and `python3 tools/mutation_check.py --base origin/main`. Their default is `HEAD`, which leaves out committed work, so they can pass without testing any of it.
+- Worktrees of one clone share a stash, so do not use `git stash`. To see a test fail on older code, add a second Worktree with `git worktree add --detach`.
+- To squash, use `git reset --soft "$(git merge-base HEAD origin/main)"`. Resetting to `origin/main` itself reverts whatever landed after you branched.
+- Stop only processes you started, by PID. A broad `pkill -f` can end another worker's run.
+- Resolve conflicts in `.factonio/` hunk by hunk. `git checkout --theirs` replaces the whole file and drops the other side's proof stamps.
+
 ## Set up only what the case needs
 
 - Call the parser or handler in process for setup. Start the real CLI to test startup, worker ancestry, or state across processes.
