@@ -132,7 +132,8 @@ def mount(router: APIRouter, reads: Reads) -> Reviewed:
         repos, chosen = filtered(request)
         entries, disabled = _work.done_review(*read_index(repos), chosen, _config.in_worker_context())
         entries = validation.scrub_public(entries)  # bound as they are served
-        review = None if disabled is not None else _done.bind(_SECRET, _stores(), chosen.slug if chosen else None, entries, secrets.token_hex(8))
+        nonce = "r" + secrets.token_hex(8)  # digits alone in front of a colon look like a bot token to Hermes
+        review = None if disabled is not None else _done.bind(_SECRET, _stores(), chosen.slug if chosen else None, entries, nonce)
         return v2_public(_schemas.WorkDoneReviewResponse,
                          {"entries": entries, "count": len(entries), "review": review, "disabled_reason": disabled})
 
