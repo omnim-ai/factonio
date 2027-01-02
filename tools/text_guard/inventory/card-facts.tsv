@@ -1,0 +1,26 @@
+src/factonio/verification/define_outputs.py:declared_outputs:card_header_block:abbf4ad21702e8687094	Define obligations and destinations read generated Card headers
+src/factonio/verification/define_outputs.py:define_card_from_row:card_header_block:88c7b2882f98aed09bdd	Define obligations and destinations read generated Card headers
+src/factonio/verification/define_outputs.py:define_card_from_row:parse_arena_tag:770faa79f3759cd6986f	Define obligations and destinations read generated Card headers
+src/factonio/verification/panel.py:local_target_from_body:In:b223c203b961319d6995	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:local_target_from_body:_card_header_block:e40c8e018f35740c32e0	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:parse_arena_tag:_card_header_block:e40c8e018f35740c32e0	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:parse_unit_slug:_card_header_block:e40c8e018f35740c32e0	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:parse_workstream_mode:In:29e1b54be0425279eb6d	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:parse_workstream_mode:In:c562ebb990401ab38b26	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:parse_workstream_mode:In:f9a0df0696bbfb1db8e0	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:parse_workstream_mode:_card_header_block:135f0535f75d151127e1	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:parse_workstream_mode:search:a099de259b1553b951ae	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:parse_workstream_mode:search:c6715eb7df8d6f56c99b	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:parse_workstream_mode:splitlines:03b6cc64ba423433900a	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:unit_slug_anywhere:NotIn:6f4fbde0cd4dbcbf1962	Define or verification identity depends on editable Card text
+src/factonio/verification/panel.py:unit_slug_anywhere:finditer:b71a0b3828fcae6eb9b5	Define or verification identity depends on editable Card text
+src/factonio/verification/panel_parts/refs.py:_change_fields:startswith:f086b802779a57851865	Change target inferred from title, header or body references
+src/factonio/verification/panel_parts/refs.py:_change_url_target:fullmatch:ce8971ae4495c176bb92	Change target inferred from title, header or body references
+src/factonio/verification/panel_parts/refs.py:identity_claims:finditer:a8da1fe8651429ecc643	Change target inferred from title, header or body references
+src/factonio/verification/panel_parts/refs.py:identity_claims:fullmatch:f62eabcda6ab50d3f4f4	Change target inferred from title, header or body references
+src/factonio/verification/panel_parts/refs.py:identity_claims:identity:36fee6900e8efe074f95	Change target inferred from title, header or body references
+src/factonio/verification/panel_parts/refs.py:identity_claims:splitlines:5d11a837e2ea946816dd	Change target inferred from title, header or body references
+src/factonio/verification/panel_parts/refs.py:pr_ref_from_text:finditer:438820218834d1e0b774	Change target inferred from title, header or body references
+src/factonio/verification/panel_parts/refs.py:pr_ref_from_text:search:26e690d7442cd87b3014	Change target inferred from title, header or body references
+src/factonio/verification/panel_parts/refs.py:pr_ref_from_text>_may_hold_url:In:be833b841326079c66f1	Change target inferred from title, header or body references
+src/factonio/verification/panel_parts/refs.py:pr_ref_from_text>_may_hold_url:In:fec0ed4a2b65aba1430b	Change target inferred from title, header or body references

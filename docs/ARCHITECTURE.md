@@ -97,6 +97,10 @@ A heading can group promises for the reader. It does not make a Unit responsible
 A decision rests on declared facts that are checked at runtime. Grammar may delimit data, and exact checks of identity, shape
 and safety may reject it. Wording, headings, labels, position, punctuation, display state, guesses about old records and
 model judgment never supply or change a decision. Refuse an unknown fact and name what to clarify.
+Text is for people and models to read. Code decides from recorded fields, whole identifiers, statuses and documented
+formats. Display, search, validation and redaction are fine. Neither a message (even our own) nor its shortened or
+masked copy is evidence. [CI checks Python and Desktop](../tools/check_text_decisions.py) against a shrinking
+[site inventory](../tools/text_guard/inventory). Review follows indirect uses the local syntax check cannot see.
 
 [verification/definition/](../src/factonio/verification/definition/__init__.py) (Pure Core) applies this to a plan. One
 `definition.json` declares each criterion's ID, kind, outcome and scope and each Unit's direct dependencies. It is accepted or

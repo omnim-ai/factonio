@@ -1,0 +1,32 @@
+src/desktop/api/resourceEditor.ts:<callback>:exec:ff2aed4f3d46eaec9283	Field selection reads refusal wording
+src/desktop/api/v2.ts:hostReply:exec:330faf691a2c0df1214b	IPC status inferred from a host error message
+src/desktop/views/repos/reviewerDraft.ts:serverField:exec:1351e0ba1d80d95f2190	Field selection extracts a field from the server message
+src/factonio/adapters/forges/github.py:thread_from_node:endswith:0c6f4d2156923b71b15c	Review attribution infers automation from a login suffix
+src/factonio/foundation/store_kanban.py:load_card_parents:NotEq:82cea82984140d5f1e6e	Board availability inferred from SQLite exception text
+src/factonio/foundation/store_kanban.py:sqlite_problem:In:e1b4f058d6fdef7e94fd	Board availability inferred from SQLite exception text
+src/factonio/foundation/store_kanban.py:sqlite_problem:In:e40414f4e072ae8898e1	Board availability inferred from SQLite exception text
+src/factonio/foundation/store_kanban.py:sqlite_problem:In:f4e92f809615adabf7f5	Board availability inferred from SQLite exception text
+src/factonio/harness/runtime_parts/hook_runs.py:_entry_not_run>not_run_reason:extract:42bd02c33ed906a45586	Hook start inferred from an stderr prefix or its excerpt
+src/factonio/harness/runtime_parts/hook_runs.py:_entry_not_run>not_run_reason:startswith:81d2442072029182d1bf	Hook start inferred from an stderr prefix or its excerpt
+src/factonio/ledger/store.py:_problem:Eq:bf5915df8b438c0983c3	Ledger availability inferred from SQLite exception wording
+src/factonio/ledger/store.py:_problem:In:1ae5ca40d7331cf07a70	Ledger availability inferred from SQLite exception wording
+src/factonio/orchestrator/run_documents.py:require_specification:startswith:b6dc31924afb88ba4114	Refusal wording selects a recovery action
+src/factonio/repos/gate_rules.py:_classify_check_run>_name_matches:In:a9a7bc601c00a6e837f4	Gate routing guesses approval or automation from names
+src/factonio/repos/gate_rules.py:_classify_status_context>_name_matches:In:a9a7bc601c00a6e837f4	Gate routing guesses approval or automation from names
+src/factonio/repos/gate_rules.py:_is_review_bot:endswith:730197fdf99fc96762f7	Gate routing guesses approval or automation from names
+src/factonio/repos/gate_rules.py:_is_review_bot:endswith:f7835ce04552ee66c92d	Gate routing guesses approval or automation from names
+src/factonio/repos/gate_rules.py:_record_pending>_name_matches:In:31f50c32d1aff4ac169b	Gate routing guesses approval or automation from names
+src/factonio/repos/gate_rules.py:only_waiting_on_ci:startswith:ccb23a1d8cdfaf3292f7	Gate wait policy recognizes the generated CI explanation prefix
+src/factonio/repos/issue_dedup.py:_explicit_duplicates:finditer:860964d386c7e417591a	Issue relation inferred from title tokens or closing and duplicate wording
+src/factonio/repos/issue_dedup.py:_pr_links_issue:finditer:d409f925893ef6e16c2d	Issue relation inferred from title tokens or closing and duplicate wording
+src/factonio/repos/issue_dedup.py:_title_tokens:findall:bc815cda43a2a6dd7794	Issue relation inferred from title tokens or closing and duplicate wording
+src/factonio/repos/issue_dedup.py:detect_duplicates_and_linked_prs>_title_tokens:findall:433acf564b56bfbf40df	Issue relation inferred from title tokens or closing and duplicate wording
+tools/record_before.py:record:endswith:adebed0dcc6c19a86a66	Fixture UI mode selected from a scenario name suffix
+tools/run_tests.py:effective_returncode:finditer:f97660feed873c24d99b	Test count or empty-suite success inferred from unittest output
+tools/run_tests.py:effective_returncode:search:0ee3921fae1a45449fcf	Test count or empty-suite success inferred from unittest output
+tools/run_tests.py:parse_ran_count:finditer:f97660feed873c24d99b	Test count or empty-suite success inferred from unittest output
+tools/sdk_advisory.py:suite_section:NotEq:b2333e27013b807b57c1	SDK suite result or case count parsed from runner stderr
+tools/sdk_advisory.py:suite_section:findall:7de0e8f488c2c19e50b2	SDK suite result or case count parsed from runner stderr
+tools/sdk_advisory.py:suite_section:findall:b3f4cc76a77e3c07999f	SDK suite result or case count parsed from runner stderr
+tools/sdk_advisory.py:suite_section:search:fe99b137f5ef66921f7d	SDK suite result or case count parsed from runner stderr
+tools/sdk_advisory.py:suite_section:startswith:e0550a9db1d6db782837	SDK suite result or case count parsed from runner stderr

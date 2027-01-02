@@ -1,0 +1,32 @@
+src/factonio/adapters/forges/gitlab.py:_closed_branch_refusal:In:aeb79e500baf6379ed0f	Branch absence inferred from a failed command message
+src/factonio/adapters/forges/gitlab.py:source_branch_exists:In:4425ba8dedfaaf7afe71	Branch absence inferred from a failed command message
+src/factonio/repos/close_archive.py:_gh_closed_branch_refusal:In:867324bb017474e358c8	Cleanup infers branch absence from error text
+src/factonio/repos/gate_query.py:_graphql_errors_exception:In:5a489bbd190b0322a81a	GraphQL retry policy searches human error messages
+src/factonio/repos/gate_query.py:_is_retryable_graphql_error:In:26b1a0bf49fc5b02954b	GraphQL retry policy searches human error messages
+src/factonio/repos/gate_query.py:_is_retryable_graphql_error:In:26b1a0bf49fc5b02954b	GraphQL retry policy searches human error messages
+src/factonio/repos/gate_query.py:_is_retryable_graphql_error:In:26b1a0bf49fc5b02954b	GraphQL retry policy searches human error messages
+src/factonio/repos/gate_query.py:_parse_gate_graphql_payload>_is_retryable_graphql_error:In:7f454c3d0fa93815bf8d	GraphQL retry policy searches human error messages
+src/factonio/repos/publish_change.py:_inspect:In:435044f4bd6b3488b774	Publication correlation accepts a substring in the Change body
+src/factonio/repos/publish_merge.py:_failed_github:private_digest:80eb82b937bb8db64a9a	Merge refusal or repeat identity depends on the reply text
+src/factonio/repos/publish_merge.py:_merge_refused:In:63444bd9b93d81a782a2	Merge refusal or repeat identity depends on the reply text
+src/factonio/repos/publish_rules.py:_phrase_cause:search:bf796973184e2699a9ce	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:failed_cause:findall:952e8795c38581d6e5e9	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:failed_cause:search:a2a0accf1588912cc9ce	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:failed_cause:startswith:35359a3e72ed60725d01	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:failed_cause:startswith:cc17d0951c2f04bd04ba	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:github_failure:fullmatch:5a9b467557ab09f023ab	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:github_failure:fullmatch:7e9103cdbf8409cf2c6b	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:github_failure>failed_cause:startswith:dfbd6209937a3f4386b4	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:merge_failure:search:2b8f756b58f31357c5c4	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:merge_failure:search:c1972949ee872f1513e8	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:push_refused:search:639b5d99c41fc66f9cf7	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:push_refused:search:9134589277f6beff9576	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:push_refused:search:edf905f3e8db4c2e28f4	Publication or merge outcome inferred from command wording
+src/factonio/repos/publish_rules.py:raised_cause>failed_cause:startswith:0b0181603c23cb005fda	Publication or merge outcome inferred from command wording
+src/factonio/repos/restack.py:_rebase_failure:In:2dc9b098f5b1dcae2841	Restack conflict handling reads Git output instead of the index
+src/factonio/repos/restack.py:_rebase_failure:splitlines:0d62485875a08c70e9b0	Restack conflict handling reads Git output instead of the index
+src/factonio/repos/worktree_prune.py:_is_lock_refusal:In:046cf2ab28fa673c4943	Lock refusal inferred from Git diagnostics
+src/factonio/repos/worktree_prune.py:_is_lock_refusal:In:72467470a8860fe05457	Lock refusal inferred from Git diagnostics
+src/factonio/summaries/outside.py:forge_text:endswith:195a12bd6c0e52e9d521	Publication adapter recognizes a body suffix as its marker
+src/factonio/trail/gate_snapshots.py:_error_fields>classify_gate_error:In:8843d00efa84fde82896	Snapshot failure class depends on message markers
+src/factonio/trail/gate_snapshots.py:classify_gate_error:In:26b1a0bf49fc5b02954b	Snapshot failure class depends on message markers
