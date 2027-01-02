@@ -72,8 +72,15 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         raise OSError("this fixture has no network")
 
 
-def _statement(action: int, first: Any, *_: Any) -> int:
-    if action not in SQL_READS and not (action == sqlite3.SQLITE_PRAGMA and first in PRAGMA_READS):
+def sql_read(action: int, first: Any, second: Any) -> bool:
+    """The ledger bars writes on this connection and checks (never sets) its schema version."""
+    if action == sqlite3.SQLITE_PRAGMA:
+        return first in PRAGMA_READS or (first, second) in (("query_only", "ON"), ("user_version", None))
+    return action in SQL_READS
+
+
+def _statement(action: int, first: Any, second: Any, *_: Any) -> int:
+    if not sql_read(action, first, second):
         _record(f"sql {SQL_NAMES.get(action, action)} {first}")
     return sqlite3.SQLITE_OK
 

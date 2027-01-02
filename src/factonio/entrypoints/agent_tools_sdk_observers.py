@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional
 from hermes_sdk import HookContext, Plugin, Services
 from hermes_sdk.hooks import ApiReceived, Compacted, TurnInput, model, session, turn
 
+from ..foundation.host_bindings import read_host
 from ..foundation.store_kanban import resolve_env_workstream
 from ..foundation.vocabulary import REASONING_EFFORT_LEVELS, WORKER_PROFILE
 from ..metrics.observation import KANBAN_SOURCE, WorkerBinding, worker_binding
@@ -81,7 +82,9 @@ def add_observers(plugin: Plugin, observer: Observer, report: Report) -> None:
     """``report`` gets the hook and one of the fixed outcomes above, never event data."""
     def observe(ctx: HookContext, hook: str, **facts: Any) -> None:
         try:
-            report(hook, _outcome(ctx, observer, hook, facts))
+            # An unbound callback must still report unavailable evidence before it needs any service.
+            with read_host(lambda text: ctx.services.redaction.redact(text)):
+                report(hook, _outcome(ctx, observer, hook, facts))
         except Exception:  # never fail, delay or redirect the turn
             pass
 

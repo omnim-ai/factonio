@@ -17,13 +17,14 @@ from typing import Any
 from unittest import mock
 
 from hermes_sdk import ToolError
-from hermes_sdk.testing import FakeServices, TestHost
+from hermes_sdk.testing import TestHost
 from hermes_sdk.tools import ArgumentError
 
 from factonio.entrypoints.agent_tools_sdk import plugin
 from factonio.foundation.vocabulary import StateUnknown
 from factonio.orchestrator import verify_runs
 from tests import test_status_native as native
+from tests.sdk_services import trial_services
 from tests.test_sdk_advisory import (  # noqa: F401  (loaded here so `-k advisory` selects them)
     TestAdvisoryCommand,
     TestOtherEvidence,
@@ -50,7 +51,7 @@ class _Case(unittest.TestCase):
                 for p in sorted(self.home.rglob("*")) if p.is_file() and p.suffix not in (".db-wal", ".db-shm")}
 
     def sdk(self, args: Any, session: str = "sess_a", **services: Any) -> Any:
-        with TestHost(plugin, services=FakeServices(session_id=session, **services)) as host:
+        with TestHost(plugin, services=trial_services(session_id=session, **services)) as host:
             return host.call_tool(STATUS, args)
 
     def same(self, args: dict[str, Any], session: str = "sess_a") -> dict[str, Any]:
@@ -198,7 +199,7 @@ class TestWorkerDenial(_Case):
         run_args = ({}, {"all": True}, {"workstream": "ws-a"}, {"verify_run_id": "vr_0"})
         with mock.patch.dict(os.environ, env), mock.patch(DOMAIN) as domain, \
                 mock.patch.object(verify_runs, "read_verify_run") as run:
-            with TestHost(plugin, services=FakeServices(session_id="sess_a", **services)) as host:
+            with TestHost(plugin, services=trial_services(session_id="sess_a", **services)) as host:
                 self.assertFalse(host.is_tool_available(STATUS))
                 for args in run_args:
                     reply = host.call_tool(STATUS, args)
@@ -215,7 +216,7 @@ class TestWorkerDenial(_Case):
                 self._denied(env, **services)
 
     def test_worker_denial_starts_when_the_signal_appears(self) -> None:
-        with TestHost(plugin, services=FakeServices(session_id="sess_a")) as host:
+        with TestHost(plugin, services=trial_services(session_id="sess_a")) as host:
             self.assertTrue(host.is_tool_available(STATUS))
             self.assertEqual([c["id"] for c in host.call_tool(STATUS, {})["cards"]], ["t_a"])
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_1"}):

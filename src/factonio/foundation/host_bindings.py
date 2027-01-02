@@ -5,7 +5,11 @@ decision starts. A leaf, so binding loads no consumer."""
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, ContextManager, Mapping, NamedTuple, Optional
 
 Listener = Callable[[dict[str, Any]], None]
@@ -98,7 +102,22 @@ def set_plugin_host(ctx: Any) -> None:
         _PLUGIN_LLM["host"] = ctx
 
 
+_READ_HOST: ContextVar[Any] = ContextVar("factonio_read_host", default=None)
+
+
+@contextmanager
+def read_host(redact: Callable[[str], str]) -> Iterator[None]:
+    """Only this invocation's filter, never the registered host or another concurrent call's services."""
+    token = _READ_HOST.set(SimpleNamespace(redact_text=lambda text, *, force: redact(text)))
+    try:
+        yield
+    finally:
+        _READ_HOST.reset(token)
+
+
 def get_plugin_host() -> Any:
-    """The bound host plugin context, else ``None``."""
+    """The invocation's host when scoped, otherwise the registered plugin context or ``None``."""
+    if (host := _READ_HOST.get()) is not None:
+        return host
     with _PLUGIN_LLM_LOCK:
         return _PLUGIN_LLM.get("host")

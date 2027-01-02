@@ -6,7 +6,9 @@ from unittest import mock
 
 from factonio import ledger, trail
 from factonio.config.config import run_data_dir
+from factonio.repos import push_messages
 from factonio.repos.publish_remote import push_commit
+from factonio.summaries import outside
 from factonio.verification.retry_assessment import parse_promise_digest
 from tests import _promise_world as pw
 from tests.test_limit_choice import LimitCase
@@ -117,6 +119,19 @@ class TestTold(LimitCase):
                 pw._git(tree, "commit", "--amend", "-qm", "fix: log")
                 metadata = {"head_sha": pw._git(tree, "rev-parse", "HEAD"), "branch": j.branch}
                 self.assertTrue(w.work(j.last("build").id, metadata=metadata)["ok"])
+
+    def test_a_commit_message_is_located_without_quoting_it(self):
+        secret = "Kx9fWq7mZtPv2"
+        with mock.patch.object(outside, "current_names", lambda: {"refund-twice.md"}), \
+                mock.patch.object(outside, "installation_roots", lambda: {"/workspace/app"}):
+            for message, where in (("fix: one\n\nIt makes refund-twice.md pass.", "line 3, word 3"), ("refund-twice.md", "line 1, word 1"),
+                                   ("fix: a hold\nout/one.md case", "across multiple lines"),
+                                   (f"fix: read\n\nThe setting DB_PASSWORD={secret} is gone.", "line 3, character 25"),
+                                   ("fix: log\n\nIt goes to /home/ann/app.log now.", "line 3, character 12 after ‘It goes to’")):
+                with self.subTest(message=message):
+                    shown = push_messages.outgoing(message)
+                    self.assertNotEqual(shown, message)
+                    self.assertEqual(push_messages._location(message, shown), where)
 
     def test_trail_projects_each_rows_own_scenarios_in_all_formats(self):
         with isolated_hermes_home(stores=True):

@@ -16,6 +16,7 @@ from typing import Annotated, Any, Callable, Literal, Optional
 from hermes_sdk import Plugin, Services, ToolCall, ToolError, ToolParams
 from pydantic import AfterValidator, BeforeValidator, Field
 
+from ..foundation.host_bindings import read_host
 from ..foundation.vocabulary import PLUGIN_ID
 from .agent_tools import register_tools
 from .agent_tools_common import json_err, json_ok, ToolSpec
@@ -117,7 +118,8 @@ def factonio_status(call: ToolCall, params: StatusParams) -> dict[str, Any] | To
     handler = _native_handler(call.services, STATUS_TOOL.name)  # again here: a direct call never consults `available`
     if handler is None:
         return _withheld(STATUS_TOOL.name)
-    reply: dict[str, Any] = json.loads(handler(params.model_dump(exclude_unset=True), session_id=call.session_id))
+    with read_host(call.services.redaction.redact):
+        reply: dict[str, Any] = json.loads(handler(params.model_dump(exclude_unset=True), session_id=call.session_id))
     return reply
 
 
@@ -125,7 +127,8 @@ def factonio_evaluate_panel(call: ToolCall, params: PanelParams) -> dict[str, An
     handler = _native_handler(call.services, EVALUATE_PANEL_TOOL.name)
     if handler is None:
         return _withheld(EVALUATE_PANEL_TOOL.name)
-    reply: dict[str, Any] = json.loads(handler(params.model_dump(exclude_unset=True)))
+    with read_host(call.services.redaction.redact):
+        reply: dict[str, Any] = json.loads(handler(params.model_dump(exclude_unset=True)))
     return reply
 
 
@@ -143,14 +146,13 @@ def _silent_arena(params: ArenaParams) -> str:
 def factonio_evaluate_arena(call: ToolCall, params: ArenaParams) -> dict[str, Any] | ToolError:
     if _native_handler(call.services, EVALUATE_ARENA_TOOL.name) is None:
         return _withheld(EVALUATE_ARENA_TOOL.name)
-    reply: dict[str, Any] = json.loads(_silent_arena(params))
+    with read_host(call.services.redaction.redact):
+        reply: dict[str, Any] = json.loads(_silent_arena(params))
     return reply
 
 
 factonio_status.__doc__ = STATUS_TOOL.description
-# The native text up to the effect this trial leaves out; `tests/sdk_contract.py` pins the result.
-factonio_evaluate_panel.__doc__ = (
-    f"{EVALUATE_PANEL_TOOL.description.partition(', and records ')[0]}. Records nothing.")
+factonio_evaluate_panel.__doc__ = f"{EVALUATE_PANEL_TOOL.description} Records nothing."
 factonio_evaluate_arena.__doc__ = (
     f"{EVALUATE_ARENA_TOOL.description.partition(' spawn_judge=true ')[0]} Creates no judge Card and notifies nobody.")
 

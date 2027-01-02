@@ -34,6 +34,7 @@ from factonio.metrics import observation as obs
 from factonio.metrics import observation_store as store
 from factonio.metrics import worker_observation as wo
 from tests import test_insights_observation as native
+from tests.sdk_services import trial_services
 from tests.test_insights_observation import CHILD, MAIN, ROTATED, SECRET, TASK, TURN, TURN2, _call, _compaction, _env, _turn
 
 TURN_HOOK, COMPACTION_HOOK, CALL_HOOK = turn.before_start, session.compacted, model.request.finished
@@ -79,10 +80,10 @@ class _Observed(native._HookCase):
     @staticmethod
     def services(session_id: str = MAIN, **changes: Any) -> FakeServices:
         """What Hermes tells a plugin in the worker's own turn."""
-        host = {key: changes.pop(key) for key in ("profile", "process_role", "models") if key in changes}
+        host = {key: changes.pop(key) for key in ("profile", "process_role", "models", "redaction") if key in changes}
         own = {"source": "kanban", "kanban_task_id": TASK, **changes}
-        return FakeServices(**{"profile": "factonio", "process_role": "worker", **host},
-                            session=FakeSession(session_id, **own))
+        return trial_services(**{"profile": "factonio", "process_role": "worker", **host},
+                              session=FakeSession(session_id, **own))
 
     def deliver(self, hook: Any, payload: dict[str, Any], env: Optional[dict[str, str]] = None, **facts: Any) -> str:
         """How far one event got: the trial's outcome, Hermes's own refusal to build it, or no callback at all."""
@@ -407,13 +408,23 @@ class TestFailure(_Observed):
             self.compare(case, functools.partial(self.call, case, api_duration=value), sdk.OFFERED, LOST, LOST)
 
     def test_observer_failure_never_reaches_the_turn(self) -> None:
+        from hermes_sdk.testing import FakeRedaction
+        from factonio.foundation import host_bindings, private_text
+
+        previous = host_bindings.get_plugin_host()
+        shown: list[str] = []
+
         def fail(*_: Any) -> None:
+            shown.append(private_text.for_reader("hook marker", ()))
             raise RuntimeError(SECRET)
 
         broken = trial(self.sdk_observer, fail)
-        with mock.patch.dict(os.environ, _env()), TestHost(broken, services=self.services()) as host:
+        services = self.services(redaction=FakeRedaction(secrets=["marker"]))
+        with mock.patch.dict(os.environ, _env()), TestHost(broken, services=services) as host:
             for hook, payload in ((TURN_HOOK, _turn()), (COMPACTION_HOOK, _compaction("", MAIN)), (CALL_HOOK, _payload("a"))):
                 self.assertEqual(host.fire_hook(hook, payload), [None])
+                self.assertIs(host_bindings.get_plugin_host(), previous)
+        self.assertEqual(shown, ["hook [REDACTED]"] * 3)
         gone: dict[str, Any] = {}
         self.sdk_observer = self._observer(attribution=native._boards(gone))
         self.plugin = trial(self.sdk_observer, lambda hook, outcome: self.outcomes.append((hook, outcome)))
