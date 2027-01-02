@@ -16,7 +16,11 @@ TEXT_MAX_CHARS = 200
 PATH_MAX_CHARS = 4096
 _CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f]")
 _PATH_ESCAPE_RE = re.compile(r"(\\\\|\\x[0-9a-f]{2})")
-_TERMINAL_CONTROL_RE = re.compile("[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _terminal(line: str) -> bool:
+    """A control character that is not a tab or a carriage return."""
+    return any(ch not in "\t\r" for ch in _CONTROL_RE.findall(line))
 
 
 def preview(text: str, limit: int) -> Optional[str]:
@@ -28,7 +32,7 @@ def preview(text: str, limit: int) -> Optional[str]:
 
 
 def served_text(value: Any, limit: int = TEXT_MAX_CHARS, roots: Sequence[str] = ()) -> Optional[str]:
-    if not isinstance(value, str) or any(_TERMINAL_CONTROL_RE.search(line) for line in value.split("\n")):
+    if not isinstance(value, str) or any(_terminal(line) for line in value.split("\n")):
         return None
     return preview(for_reader(value, names=()), limit)
 
@@ -61,7 +65,7 @@ def served_lines(value: str | bytes, names: Optional[Sequence[str]], *, max_byte
     projected: str = for_reader(text, names)
     lines = projected.split("\n")
     for i, line in enumerate(lines):
-        if _TERMINAL_CONTROL_RE.search(line) or (not complete and i == len(lines) - 1):
+        if _terminal(line) or (not complete and i == len(lines) - 1):
             lines[i] = HOLDOUT_REDACTED
     out = "\n".join(lines)
     served, trimmed = trim_utf8(out, max_bytes)

@@ -67,7 +67,11 @@ _SECRET = set("passwort kennwort senha contraseña contrasena token secret signa
 _MANY = {"passwords": "password", "secrets": "secret", "credentials": "credential"}
 _DESCRIBES = set("usage used limit budget type required has is count expires expired expiry ttl status enabled policy length max min mode name version hint".split())
 _ORDINARY = set("list tuple set dict sequence iterable mapping true false yes no on off null none undefined required optional missing invalid expired inherit read write "
-                "string str number int bool boolean object any unknown".split())
+                "string str number int bool boolean object any unknown include omit same-origin masked hidden visible shown".split())
+# The name of a method, the colour `blue-500`, and a word with a number such as `base64`.
+_KIND = re.compile(r"(?i)(?:hmac-?)?sha-?\d+|[hrpe]s\d{3}|ed25519|rsa\d*|oauth2?")
+_COLOUR = re.compile(r"[a-z]+(?:-[a-z]+)*-\d{1,4}")
+_NUMBERED = re.compile(r"[a-zA-Z]+(?:[-_][a-zA-Z]+)*[-_]?\d[\d.]{0,4}|v?\d[\d.]*")
 _ENDS = ("password", "passwd", "passphrase", "apikey", "accesstoken", "authtoken", "secretkey")  # PGPASSWORD is one word
 # These are often ordinary, so the value decides.
 _MAYBE = {"key", "code", "auth", "session", "cookie"}
@@ -126,6 +130,8 @@ def _one_time_code(value: str) -> bool:
 
 def _secret_field(name: str, value: str) -> bool:
     words = _words(name)
+    if _pass(name):
+        return _named(name, value)
     if value.lower() in _ORDINARY or words & _DESCRIBES:
         return _random(value, True)
     return bool(_strong(words) or words & _MAYBE and (_one_time_code(value) or _random(value, True)) or _random(value, False))
@@ -136,9 +142,16 @@ def _strong(words: frozenset[str]) -> bool:
                 or any(w.endswith(_ENDS) for w in words))
 
 
+def _pass(name: str) -> bool:
+    """`DB_PASS` and `smtpPass`. The word alone counts tests."""
+    return bool(re.search(r"[a-zA-Z\d][-_.](?i:pass)$|[a-z\d]Pass$", name))
+
+
 def _named(name: str, value: str) -> bool:
     """The same for a field in prose, code or data, where `key` and `code` mostly name something ordinary."""
     words = _words(name)
+    if _pass(name):
+        return value.lower() not in _ORDINARY and not re.fullmatch(r"[\d.,_ ]*", value) and (name.isupper() or _chosen(value))
     strong = _strong(words) or name.lower() in ("cookie", "set-cookie")
     if value.lower() in _ORDINARY or words & _DESCRIBES:
         return strong and _random(value, True)
@@ -148,18 +161,24 @@ def _named(name: str, value: str) -> bool:
 def _may_name(name: str) -> bool:
     """Whether a field of this name can hold a secret at all, whatever its value."""
     words = _words(name)
-    return _strong(words) or bool(words & _MAYBE) or name.lower() in ("cookie", "set-cookie")
+    return _strong(words) or bool(words & _MAYBE) or name.lower() in ("cookie", "set-cookie") or _pass(name)
 
 
 _PARAM = re.compile(r'''([?#&])([^?#&=]*+=(?:"[^"]*"|'[^']*'|[^&#]*)|[^?#&]+)''')
-_TOKEN = (r"(?<![\w-])(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|ASIA|AIza)[\w-]{8,}"
+_TOKEN = (r"(?<![a-zA-Z\d])(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|ASIA|AIza)[\w-]{8,}"
           r"|(?:[sr]k_(?:live|test)_|whsec_|shp(?:at|ss|ca|pa)_|hf_|dop_v1_|SG\.)[\w.-]{16,}|npm_[a-zA-Z0-9]{20,}|eyJ[\w-]{8,}\.[\w-]+\.[\w-]*)")
 _FIELD = re.compile(r'''(?<![\w.-])(?P<name>[\w.-]++)(?:\\*["']|\*\*)?[ \t]*+(?P<op>:=|=|:(?!//)|\|(?=[ \t]*[^\s|]+[ \t]*\|)|>(?=[^<>\s]+</))(?!=)>?(?:\*\*)?[ \t]*+(?:\\\r?\n[ \t]*+)?''')
 # A value that only refers to one, as in code and settings.
-_REFERENCE = re.compile(r"[$<{]|(?:process\.env|import\.meta|os\.environ|env|config|settings|secrets|self|this|req|request|options|props)\.")
+_REFERENCE = re.compile(r"(?:process\.env|import\.meta|os\.environ|config|settings|secrets|self|this|req|request|options|props|env)\.")
 # `-p` is a password only for these programs; `password is ...` and `token ...` are prose.
 _LOGIN = re.compile(r"\b(?:mysql\w*|mariadb|sshpass|login)\b[^;&|\n]*$")
-_SAID = (r"(?i:(?<![\w-])(?P<said>password|passwd|passphrase|passwort|kennwort|senha|contraseña|token|secret|key|otp|pin|passcode|\w+_(?:key|token|secret|password))"
+# Here only the place says what the value is.
+_PLACED = (r"\bhtpasswd[ \t]+(?=(?:-\w+[ \t]+)*-\w*b)(?:-\w+[ \t]+)*(?:[^\s;&|]+[ \t]+){1,2}(?P<last>[^\s;&|]+)(?=[ \t]*(?:[;&|\r\n\"'`]|$))"
+           r"|(?i:\bsetx[ \t]+(?:/m[ \t]+)?\w*(?:pass(?:word)?|token|secret|key)[ \t]+)(?P<set>\"[^\"\r\n]*\"|[^\s\"'`]+)"
+           r"|(?i:<input\b[^<>]*\btype=[\"']?password\b[^<>]*\bvalue=)(?P<input>\"[^\"]*\"|'[^']*'|[^\s<>\"']+)")
+# Who logs in to an address. A password can hold anything but a space or a quote; a number after the colon is a port.
+_ACCOUNT = r"""(?P<account>(?<![\w+.-])[A-Za-z][\w+.-]*+://[^\s/:@"'`]*:(?!\d+(?:[/?#]|$))[^\s"'`]+@[^\s"'`<>]*)"""
+_SAID = (r"(?i:(?<![\w-])(?P<said>password|passwd|passphrase|passwort|kennwort|senha|contraseña|token|secret|key|otp|(?:your|my)[ \t]+pin|passcode|\w+_(?:key|token|secret|password))"
          r"(?:\t+|[ \t]+(?P<be>(?:is|was|é|ist|es)[ \t]+)?))")
 
 
@@ -169,6 +188,15 @@ def _embedded(value: str) -> bool:
 
 # Offsets in one reading, and what was found there.
 _Span = tuple[int, int, str]
+
+
+def _random_part(parts: Sequence[str]) -> bool:
+    hinted = False  # by this part, or by one before it
+    for part in parts:
+        hinted = hinted or bool(_words(part) & _HINT)
+        if len(part) >= 16 and _random(part, hinted):
+            return True
+    return False
 
 
 def _address(raw: str, folders: Sequence[str], credential: Callable[[str], object], depth: int = 0) -> Iterator[_Span]:
@@ -187,8 +215,7 @@ def _address(raw: str, folders: Sequence[str], credential: Callable[[str], objec
 
     if (depth > 3 or "@" in authority
             or any(re.fullmatch(domain, host) and re.match(start, path, re.I) for domain, start in _SERVICES)
-            or not public and any(
-                _random(p, bool(_words("-".join(parts[:i + 1])) & _HINT)) for i, p in enumerate(parts) if len(p) >= 16)):
+            or not public and _random_part(parts)):
         yield 0, len(raw), "secret"
         return
     kind = nested(plain if re.search(r"[?#&]", plain) else path, r"[?#&]")
@@ -211,7 +238,18 @@ _View = tuple[str, Sequence[tuple[int, int]]]
 _ESCAPE = re.compile(r"%[c-fC-F][\da-fA-F](?:%[89aAbB][\da-fA-F]){1,3}|%[\da-fA-F]{2}|\\/")
 
 
-def _rewrite(view: _View, pattern: re.Pattern[str]) -> _View:
+_WRITTEN = re.compile(r"\\+(?:(?:u001[bB]|x1[bB]|033|e)\[[\d;]*m|[nrt]|u[\da-fA-F]{4})")
+
+
+def _spoken(written: str) -> str:
+    plain = written.lstrip("\\")
+    if plain in ("n", "r", "t"):
+        return "\t" if plain == "t" else "\n"
+    ch = "" if "[" in plain else chr(int(plain[1:], 16))
+    return ch if ch.isprintable() and ch else "\n"
+
+
+def _rewrite(view: _View, pattern: re.Pattern[str], read: Callable[[str], str] | None = None) -> _View:
     text, positions = view
     out, at = [], 0
     indices: list[tuple[int, int]] = []
@@ -219,8 +257,8 @@ def _rewrite(view: _View, pattern: re.Pattern[str]) -> _View:
         start, end = match.span()
         out.append(text[at:start])
         indices.extend(positions[at:start])
-        if pattern is _ESCAPE:
-            part = _escape(match[0])
+        if read:
+            part = read(match[0])
             out.append(part)
             indices.extend([(positions[start][0], positions[end - 1][1])] * len(part))
         at = end
@@ -252,34 +290,45 @@ _BREAKS = dict.fromkeys(map(ord, "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"), "\n")
 
 def _views(text: str) -> Iterator[_View]:
     yield text, ()
-    if text.isascii() and text.isprintable() and "%" not in text and r"\/" not in text:
+    written = _WRITTEN.search(text)
+    if text.isascii() and text.isprintable() and "%" not in text and r"\/" not in text and not written:
         return
     positions = [(i, i + 1) for i in range(len(text))]
+    # A rare line break can also begin a line of its own.
+    starts: list[_View] = [(t, positions) for t in dict.fromkeys((text, text.translate(_BREAKS)))]
+    if written:
+        starts.append(_rewrite(starts[0], _WRITTEN, _spoken))
     seen = {text}
-    # A control can split a percent escape, or be encoded itself. Check both orders. A rare line break can also begin a line of its own.
-    for start in dict.fromkeys((text, text.translate(_BREAKS))):
-        for ansi in (None, False, True):
-            view: _View = (start, positions)
-            unusual = False
-            for _ in range(6):
-                if not (view[0].isascii() and view[0].isprintable()):
-                    unusual = True
-                    if ansi is not None:
-                        view = _fold(view, ansi)
-                if view[0] not in seen:
-                    seen.add(view[0])
-                    yield view
-                if (plain := _rewrite(view, _ESCAPE)) is view:
-                    break
-                view = plain
-            if not unusual:
-                break  # nothing to fold on the way, so the other orders read the same
+    for start in starts:
+        for view in _readings(start):
+            if view[0] not in seen:
+                seen.add(view[0])
+                yield view
+
+
+def _readings(start: _View) -> Iterator[_View]:
+    """A control can split a percent escape, or be encoded itself. Check both orders."""
+    for ansi in (None, False, True):
+        view, unusual = start, False
+        for _ in range(6):
+            if not (view[0].isascii() and view[0].isprintable()):
+                unusual = True
+                if ansi is not None:
+                    view = _fold(view, ansi)
+            yield view
+            if (plain := _rewrite(view, _ESCAPE, _escape)) is view:
+                break
+            view = plain
+        if not unusual:
+            break  # nothing to fold on the way, so the other orders read the same
 
 
 _QUOTE = "|".join(rf"{q}(?:[^\\{q}\r\n]|\\.)*+{q}?" for q in "\"'`")
 # A word, a quoted text, and a quoted text inside JSON that is itself a text.
-_VALUE = re.compile(rf'''(?:{_QUOTE}|\\+"(?:(?!\\+")[^\r\n])*+(?:\\+")?|[^\s"'`<>()[\]{{}},;]{{1,256}})''')
-_REST = re.compile(r'''[^\s"'`<>()[\]{},;]*''')  # a longer word is judged by its start and goes as a whole
+_VALUE = re.compile(rf'''(?:{_QUOTE}|\\+"(?:(?!\\+")[^\r\n])*+(?:\\+")?|[^\s"'`]{{1,256}})''')
+_REST = re.compile(r'''[^\s"'`]*''')  # a longer word is judged by its start and goes as a whole
+# Where a word without quotes ends before the next space: at the next field, at a tag, or at what was withheld before.
+_NEXT = re.compile(r"[,;&](?=[\w.-]+[:=]\S)|<(?=/|[a-z]+[\s/>])|" + re.escape(MARK[:10]))
 _BLOCK = re.compile(r"[|>][+-]?\d?[ \t]*\r?\n(?:[ \t]+[^\n]*(?:\n|\Z))+")  # YAML: the indented lines are the value
 _AUTH = re.compile(r"(?i)(?:bearer|basic|token)\b[ \t]+")
 _KEY_BLOCK = r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)"
@@ -295,9 +344,10 @@ def _scanners(folders: Sequence[str]) -> tuple[re.Pattern[str], re.Pattern[str]]
     quoted = re.compile("|".join(rf"(?<={q})(?:{start})[^{q}\r\n]*" for q in "\"'`"))
     return re.compile("|".join((
         _KEY_BLOCK, _TOKEN,
+        _PLACED, _ACCOUNT,
         rf"(?P<path>(?:(?<![\w./~-])|(?<=\s-[a-zA-Z]))(?:{start}){_PATH_END}|(?<![a-zA-Z\d])(?i:file):/{_PATH_END})",
         _ADDRESS, rf"(?P<uri>(?<![\w+.-])[A-Za-z][\w+.-]*+://{_PATH_END})",
-        r"(?i:(?<![\w-])(?P<auth>bearer|-u|--user|--password|--token)(?:[ \t]+|=))", r"(?<=\s)(?P<flag>-p)[ \t]*", _FIELD.pattern, _SAID,
+        r"(?i:(?<![\w-])(?P<auth>bearer|-u|--user|--[\w-]*(?:pass(?:word|wd|phrase)?|pwd|token|secret|credentials?|(?:api|access|private|secret)[-_]?key))(?:[ \t]+|=))", r"(?<=\s)(?P<flag>-p)[ \t]*", _FIELD.pattern, _SAID,
     ))), quoted
 
 
@@ -312,19 +362,57 @@ def _assignment(m: re.Match[str]) -> int:
     if name and (block := _BLOCK.match(text, at)):
         return block.end() - block[0].endswith("\n") if _named(name, block[0].split("\n", 1)[1].strip()) else 0
     v = _VALUE.match(text, scheme.end() if scheme else at)
-    if not v or not re.search(r"\w", v[0]) or not scheme and (_REFERENCE.match(v[0]) or text[v.end():v.end() + 1] == "("):
+    if not v or not re.search(r"\w", v[0]) or not scheme and _refers(text, v):
         return 0
-    plain = v[0].strip("\"'`")
+    plain = text[v.start():_trimmed(text, v, v.end())].strip("\"'`")
+    if not re.search(r"\w", plain):
+        return 0
     if kinds.get("said"):
         found = _told(m, plain)
     elif kinds.get("flag"):
         found = bool(_LOGIN.search(text[max(0, m.start() - 200):m.start()]))
     elif option:
-        found = ":" in v[0] if option in ("-u", "--user") else option != "bearer" or bool(
-            re.match(r"[\w.~+/-]{8,}", plain)) and not plain.rstrip(".:").isalpha()
+        found = ":" in v[0] if option in ("-u", "--user") else not _speaks_of(text, v, plain) if option != "bearer" else bool(
+            re.match(r"[\w.~+/-]{8,}", plain) and not plain.rstrip(".:").isalpha() or len(plain) >= 8 and _chosen(plain))
     else:
         found = bool(scheme) or _field_value(m, v, plain)
-    return _shell_word(text, v) if found else 0
+    return _trimmed(text, v, _shell_word(text, v)) if found else 0
+
+
+def _refers(text: str, v: re.Match[str]) -> bool:
+    """Whether the word is a variable, a placeholder or a call, and not a password that begins like one."""
+    word, line = v[0], text[v.start():v.start() + 400].split("\n", 1)[0]
+    if _REFERENCE.match(word):
+        return True
+    if word[0] == "$":
+        name = re.match(r"\$(?:[A-Za-z_]\w*|\d(?!\w)|[{(@*#?!])", word)
+        return name is not None and not _cased(name[0])
+    if word[0] == "<":
+        named = re.match(r"<([A-Za-z][\w .:/|-]*)/?>", line)
+        return named is not None and not _cased(named[1])
+    if word[0] in "{[(":
+        return not _cased(word) or bool(re.match(r"[\[{(]+[\"'\s]", line))
+    return bool(re.match(r"[A-Za-z_][\w.]*\((?:[^\n]*\)|\s*$)", line)) and not _cased(word)
+
+
+def _cased(text: str) -> bool:
+    """Capitals, small letters and digits mixed in one word. A name such as `createSha256` is made of words with a number after them."""
+    return any(re.search(r"[A-Z]", w) and re.search(r"[a-z]", w) and re.search(r"\d", w) and not re.fullmatch(r"(?:[A-Z]?[a-z]{2,}\d{0,4}|[A-Z]+\d{0,4}|_)+", w)
+               for w in re.findall(r"\w{6,}", text))
+
+
+def _speaks_of(text: str, v: re.Match[str], plain: str) -> bool:
+    """`the --token flag`: an option in a sentence, with an ordinary word after it."""
+    return v[0].isalpha() and v[0].islower() and (bool(_MORE.match(text, v.end())) or plain in ("flag", "option", "argument", "parameter"))
+
+
+def _trimmed(text: str, v: re.Match[str], stop: int) -> int:
+    """Where the value ends. Without quotes that is the next space: a password can hold any sign. What closes the text around it stays."""
+    if re.match(r"[\"'`]|\\+\"", v[0]) or text[stop - 1] in "\"'`":
+        return stop
+    if more := _NEXT.search(text, v.start() + 1, stop):
+        stop = more.start()
+    return v.start() + len(text[v.start():stop].rstrip(")]}>,;.:!?*"))
 
 
 def _chosen(value: str) -> bool:
@@ -335,15 +423,15 @@ def _chosen(value: str) -> bool:
 def _told(m: re.Match[str], plain: str) -> bool:
     """A secret after its name in a sentence, a table of tabs or a `.netrc`: there the value has to look like one."""
     said, text = m["said"].lower(), m.string
-    if said in ("otp", "pin", "passcode"):
+    if said in ("otp", "passcode") or said.endswith("pin"):
         return bool(m["be"] and re.fullmatch(r"\d{4,8}[.,!]?", plain))
     named = m["be"] or "\t" in m[0] or re.search(r"\blogin[ \t]+\S+[ \t]+$", text[max(0, m.start() - 200):m.start()])
-    return _random(plain, "_" in said) or bool(named and _words(said) & (_SECRET - {"token", "secret"}) and _chosen(plain))
+    return _random(plain, "_" in said) or _cased(plain) or bool(named and _words(said) & (_SECRET - {"token", "secret"}) and _chosen(plain))
 
 
 def _shell_word(text: str, v: re.Match[str]) -> int:
     """Where the word ends: a shell joins `a"b c"` and `'a'\\''b c'` into one."""
-    rest = _REST.match(text, v.end()) if len(v[0]) == 256 and v[0][0] not in "\"'`\\" else None
+    rest = _REST.match(text, v.end()) if len(v[0]) == 256 and not re.match(r"[\"'`]|\\+\"", v[0]) else None
     end = rest.end() if rest else v.end()
     while more := re.compile(r"""\\(['"])(?=\1)|(?=["'])""").match(text, end):
         quote = re.compile(_QUOTE).match(text, more.end())
@@ -366,13 +454,36 @@ def _field_value(m: re.Match[str], v: re.Match[str], plain: str) -> bool:
         return _strong(_words(name)) and _chosen(plain)
     if plain == "0":  # "no token: 0 of them"
         return False
-    longest = 6 if any(w.startswith("pass") or w.endswith(_ENDS) for w in _words(name)) else 30  # a password can be a word
-    sentence = m["op"] == ":" and text[v.start() - 1].isspace() and len(v[0]) <= longest and v[0].isalpha() and _MORE.match(text, v.end())
-    return not sentence and _named(name, plain)
+    if not _named(name, plain):
+        return False
+    first = re.split(r"[|,;()<\[]", plain, maxsplit=1)[0]
+    if first.lower() in _ORDINARY or _KIND.fullmatch(plain):
+        return _random(plain, True)
+    return not _prose(m, v, plain) or _random(plain, True) or _chosen(plain) and (_password(name) or not _NUMBERED.fullmatch(plain))
+
+
+def _password(name: str) -> bool:
+    return any(w.startswith("pass") or w in ("pwd", "senha", "kennwort") or w.endswith(_ENDS) for w in _words(name))
+
+
+def _prose(m: re.Match[str], v: re.Match[str], plain: str) -> bool:
+    """Whether this is a sentence, such as `use the design token: blue-500`, and not a setting: there the value has to look like a
+    secret. `DB_PASSWORD`, `"token"` and a line of its own are settings."""
+    text, name = m.string, m["name"]
+    if not (name.isalpha() and name[1:].islower()) or text[m.end("name")] in "\"'\\" or text[v.end():v.end() + 1] in ("'", '"') or "=" in plain:
+        return False
+    if not _password(name) and (_COLOUR.fullmatch(plain) or re.fullmatch("[a-z]{1,4}", plain)):
+        return True
+    if m["op"] != ":" or not text[v.start() - 1].isspace():
+        return False
+    before = re.sub(r"^[\s>*+-]*(?:export[ \t])?", "", text[max(0, m.start("name") - 200):m.start("name")].rpartition("\n")[2])
+    return bool(_MORE.match(text, v.end())) or not _password(name) and bool(re.search(r"[\w\]][ \t*_]*$", before))
 
 
 # A path into the directory of the scenarios, or to it: `/x/holdout` and `runs/x/holdout`, but not a repository, a branch or an address.
-_SCENARIO = re.compile(r"(?<!\w)" + HOLDOUT_PATH_RE.pattern + r"|(?:(?<![\w:/.~-])[~/]|(?<![\w/-])runs/)[^\s\"'`]*/holdouts?(?![\w./-])", re.I)
+# `data/holdout/` is a part of a data set, and "hold out/in" a pair of words.
+_SCENARIO = re.compile(r"(?<![^\W_])(?<!\bdata/)(?<!\bdataset/)(?<!\bdatasets/)(?<!\bsplits/)(?!hold out/(?:in|up|on|off|down)\b(?![./-]))" + HOLDOUT_PATH_RE.pattern
+                       + r"|(?:(?<![\w:/.~-])[~/]|(?<![\w/-])runs/)[^\s\"'`]{0,400}?/holdouts?(?:/|(?![\w./-]))", re.I)
 
 
 def _in_directory(text: str) -> bool:
@@ -404,6 +515,8 @@ def _classify(text: str, scans: tuple[re.Pattern[str], re.Pattern[str]], folders
             raw = m[0].rstrip(".,;:!?)]}*")
             for a, b, kind in _address(raw, folders, _embedded):
                 yield m.start() + a, m.start() + b, kind
+        elif part := next((k for k in ("last", "set", "input") if m[k]), None):
+            yield *m.span(part), "secret"
         else:
             yield m.start(), m.end(), "secret"
 
@@ -428,7 +541,10 @@ def _listed(text: str) -> Iterator[tuple[int, int]]:
     """In a text that is JSON, a list or an object can follow the name of a secret: where the strings in it stand."""
     try:
         data = json.loads(text) if text.lstrip()[:1] in ("{", "[") else None
-    except (ValueError, RecursionError):
+    except ValueError:
+        return
+    except RecursionError:  # nobody writes such a text by hand, and nobody can tell what is in it
+        yield 0, len(text)
         return
     worded = _worded(data)
     found: set[str] = set()
@@ -467,7 +583,7 @@ class _Rule:
         if roots is None:
             self.folders = [r"^/"]  # An absolute parameter, not the slash in an ordinary web address.
         cases = {normalize("NFKC", t).casefold() for name in names for t, _ in _views(name) if t.strip()}
-        self.scenario = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, cases)) + r")(?!\w)") if cases else None
+        self.scenario = re.compile(r"(?<![^\W_])(?:" + "|".join(map(re.escape, cases)) + r")(?![^\W_])") if cases else None
         self.outside = outside
         self.short = lru_cache(maxsize=1 << 13)(self.read)
 

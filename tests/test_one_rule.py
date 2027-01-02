@@ -186,6 +186,29 @@ class TestOneRule(unittest.TestCase):
                 with self.subTest(text=text, who=who):
                     self.assertEqual(left, text)
 
+    def test_what_two_reviewers_found(self) -> None:
+        """Findings L1 to L6 and L10 of #983: each text, and what may not be left of it."""
+        key, long = "Kx9f" + "Wq7mZtPv2", "aB3x" * 120
+        for text, secret in ((f"DB_PASSWORD=${key}", key), ("password: Kx9f(Wq7mZtPv2", "Wq7m"), ("postgres://app:Kx9[Wq7mZtPv2" + "@db.internal/x", "Wq7m"),
+                             ('{"log":"start\\ntoken=' + key + '"}', key), ('{"log":"start\\tcookie=' + key + 'aB4cD6e"}', key), ('"out\\n' + "gh" + "p_" + "a1B2" * 9 + '"', "a1B2"),
+                             (f"DB_PASS={key}", key), (f"deploy --api-key {key}", key), (f"deploy --secret {key}", key), (f'"aws_session_token=\\n{long}"', "aB3x"),
+                             ("htpasswd -b /etc/nginx/.htpasswd admin Sunny-Day-42x", "Sunny"), ("setx /M DB_PASSWORD swordfish", "swordfish"),
+                             ('<input type="password" value="swordfish">', "swordfish"), ('{"a":' * 100_000 + '{"passwords":["swordfish blue"]}' + "}" * 100_000, "swordfish")):
+            for who, left in readers(text).items():
+                with self.subTest(text=text[:60], who=who):
+                    self.assertNotIn(secret, left)
+        for text in ('"FAIL\\nrefund-twice.md: 403"', "_refund-twice.md_", '"FAIL\\nholdout/a1-secret-case.md: 403"', "runs/data/holdout/a1.md", "see holdout/a1.md"):
+            self.assertEqual(for_reader(text, NAMES), WITHHELD_BARRIER, text)
+
+    def test_ordinary_words_reach_the_builder(self) -> None:
+        """Finding M1 of #983: a plan, a request and a Build Card keep these word for word."""
+        for text in ("Use the design token: blue-500 for the button", "Passwords: show/hide toggle", "credentials: 'include'", "Return 401 when token=abc",
+                     "signature: sha256 over the body", "The pin is 1234", "data/holdout/labels.csv", "Keep split data/holdout/ apart", "Move the hold out/in toggle",
+                     "the --token flag is required", "token = createHmacSha256(body)", "prerefund-twice.md"):
+            for who, left in readers(text).items():
+                with self.subTest(text=text, who=who):
+                    self.assertEqual(left, text)
+
     def test_a_rare_line_break_hides_nothing(self) -> None:
         for gap in "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029":
             self.assertEqual(set(readers(f"0{gap}ho\x1b[31mldout/x").values()), {WITHHELD_BARRIER}, repr(gap))
