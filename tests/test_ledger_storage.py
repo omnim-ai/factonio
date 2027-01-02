@@ -102,7 +102,7 @@ class TestStorage(unittest.TestCase):
         [first] = ledger.append("w", lambda _: [ledger.New("note.recorded", "system", {"text": "a"}, key="k")])
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("PRAGMA recursive_triggers=OFF")
-            for conflict in ({"seq": first.seq}, {"id": first.id}, {"stream": "w"}, {"key": "k"}):
+            for conflict in ({"seq": first.seq}, {"id": first.id}, {"stream": "w"}, {"key": first.key}):
                 values = {"seq": 2, "id": "e_123456789abc", "stream": "x", "key": None, **conflict}
                 with self.subTest(conflict=conflict), self.assertRaises(sqlite3.IntegrityError):
                     db.execute("INSERT OR REPLACE INTO events SELECT :seq,:id,:stream,n,type,v,at,actor,cause,:key,data "

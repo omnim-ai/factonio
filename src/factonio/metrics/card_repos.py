@@ -138,7 +138,8 @@ def resolve_workstream_repo(
             continue
         info = _registered_repo(needle, repos)
         candidate = info.get("repo") if info is not None else needle
-        if any(contains_holdout_reference(value) or any(mark in value for mark in markers)
+        from ..foundation.private_text import for_record
+        if any(contains_holdout_reference(value) or for_record(value) != value or any(mark in value for mark in markers)
                for value in (needle, candidate) if isinstance(value, str)):
             return None
         if (repo := _repo_path(candidate)) is not None:

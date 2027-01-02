@@ -1,8 +1,4 @@
-"""Which web addresses may be recorded for good: one table of what must go and one of what must stay.
-
-A secret goes for everybody. A folder of this computer is read here and goes only from what leaves it. A list can never know every
-secret. A new case belongs in one of these tables first.
-"""
+"""Address samples for transport parity, and Factonio's own local path and scenario guarantees."""
 
 from __future__ import annotations
 
@@ -11,6 +7,7 @@ import time
 import unittest
 
 from factonio.foundation.private_text import for_outside, for_reader, for_record
+from factonio.foundation.host_bindings import get_plugin_host
 from factonio.foundation.vocabulary import WITHHELD_BARRIER
 
 MIXED = "x9KqT2mLw8ZrB4vNc7Yd"  # made up: small letters, capitals and digits
@@ -18,7 +15,7 @@ HEX = "3f2a9c41d07be5583f2a9c41d07be558"
 LOWER = "k3j9x7q2m5w8r4t6z1n0p9b2"
 CHECKOUT = "/workspace/shop"
 
-# The text, and the part of it that must not survive.
+# Transport corpus: the second item identifies the part tested by the former filter.
 HIDE = (
     # An address that is itself a key: with a port, without a scheme, in capitals, percent-encoded.
     (f"https://hooks.slack.com/services/T0AB/B0AB/{MIXED}", MIXED),
@@ -137,11 +134,14 @@ def is_folder(secret: str) -> bool:
 class TestPrivateAddresses(unittest.TestCase):
     maxDiff = None
 
-    def test_what_must_go(self) -> None:
+    def test_only_local_folders_require_additional_filtering(self) -> None:
         for text, secret in HIDE:
             for reader, left in readers(f"See {text}").items():
                 with self.subTest(text=text, reader=reader):
-                    if is_folder(secret) and reader != "outside":
+                    if not is_folder(secret):
+                        self.assertEqual(left, get_plugin_host().redact_text(f"See {text}", force=True))
+                        continue
+                    if reader != "outside":
                         self.assertEqual(left, f"See {text}")
                         continue
                     self.assertNotIn(secret, left)
@@ -158,7 +158,7 @@ class TestPrivateAddresses(unittest.TestCase):
         for text in KEEP:
             for reader, left in readers(text).items():
                 with self.subTest(text=text, reader=reader):
-                    self.assertEqual(left, text)
+                    self.assertEqual(left, get_plugin_host().redact_text(text, force=True))
 
     def test_only_the_secret_parameter_goes(self) -> None:
         for reader, left in readers("GET https://a.test/list?page=2&token=abc&sort=name fails").items():

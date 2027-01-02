@@ -75,7 +75,8 @@ def _lineage(definition: Definition, saved: ledger.Event | None = None) -> list[
 
 def publish_views(stream: str, documents: dict[str, str]) -> None:
     views = {name: recorded_document(stream, name, documents[name]).text for name in ("spec.md", "acceptance.md")}
-    replace_public_documents(run_data_dir(stream), {k: v for k, v in views.items() if v is not None}, lambda: True)
+    from .run_documents import document_copy
+    replace_public_documents(run_data_dir(stream), {k: document_copy(v, k) for k, v in views.items() if v is not None}, lambda: True)
 
 
 def repair_views(stream: str, submission: ledger.Event, previous: tuple[Any, ...] | None) -> tuple[Any, ...]:

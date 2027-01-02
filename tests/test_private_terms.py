@@ -29,7 +29,7 @@ GOALS = ("The client sends `password: str`.", "Settings are read from /etc/app.t
 AGENT_LANDS = {"hosted": True, "merge_policy": "auto", "publish_policy": "auto"}
 
 
-def harsh(value: Any) -> Any:
+def harsh(value: Any, *, writing: bool = False) -> Any:
     """Simulate a future rule withholding additional words, including one of Factonio's own."""
     if isinstance(value, dict):
         return {key: harsh(child) for key, child in value.items()}
@@ -218,7 +218,8 @@ class TestNothingToGuessFrom(PrivateCase):
         def sealed(data: bytes) -> bool:
             with contextlib.suppress(ValueError):
                 text = run_files.unseal(data)
-                return data == run_files.seal(text, private_digest(text))
+                from factonio.orchestrator.run_documents import seal
+                return data == seal(text, private_digest(text))
             return False
 
         class Watched:
@@ -239,11 +240,13 @@ class TestNothingToGuessFrom(PrivateCase):
                     loose.add(made)
                 return made
 
-        secret = "The password=hunter2 stays."
+        secret, asked = "The DB_PASSWORD=hunter2 stays.", "Keep this value? DB_PASSWORD=hunter2"
+        self.assertNotIn("hunter2", events.for_record(secret) + events.for_record(asked), "Hermes hides both")
         self.enterContext(mock.patch.object(hashlib, "sha256", Watched))
+        planted = hashlib.sha256(b"hunter2").hexdigest()  # the watch works
         w: World = self.enterContext(world(hosted=True, publish_policy="ask", merge_policy="ask", max_retries="1"))
         quick = w.start(secret, title="Quick one")
-        w.question(quick.ready("build").id, "Is password=hunter2 the one to keep?")
+        w.question(quick.ready("build").id, asked)
         self.answered(w.offers(quick.id, "question")["a"])
         w.tick()
         self.assertTrue(quick.build(2)["ok"])
@@ -264,7 +267,7 @@ class TestNothingToGuessFrom(PrivateCase):
         w.tick()
         self.answered(w.offers(j.id, "limit")["another approach"])
         w.tick()
-        self.assertTrue(loose, "the watch sees them")
+        self.assertEqual(loose, {planted}, "no plain one is even made")
         for work in (quick, j):
             for e in ledger.read(work.id):
                 found = [d for d in loose if d in json.dumps(e.data)]
@@ -286,7 +289,7 @@ class TestNothingToGuessFrom(PrivateCase):
     def test_the_fingerprint_of_a_question_is_that_of_its_recorded_terms(self) -> None:
         w: World = self.enterContext(world())
         j = w.start()
-        w.question(j.ready("build").id, "Is password=hunter2 the one to keep?")
+        w.question(j.ready("build").id, "Keep this value? DB_PASSWORD=hunter2")
         [asked] = [e for e in ledger.read(j.id) if e.type == "decision.asked"]
         from factonio.ledger.questions import bound_terms
 
@@ -309,10 +312,7 @@ class TestNothingToGuessFrom(PrivateCase):
 class TestTheRecordedForm(unittest.TestCase):
     def test_an_address_that_is_a_key_or_names_a_folder_here_is_never_recorded(self) -> None:
         """Whoever writes it, and whatever filter stood before: the record cannot be rewritten."""
-        for text in ("https://hooks.slack.com/services/T0/B0/x9Kq", "https://a.test/in?otp=482913",
-                     "https://a.test/?f=%68oldout/value.md"):
-            with self.subTest(text=text):
-                self.assertIn("[withheld", events.for_record(f"See {text}"))
+        self.assertEqual(events.for_record("See https://a.test/?f=%68oldout/value.md"), "[withheld: barrier]")
         plain = "See https://docs.python.org/3/library/re.html#re.sub and /login and http://localhost:5173/@fs/home/ann/app.ts"
         self.assertEqual(events.for_record(plain), plain)
 

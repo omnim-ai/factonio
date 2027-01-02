@@ -88,7 +88,7 @@ def _validate(value: Any) -> None:
 def recorded(data: dict[str, Any], actor: str = "orchestrator") -> dict[str, Any]:
     """The display copy, independent of the actor. Never use it to identify an original."""
     _validate(data)
-    clean: dict[str, Any] = for_record(data)
+    clean: dict[str, Any] = for_record(data, writing=True)
     return clean
 
 
@@ -140,8 +140,17 @@ def same_note(saved: dict[str, Any], incoming: dict[str, Any]) -> bool:
     return same_mark(saved["note_mark"], incoming.get("note_mark"))
 
 
+def same_event(prior: Event, new: New) -> bool:
+    """The saved original, not how Hermes would display the resubmission today."""
+    if "event_mark" in prior.data:
+        from ..config.config.settings import private_digest
+        return same_mark(prior.data["event_mark"], private_digest(new.data))
+    return json.dumps(prior.data, sort_keys=True) == json.dumps(new.data, sort_keys=True)
+
+
 def event_key(key: str | None) -> str | None:
-    if key is None or for_record(key) == key:
+    # These are generated event ids or digests already, not submitted keys.
+    if key is None or re.fullmatch(r"(?:note|done):[0-9a-f]{64}|check:e_[0-9a-f]{12}", key):
         return key
     from ..config.config.settings import private_digest
     return "private:" + private_digest(key)

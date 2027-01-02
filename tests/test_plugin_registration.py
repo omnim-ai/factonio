@@ -1782,7 +1782,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.foundation.vocabulary import DESIGN_PROVIDERS, LEGACY_DESIGN_PROVIDERS
 
         manifest = self._manifest()
-        self.assertEqual(manifest["requires_hermes"], ">=0.23.0")
+        self.assertEqual(manifest["requires_hermes"], ">=1.1.0")
         schema = manifest["config_schema"]["design_provider"]
         self.assertEqual(schema["default"], "hermes")
         self.assertEqual(schema["choices"], ["hermes", "claude-design", "off"])
@@ -1953,6 +1953,8 @@ class TestUnsupportedPlatform(unittest.TestCase):
         from contextlib import redirect_stderr, redirect_stdout
         ctx, msg, body = mock.Mock(spec=["register_cli_command"]), "unsupported host", '{\n  "ok": false,\n  "error": "unsupported host"\n}\n'
         with mock.patch.object(factonio, "UNSUPPORTED_PLATFORM_ERROR", msg), self.assertLogs("factonio", "ERROR") as logs:
+            from tests._env import bind_filter
+            bind_filter(ctx)
             factonio.register(ctx)
         (name,), kw = ctx.register_cli_command.call_args
         self.assertEqual((logs.output, name, kw["help"], kw["description"]), ([f"ERROR:factonio:{msg}"], "factonio", msg, msg))

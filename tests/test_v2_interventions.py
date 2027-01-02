@@ -617,7 +617,7 @@ class TestServedLines(unittest.TestCase):
         from factonio.projections import served
 
         markers = ()
-        self.assertEqual(served.served_lines("ok password=example123", (), max_bytes=8), ("ok ", True, 0))
+        self.assertEqual(served.served_lines("ok DB_PASSWORD=example123", (), max_bytes=18), ("ok DB_PASSWORD=", True, 0))
         self.assertEqual(served.served_lines("ok\n\x1bx", markers, max_bytes=3), ("ok\n", True, 0))
         self.assertEqual(served.served_lines("\x1bx\nok", markers, max_bytes=0), ("", True, 0))
         self.assertEqual(served.served_lines("ok\n\x1bx", markers, max_bytes=5), ("ok\n", True, 0))
@@ -895,7 +895,7 @@ class TestInterventionDetail(unittest.TestCase):
             served = body["comments"]
             self.assertEqual([c["truncated"] for c in served], [False, False, True, False])
             self.assertEqual(served[0]["text"] + "z", served[1]["text"])  # each line is judged whole before the cut
-            marker = "[withheld: secret or unsafe reference]"
+            marker = "password=«redacted-secret»"
             self.assertEqual(served[0]["text"], whole.replace(line, marker + "\n"))
             self.assertEqual(served[2]["text"], (marker + "\n") * (limit // len(line)) + "[redacted]")
             self.assertNotIn(str(home), json.dumps(body))
@@ -1244,10 +1244,9 @@ class TestWithheldLines(unittest.TestCase):
         facts = _paged_facts([])
         facts["events"] = [{"id": 9, "run_id": None, "kind": "blocked", "created_ms": 1, "payload": {"reason": reason}}]
         message = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, ("/home/u",))["message"]
-        marker = "[withheld: secret or unsafe reference]"
+        from factonio.foundation.host_bindings import get_plugin_host
         self.assertEqual((message["text"], message["withheld_lines"]),
-                         (reason.split("password=", 1)[0] + f"{marker} and {marker}\n{marker}\n"
-                          "Options 2 and 3 are in the comment.", 2))
+                         (get_plugin_host().redact_text(reason, force=True), 2))
 
     def test_terminal_control_lines_are_withheld_from_source_text_through_the_api(self):
         from hermes_cli import kanban_db

@@ -104,7 +104,8 @@ class TestTold(LimitCase):
                 self.assertTrue(refused)
                 for message in (result.get("error", ""), problem):
                     self.assertIn(j.head[:12], message)
-                    self.assertIn("line 3, character 18", message)
+                    column = line.index("Kx9f") + 1 if SECRET in line else line.index("/var") + 1
+                    self.assertIn(f"line 3, character {column}", message)
                     self.assertNotIn("Kx9fWq7mZtPv2", message)
                     if SECRET in line:
                         self.assertNotIn("write the log to", message)

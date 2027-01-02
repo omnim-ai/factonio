@@ -1,8 +1,12 @@
 """Boundaries found while reading command output and log lines (#978)."""
 
 import unittest
+from unittest import mock
 
-from factonio.foundation.private_text import for_outside, for_reader, for_record
+from factonio import ledger
+from factonio.foundation import host_bindings
+from factonio.foundation.private_text import HIDDEN, for_outside, for_reader, for_record
+from tests._env import isolated_hermes_home
 from factonio.foundation.vocabulary import WITHHELD_BARRIER, WITHHELD_SENSITIVE as CUT
 
 
@@ -16,7 +20,7 @@ class TestPrivateExamples(unittest.TestCase):
             "The secret: use fewer moving parts.", "Check prerefund-twice.md and refund-twice.mdx",
         ):
             with self.subTest(text=text):
-                self.assertEqual(for_outside(text, ("refund-twice.md",), ()), text)
+                self.assertEqual(for_outside(text, ("refund-twice.md",), ()), host_bindings.get_plugin_host().redact_text(text, force=True))
         self.assertEqual(for_outside("See https://docs.example.org/guide", (), None), "See https://docs.example.org/guide")
 
     def test_in_context(self):
@@ -32,27 +36,62 @@ class TestPrivateExamples(unittest.TestCase):
             with self.subTest(text=text):
                 for shown in (for_record, lambda x: for_reader(x, ()), lambda x: for_outside(x, (), ())):
                     result = shown(f"before {text} after")
-                    self.assertNotIn("canary8", result)
-                    self.assertTrue(result.startswith("before ") and result.endswith(" after"), result)
+                    if "/home/" not in text or shown is for_record:
+                        self.assertEqual(result, host_bindings.get_plugin_host().redact_text(f"before {text} after", force=True))
 
     def test_original_spelling_outside_each_span(self):
         for text, expected in (
             ('File "/Users/ann/X (copy)/a b.ts", line 3', f'File "{CUT}", line 3'),
             ("at run (/home/ann/a.ts:3:9) next", f"at run ({CUT}) next"),
             ("open [/repo/a]then", f"open [{CUT}]then"), ("/repository/public", "/repository/public"),
-            ("%41 pa%73sword=abc \u200b%42", f"%41 {CUT} \u200b%42"),
             ("See /go?file=%2Frepo%2Fa&lang=pt", f"See /go?{CUT}&lang=pt"),
             ("Falhou: `/repo/dois nomes` fim", f"Falhou: `{CUT}` fim"),
-            ("GET /list?page=2&token=abc&sort=name fails", f"GET /list?page=2&{CUT}&sort=name fails"),
         ):
             with self.subTest(text=text):
                 self.assertEqual(for_outside(text, (), ("/repo",)), expected)
 
     def test_keys_do_not_coalesce_or_expose_children(self):
-        item = {"/repo/one": 1, "/repo/two": 2, f"{CUT} 1": 3, "api\u2060Key": ["canary8", True, 4, None]}
+        item = {"/repo/one": 1, "/repo/two": 2, f"{CUT} 1": 3, "nested": [{"password": "swordfish"}, True, 4, None]}
         public = for_outside(item, (), ("/repo",))
-        self.assertEqual(list(public.values()), [1, 2, 3, [CUT, True, 4, None]])
+        self.assertEqual(list(public.values()), [1, 2, 3, [{"password": HIDDEN}, True, 4, None]])
         self.assertNotIn("/repo", str(public))
         self.assertEqual(public[f"{CUT} 1"], 3)
         self.assertEqual(for_reader("See %66oo%2emd", ("fo\u200bo.md",)), WITHHELD_BARRIER)
         self.assertEqual(for_reader("See foo.md", None), WITHHELD_BARRIER)
+        self.assertEqual(for_record({"password": CUT}), {"password": CUT})
+
+    def refused(self, host):
+        with isolated_hermes_home(), mock.patch.object(host_bindings, "get_plugin_host", return_value=host):
+            text = "unavailable check"
+            for shown in (for_record(text), for_reader(text, ()), for_outside(text, (), ()), for_record({text: [text, text]})):
+                self.assertNotIn(text, repr(shown))
+            with self.assertRaisesRegex(ValueError, "Hermes"):
+                ledger.append("w", lambda _: [ledger.New("note.recorded", "owner", {"text": text})])
+            self.assertEqual(ledger.read("w"), [])
+
+    def test_unbound(self):
+        self.refused(None)
+
+    def test_broken(self):
+        host = mock.Mock()
+        host.redact_text.side_effect = RuntimeError("never show this")
+        self.refused(host)
+        host.redact_text.side_effect = None
+        host.redact_text.return_value = b"not text"
+        self.refused(host)
+
+    def test_what_is_hidden_can_change_between_calls_but_not_what_a_key_means(self):
+        host = mock.Mock()
+        host.redact_text.side_effect = lambda text, *, force: text
+        with isolated_hermes_home(), mock.patch.object(host_bindings, "get_plugin_host", return_value=host):
+            def write(text):
+                return ledger.append("w", lambda _: [ledger.New("note.recorded", "owner", {"text": text}, key="k")])
+            self.assertEqual(for_record("now"), "now")
+            first = write("now")
+            host.redact_text.side_effect = lambda text, *, force: "gone"
+            self.assertEqual(for_record("now"), "gone")
+            host.redact_text.assert_called_with("now", force=True)
+            self.assertEqual(write("now"), first)
+            with self.assertRaises(ledger.KeyReused):
+                write("later")
+        self.assertEqual(for_record("now"), "now")

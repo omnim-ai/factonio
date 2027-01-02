@@ -11,7 +11,7 @@ RETIRED = set('''stored_text barrier_text SENSITIVE_TEXT_RE scrub_host_paths is_
 redact_holdout_text private_location review_text withhold_addresses redact_host_paths redactor _without_host_paths
 _SECRET_RE _OTHER_HOME_RE _HOME_RE _secret_redactor redact_text'''.split())
 MARKER = re.compile(r'(?<!\?P)<(?:path|checkout|hermes-home)>|\[(?:redacted|withheld(?::[^\]]*)?)\]|«redacted»', re.I)
-PRIVATE = re.compile(r'gh[pousr]_|glpat-|AKIA|xox[bpa]|sk-|token|password|api.?.?key|bearer|secret|/home/|/Users/|'
+PRIVATE = re.compile(r'gh(?:[pousr]|\[[pousr]+\])_|glpat-|AKIA|xox[bpa]|sk-|token|password|api.?.?key|bearer|secret|/home/|/Users/|'
                      r'/root/|/tmp/|[~]/|hold.?out|scenario|private.?(key|path)', re.I)
 SEND = set('''run_gh run_glab inject inject_message send send_message sendall sendmail notify_fn complete post urlopen
 post_request plugin_llm_complete inject_session_notice write_export_file add_notify_sub send_message_to_session
@@ -66,7 +66,8 @@ REQUIRED = {
     'adapters/forges/common.py': [('outgoing', 'project'), ('check_forge', 'check_arguments')],
 }
 # Command barrier and instruction-injection signal, not text filters.
-EXCEPTIONS = {('evals/barrier.py', '<module>', 'holdout|git'), ('repos/issue_text.py', '<module>', r'\b(token|secret|password')}
+EXCEPTIONS = {('evals/barrier.py', '<module>', 'holdout|git'), ('repos/issue_text.py', '<module>', r'\b(token|secret|password'),
+              ('foundation/private_text.py', '<module>', r'|(?:(?<![\w:/.~-])[~/]|(?<![\w/-])runs/')}
 
 
 def suspect(value):
@@ -100,14 +101,17 @@ class Sweep(ast.NodeVisitor):
     def visit_Constant(self, node):
         if isinstance(node.value, str):
             value = re.sub(r'/\*\*.*?\*/', '', node.value, flags=re.S)
-            if MARKER.search(value):
+            if MARKER.search(value) and self.path != 'foundation/private_text.py':
                 self.flag('marker', MARKER.search(value)[0])
 
     def visit_Call(self, node):
         target = ast.unparse(node.func)
         name = target.split('.')[-1]
         if name in {'compile', 'match', 'fullmatch', 'search', 'findall', 'finditer', 'sub', 'subn', 'replace'} and node.args:
-            pattern = ''.join(n.value for n in ast.walk(node.args[0]) if isinstance(n, ast.Constant) and isinstance(n.value, str))
+            arg = node.args[0]
+            if isinstance(arg, ast.Name):
+                arg = self.patterns.get(arg.id, arg)
+            pattern = ''.join(n.value for n in ast.walk(arg) if isinstance(n, ast.Constant) and isinstance(n.value, str))
             if suspect(pattern) and not any((path, scope) == (self.path, self.scope) and pattern.startswith(prefix)
                                             for path, scope, prefix in EXCEPTIONS):
                 self.flag('pattern', pattern[:55])
@@ -145,11 +149,13 @@ def check(path, source):
     scan = Sweep(path)
     if path.endswith('.py'):
         tree = ast.parse(source)
+        scan.patterns = {t.id: n.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+                         for t in n.targets if isinstance(t, ast.Name)}
         scan.visit(tree)
         for node in ast.walk(tree):
             if isinstance(node, (ast.Name, ast.Attribute, ast.alias)):
                 name = getattr(node, 'id', None) or getattr(node, 'attr', None) or getattr(node, 'name', '')
-                if name in RETIRED:
+                if name in RETIRED and not (path in ('foundation/private_text.py', 'tools/hermes_filter.py') and name == 'redact_text'):
                     scan.flag('retired', name)
     elif not path.endswith('.d.ts'):
         _web(scan, source)
@@ -170,8 +176,7 @@ def inventory():
             if path.suffix not in ('.py', '.ts', '.tsx', '.js', '.mjs') or 'test' in path.parts or '.test.' in path.name:
                 continue
             name = path.relative_to(ROOT).as_posix().removeprefix('src/factonio/')
-            if name != 'foundation/private_text.py':
-                yield from check(name, path.read_text())
+            yield from check(name, path.read_text())
 
 
 class TestExitInventory(unittest.TestCase):
@@ -184,6 +189,9 @@ class TestExitInventory(unittest.TestCase):
                 self.assertIn(kind, str(check('new.py', source)))
         self.assertIn('sender', str(check('new.ts', 'fetch(url, opts)')))
         self.assertIn('pattern', str(check('new.ts', r'const test = /token=\S+/;')))
+        for path in ('foundation/private_text.py', 'dashboard/new.py'):
+            self.assertIn('pattern', str(check(path, r're.compile(r"password=\S+")')))
+            self.assertIn('pattern', str(check(path, 'rule = "gh[pousr]_[a-z]+"\nre.search(rule, value)')))
 
     def test_no_other_filter_or_sender(self):
         errors = list(inventory())

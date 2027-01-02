@@ -17,7 +17,7 @@ from factonio.orchestrator.build_delivery import accept_request
 from factonio.trail.decisions import IdempotencyConflictError, log_decision_once
 from factonio.verification import review_record as review
 
-ONE, TWO = "password=bluebird1", "password=bluebird2"
+ONE, TWO = "DB_PASSWORD=bluebird1", "DB_PASSWORD=bluebird2"
 
 
 class StorageIdentity(unittest.TestCase):
@@ -29,7 +29,7 @@ class StorageIdentity(unittest.TestCase):
 
     def test_key_and_value_on_disk_and_same_key_replay(self):
         def save(value):
-            data = {"text": [{value: [value, "/home/ann/data", "holdout/hidden.md"]}]}
+            data = {"text": [{value: ["run", value, "/home/ann/data", "holdout/hidden.md"]}]}
             return ledger.append("sample", lambda _: [ledger.New("note.recorded", "worker", data, key=ONE)])[0]
 
         first = save(ONE)

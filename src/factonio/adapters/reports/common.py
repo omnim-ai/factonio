@@ -14,7 +14,7 @@ from ...foundation.ports import (
     MAX_REPORT_FINDINGS, EventPresence, FileLineCoverage, ReportFinding, ReportParseError, ReportSummary, is_finite_number,
 )
 from ...foundation.validators import single_line
-from ...foundation.private_text import for_reader
+from ...foundation.private_text import HIDDEN, for_reader
 from ...foundation.vocabulary import HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE
 
 MAX_REPORT_BYTES = 16 * 1024 * 1024
@@ -213,7 +213,7 @@ def clean_text(value: Any) -> str:
     if len(text) <= MAX_FINDING_TEXT:
         return text
     end = MAX_FINDING_TEXT - len(ELLIPSIS)
-    for marker in (WITHHELD_SENSITIVE, WITHHELD_BARRIER, HOLDOUT_REDACTED):
+    for marker in (HIDDEN, WITHHELD_SENSITIVE, WITHHELD_BARRIER, HOLDOUT_REDACTED):
         start = text.find(marker, end - len(marker) + 1)
         if 0 <= start < end:
             end = start

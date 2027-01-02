@@ -48,6 +48,7 @@ from ..metrics.workstream_summary.core import chrono_key, norm_phase
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..verification.promise_wait import awaits_reply as awaits_reply
+from ..foundation.private_text import one_read
 from ..trail import check_summaries
 from ..trail.reserved_rows import round_links_on
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, publish_bases, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
@@ -503,8 +504,8 @@ def _clean_param(value: str, name: str) -> str:
     return value
 
 
-def encode_page_cursor(created_ms: Optional[int], workstream: str) -> str:
-    raw = json.dumps({"c": created_ms or 0, "v": 1, "w": workstream}, sort_keys=True, separators=(",", ":"))
+def encode_page_cursor(created_ms: Optional[int], workstream: str, *, compact: bool = False) -> str:
+    raw = json.dumps({"c": created_ms or 0, "v": 1, "w": workstream}, sort_keys=True, separators=(",", ":"), indent=None if compact else 0)
     return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
 
 
@@ -517,7 +518,7 @@ def decode_page_cursor(text: str) -> tuple[int, str]:
     except (binascii.Error, UnicodeDecodeError, ValueError):
         raise ValueError("before must be a cursor returned by GET /v2/workstreams.") from None
     if not isinstance(body, dict) or sorted(body) != ["c", "v", "w"] or body["v"] != 1 or type(body["c"]) is not int \
-            or body["c"] < 0 or not isinstance(body["w"], str) or encode_page_cursor(body["c"], body["w"]) != text:
+            or body["c"] < 0 or not isinstance(body["w"], str) or all(encode_page_cursor(body["c"], body["w"], compact=c) != text for c in (False, True)):
         raise ValueError("before must be a cursor returned by GET /v2/workstreams.")
     return body["c"], validate_workstream_slug(body["w"], "before")
 
@@ -681,6 +682,7 @@ def _facts(ws: str, record: PlanRecord, result: Mapping[str, Any], registry: Map
                                s: _repo_limit(registry, s) for _, _, s in repo_policies.values() if s is not None})
 
 
+@one_read()
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],

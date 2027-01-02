@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
 
-from ..config.config import ancestor_environs, in_worker_context
+from ..config.config import ancestor_environs, digest_matches, in_worker_context, private_digest
 from ..foundation.validators import valid_session, validate_idempotency_key
 from ..summaries import get_plugin_host, inject_session_notice, local_view
 from ..trail import decision_host as store
@@ -359,8 +359,11 @@ def _unchanged(probe: _Probe) -> Callable[[Mapping[str, Any]], bool]:
 def _reserved_binding(probe: _Probe, terms: Terms, key: Any, reservation_id: str) -> dict[str, Any]:
     """What `store.record_choice` binds a Desktop test's choice to: exactly the reservation this click committed."""
     def held(rows: list[dict[str, Any]]) -> bool:
-        return isinstance(key, str) and rows == [{"id": reservation_id, "evidence": {
-            **reservation_evidence(terms.generation, terms.terms_digest, attempt_digest(key)), "probe_id": probe.id}}]
+        if not isinstance(key, str) or len(rows) != 1:
+            return False
+        saved = rows[0]["evidence"].get("attempt")
+        return digest_matches(saved, key) and rows == [{"id": reservation_id, "evidence": {
+            **reservation_evidence(terms.generation, terms.terms_digest, saved), "probe_id": probe.id}}]
     return {"still_current": _unchanged(probe), "reservation": held}
 
 
@@ -428,9 +431,9 @@ def reserve(probe_id: str, caller: Caller, *, version: str, digest: str, attempt
         raise DecisionRefused(409, "stale_snapshot", "The probe changed; review it again.")
     if probe.state(now()) == "expired":
         raise DecisionRefused(409, "stale_snapshot", request_verdict("expired").reason)
-    evidence = reservation_evidence(int(probe.evidence["generation"]), digest, attempt_digest(key))
+    evidence = reservation_evidence(int(probe.evidence["generation"]), digest, private_digest(key))
     try:
-        row = store.reserve_attempt(probe.id, evidence, expires_at=str(probe.evidence["expires_at"]), now=now,
+        row = store.reserve_attempt(probe.id, evidence, plain=attempt_digest(key), expires_at=str(probe.evidence["expires_at"]), now=now,
                                     still_current=_unchanged(probe))
     except store.ProbeChoiceConflict as exc:
         raise DecisionRefused(409, "conflict", str(exc)) from None

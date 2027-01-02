@@ -186,14 +186,6 @@ def acceptance_file_path(workstream: str) -> Path:
     return run_data_dir(workstream) / "acceptance.md"
 
 
-def stable_digest(text: str) -> str:
-    """Choose a fingerprint for a new record. Never use this choice to compare an old one.
-    Private text needs the keyed form because a plain digest would let someone guess it."""
-    import hashlib
-    from ...foundation.private_text import for_record
-    return hashlib.sha256(text.encode()).hexdigest() if for_record(text) == text else private_digest(text)
-
-
 def digest_matches(saved: object, value: Any, *, plain: str | None = None) -> bool:
     """Check either historic encoding, never today's disclosure rule. Only writers choose what to expose.
 

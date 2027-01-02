@@ -14,6 +14,24 @@ This document names what Factonio protects, where trust changes hands, which inp
 
 ## Trust boundaries
 
+Update Hermes first. Factonio requires Hermes 1.1.0 or later and uses its filter for secrets, unchanged. Hermes alone
+decides what looks like a secret, and its answer can change with the version, the profile or the vault. If the filter
+cannot be reached, Factonio withholds the text and refuses to record it. Hidden scenarios and private paths are
+Factonio's own rules.
+
+**The filter does not recognize every secret. One it misses is saved and shown as typed, and can reach a public pull
+request.** It hides settings such as `DB_PASSWORD=…`, a line `password: …`, JSON with a field `password`, `--password …`,
+and passwords in addresses. It misses a password
+
+- in a list item (`- password: …`) or a table row,
+- inside a sentence (`use the password: … here`, `see token=…, then go`, `my password is …`),
+- after `Bearer` when `Authorization:` does not stand before it,
+- in `curl -u name:…` and at the end of `htpasswd -b`,
+- in a JSON list (`"passwords": ["…"]`), in XML (`<password>…</password>`), or after a written-out `\n`,
+- that is short or an ordinary word, such as `--token abc`.
+
+Do not write real credentials into requests, notes, questions or reports.
+
 1. **Forge to Factonio.** Issues, pull / merge request bodies, review threads and discussions, bot comments and CI logs cross from GitHub or GitLab into [Card](https://factonio.omnim.ai/docs/reference/glossary/#term-card) bodies and worker prompts.
 2. **Target Repository to Mechanical Verification.** A Repository's `.factonio/` **Harness** (Doctor commands, hooks, **Formal Check** models) executes on this machine as the OS user. [Mechanical Verification](https://factonio.omnim.ai/docs/reference/glossary/#term-mechanical-verification) runs these deterministic checks before any AI check.
 3. **Workers to the Merge Gate.** A **Build** worker's claims are untrusted until **Mechanical Verification** and **AI Verification** pass on the exact `head_sha`. The [Merge Gate](https://factonio.omnim.ai/docs/reference/glossary/#term-merge-gate) lands only that commit.

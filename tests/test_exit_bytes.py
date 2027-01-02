@@ -53,7 +53,8 @@ class TestExitBytes(unittest.TestCase):
                     with self.assertRaises(ForgeError):
                         adapter.create_change(CreateChangeReq(repo, 'fix', 'main', SHA, row, row))
                     (argv, stdin), = calls
-                    self.assertEqual((argv[0], argv[argv.index('--title') + 1], stdin), (cli, want, want), i)
+                    title, body = for_outside([row, row], NAMES, ROOTS)
+                    self.assertEqual((argv[0], argv[argv.index('--title') + 1], stdin), (cli, title, body), i)
                     adapter.close_change(CloseChangeReq(repo, 7, 'superseded', comment=row))
                     adapter.land_change(LandReq(repo, 7, SHA, 'squash', commit_title=row))
                     (_, _), (close, _), (merge, _) = calls
@@ -133,7 +134,7 @@ class TestExitBytes(unittest.TestCase):
                 mock.patch.object(otlp_sinks, '_env_compression', return_value='none'):
             otlp_sinks.post_request(url, line.encode(), timeout=3)
             otlp_sinks.post_request(url + '/' + NAMES[0], line.encode(), timeout=3)
-        self.assertEqual(bodies, [encode_line(request(EXPECTED)).encode()])
+        self.assertEqual(bodies, [encode_line(for_outside(request(ROWS), NAMES, ROOTS)).encode()])
         self.assertEqual(path.read_bytes(), bodies[0] + b'\n')
 
     def test_model_clients(self):
@@ -148,10 +149,11 @@ class TestExitBytes(unittest.TestCase):
             worker._generate('unit_name', prepared, {}, worker.call_summary_llm, 5, worker.DRAIN_SLOTS)
         self.assertEqual(llm.complete.call_args.args[0], core.build_summary_messages(
             core.bounded_input(for_outside(prepared, NAMES, ROOTS))))
-        for row, want in zip(ROWS, EXPECTED, strict=True):
+        for row in ROWS:
             llm.reset_mock()
             draft._model_tier({'label': row}, [draft._core.Excerpt('Card', row, row)], llm, {})
-            expected, _ = draft._core.model_input({'label': want}, [draft._core.Excerpt('Card', want, want)])
+            label, excerpt = for_outside([{'label': row}, ['Card', row, row]], NAMES, ROOTS)
+            expected, _ = draft._core.model_input(label, [draft._core.Excerpt(*excerpt)])
             self.assertEqual(llm.complete.call_args.args[0], expected)
 
     def test_new_messages_and_unpublished_history_on_bare_remote(self):

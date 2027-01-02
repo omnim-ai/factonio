@@ -1028,7 +1028,7 @@ def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[st
 def stored_bytes(data: bytes) -> bytes:
     """What the private version file of ``data`` holds in this home: the text and its one closing line (`run_files.seal`)."""
     from factonio.config.config.settings import private_digest
-    from factonio.foundation.run_files import seal
+    from factonio.orchestrator.run_documents import seal
 
     return seal(data, private_digest(data))
 

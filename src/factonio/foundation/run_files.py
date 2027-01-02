@@ -8,7 +8,6 @@ import contextlib
 import fcntl
 import hashlib
 import hmac
-import json
 import os
 import re
 import secrets
@@ -107,20 +106,8 @@ def keyed_digest(root: Path, path: Path, data: bytes) -> str:
     return hmac.new(_key(root, path), data, "sha256").hexdigest()
 
 
-def document_copy(text: str, name: str) -> str:
-    """Project a definition as data, not serialized prose: withholding must not break its JSON."""
-    from .private_text import for_record
-
-    if name != "definition.json":
-        return str(for_record(text))
-    fields = json.loads(text)
-    clean = for_record(fields)
-    return text if fields == clean else json.dumps(clean, ensure_ascii=False, indent=2) + "\n"
-
-
-def seal(data: bytes, mark: str, *, name: str = "") -> bytes:
-    """The safe copy and the mark of the original. The file checksum covers both."""
-    return document_copy(data.decode("utf-8"), name).encode("utf-8") + _SEAL % mark[:32].encode("ascii")
+def stamp(copy: bytes, mark: str) -> bytes:
+    return copy + _SEAL % mark[:32].encode("ascii")
 
 
 def unseal(raw: bytes) -> bytes:
@@ -314,7 +301,8 @@ def _beside_name(name: str, kind: str) -> str:
 def _stage(parent: int, name: str, text: str, cleanup: contextlib.ExitStack) -> _Staged:
     """A new private file in ``parent`` that holds ``text``, synced and read back; closed, and gone unless moved, after
     ``cleanup``."""
-    partial, data = _beside_name(name, "partial"), document_copy(text, name).encode("utf-8")
+    # Local drafts are exact views; the hand-off projects the permanent copy.
+    partial, data = _beside_name(name, "partial"), text.encode("utf-8")
     fd = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
     cleanup.callback(os.close, fd)
     cleanup.callback(_discard, parent, partial)

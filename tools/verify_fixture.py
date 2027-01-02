@@ -497,8 +497,10 @@ def seed(names: Sequence[str]) -> dict[str, str]:
         pass
     board = store_kanban.resolve_kanban_db_path()
     cards: dict[str, str] = {}
+    from hermes_filter import bind_filter
     from verify_fixture_store import accept
 
+    bind_filter()
     for ws in names:
         accept(ws)
         with kanban_spawn_lock(board), store_kanban.open_board() as conn:

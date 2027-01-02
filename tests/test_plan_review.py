@@ -335,7 +335,8 @@ class TestPlanCore(DesktopPlanCases):
     def test_confirmation_terms_change_with_each_binding(self) -> None:
         def digest(choice: str = "approve", board: str = "/b", repo: str = "acme/svc", run: int = 1, text: str = "a",
                    period: str = "p", earlier: int = 0) -> str:
-            from factonio.orchestrator.decisions import confirmation, terms_digest
+            from factonio.orchestrator.decisions import confirmation
+            from factonio.config.config.settings import private_digest as terms_digest
             from factonio.orchestrator.plan_submission import submission_data
 
             request = terms_digest(dict(board=board, repo=repo, stream=WS))

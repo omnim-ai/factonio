@@ -1596,7 +1596,7 @@ class TestRetryEvidenceSafety(unittest.TestCase):
     """retry_evidence: explicit safe fields only, and status bound to the source run it was reported on."""
 
     def test_retry_evidence_withholds_unsupported_fields_and_late_unsafe_text_on_every_surface(self):
-        late = "safe start " + "p" * 900 + UNSAFE_TAIL
+        late = "safe start " + "p" * 900 + UNSAFE_TAIL.replace("AUTHORIZATION=Bearer_", "DB_PASSWORD=")
         nested = {"attachments": {"raw": "x" * 900 + UNSAFE_TAIL}, "extra": ["/srv/raw.png"]}
         code, symptoms = {**CODE, "issue": late, **nested}, {"input": "GET /x", "observed": late, "expected": "200"}
         tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_bh", "behavior", 2),
@@ -1609,12 +1609,12 @@ class TestRetryEvidenceSafety(unittest.TestCase):
         ledger = findings(tasks, runs, rows, unit="u1", restricted_names=[])
         text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3)
         self.assertIn("/home/private/raw.png", text)
-        for unsafe in ("/srv/raw.png", "SYNTHETIC_TAIL", "ghp_", "x" * 900):
+        for unsafe in ("/srv/raw.png", "SYNTHETIC_TAIL", UNSAFE_TAIL.split()[-1], "x" * 900):
             self.assertNotIn(unsafe, text)
         entries = by_id(ledger)
         self.assertEqual(set(entries), {"t_c1#1", "t_bh#1", "t_s1#1", "t_s1#2", "d_1#1", "d_1#2"})
-        safe = ("safe start " + "p" * 900 + f" /home/private/raw.png {fl.WITHHELD_SENSITIVE} "
-                f"https://x.test/p ../../etc/passwd {fl.WITHHELD_SENSITIVE}")
+        from factonio.foundation.host_bindings import get_plugin_host
+        safe = get_plugin_host().redact_text(late, force=True)
         for fid, key in (("t_c1#1", "issue"), ("t_bh#1", "observed"), ("t_s1#1", "finding"), ("t_s1#2", "finding"),
                          ("d_1#1", "finding"), ("d_1#2", "message")):
             with self.subTest(fid=fid):
@@ -1676,7 +1676,8 @@ class TestRetryEvidenceSafety(unittest.TestCase):
         single = {"t_a": [run("reject", [CODE])], "t_b": [run("pass", [], prior_findings=[status("t_a#1", "fixed")])]}
         self.assertEqual(status_of(tasks, single, "t_a#1"), "fixed")  # one recorded report: nothing to confuse
 
-    def test_retry_evidence_barrier_withholds_host_paths_and_whole_credentials_but_keeps_web_routes_and_tags(self):
+    def test_retry_evidence_keeps_local_paths_web_routes_and_tags_and_uses_hermes_for_prose(self):
+        from factonio.foundation.host_bindings import get_plugin_host
         w = fl.WITHHELD_SENSITIVE
         cases = [("x /data/private/S.json y\nnext", f"x {w}\nnext"), ('see "/srv/a b" ok', f'see "{w}" ok'),
                  ("C:/Users/p/S.json,\nC:\\x\\y and\n\\\\host\\share\\f", f"{w}\n{w}\n{w}"),
@@ -1723,6 +1724,8 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                  "post to https://a.test/files/home/ann/a.ts.")
         for text, expected in cases:
             with self.subTest(text=text):
+                if expected != fl.WITHHELD_BARRIER and expected != text:
+                    expected = get_plugin_host().redact_text(text, force=True)
                 self.assertEqual(fl.for_reader(text, names=()), text if text in paths else expected)
         for long in ("/" * 200000, "password=" + "a" * 200000 + '"', "GET " * 50000, "\\" * 100000, "a?" * 100000, "&a" * 100000,
                      "?" + "key" * 60000, "../" * 70000, "https://" * 30000, "/home/" * 40000,

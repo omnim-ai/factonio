@@ -3,7 +3,7 @@
 
 Usage, for a Define Card:
     python3 -B tools/define_outcomes.py validate < definition.json          # prints `valid`
-    python3 -B tools/define_outcomes.py public UNIT < definition.json       # prints the public contract of that Unit ID
+    python3 -B tools/define_outcomes.py public UNIT < definition.json       # checks the Unit contract without printing it
     python3 -B tools/define_outcomes.py render-definition DIR               # DIR/definition.json -> spec.md, acceptance.md
     python3 -B tools/define_outcomes.py check-definition DIR                # read-only: are both exactly what it generates?
 
@@ -68,7 +68,8 @@ def _validate(_: str) -> list[str]:
 
 def _public(unit: str) -> list[str]:
     typed = _load("verification.definition")
-    _print(_bounded("the contract of this Unit", typed.unit_acceptance_view(typed.decode_definition(_submitted()), unit)))
+    _bounded("the contract of this Unit", typed.unit_acceptance_view(typed.decode_definition(_submitted()), unit))
+    _print("Hermes checks for secrets at the hand-off.\n")
     return []
 
 
@@ -87,7 +88,7 @@ def _views(directory: Path) -> tuple[str, dict[str, str]]:
             names.update((rel, rel.rsplit("/", 1)[-1]))
     rule = _load("foundation.private_text")
     for name, text in texts.items():
-        if rule.for_reader(_bounded(name, text), names) == rule.WITHHELD_BARRIER:
+        if rule.names_a_scenario_path(_bounded(name, text), names):
             raise typed.DefinitionRefused("definition_references_private_material: the definition names private verification "
                                           "material; describe the behaviour instead.")
     return source, texts

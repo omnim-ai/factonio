@@ -99,8 +99,11 @@ class TestPolicyValidation(unittest.TestCase):
 
 
 class TestDigests(unittest.TestCase):
-    def test_brief_digest_is_sha256_of_utf8_bytes(self):
-        self.assertEqual(sp.brief_sha256("Flag é"), hashlib.sha256("Flag é".encode("utf-8")).hexdigest())
+    def test_brief_digest_remembers_the_original_encoding(self):
+        from factonio.config.config.settings import private_digest
+        old = hashlib.sha256("Flag é".encode("utf-8")).hexdigest()
+        self.assertEqual(sp.brief_sha256("Flag é", recorded=old), old)
+        self.assertEqual(sp.brief_sha256("Flag é"), private_digest("Flag é"))
 
     def test_the_digest_of_a_brief_with_a_secret_cannot_be_guessed(self):
         from factonio.config.config.settings import private_digest

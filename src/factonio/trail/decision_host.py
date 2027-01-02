@@ -86,7 +86,7 @@ def read_probe(probe_id: str) -> Row | None:
 
 
 def _claim(probe_id: str, expires_at: str, now: Callable[[], datetime], still_current: OpeningCheck | None,
-           reservation: ReservationCheck | None, attempt: str | None = None) -> Callable[[list[Row]], None]:
+           reservation: ReservationCheck | None, attempts: tuple[str, ...] = ()) -> Callable[[list[Row]], None]:
     """Recheck the opening and the one reservation inside the append transaction."""
     def existing(rows: list[Row]) -> None:
         found = _receipts(rows)
@@ -101,7 +101,7 @@ def _claim(probe_id: str, expires_at: str, now: Callable[[], datetime], still_cu
             held = [r for r in found if r["decision"] == RESERVATION_DECISION]
             if not reservation([{"id": r["id"], "evidence": r["evidence"]} for r in held if _probe_id(r) == probe_id]):
                 raise ProbeChoiceConflict("This test's only attempt is not available to this request.")
-            if attempt and (note_key_used(attempt) or any(r["evidence"].get("attempt") == attempt for r in held)):
+            if attempts and (any(map(note_key_used, attempts)) or any(r["evidence"].get("attempt") in attempts for r in held)):
                 raise ProbeChoiceConflict("This attempt key was already used.")
         if now() >= datetime.fromisoformat(expires_at):
             raise ProbeChoiceConflict("This probe expired before the choice was recorded.")
@@ -109,8 +109,8 @@ def _claim(probe_id: str, expires_at: str, now: Callable[[], datetime], still_cu
 
 
 def reserve_attempt(probe_id: str, evidence: Mapping[str, Any], *, expires_at: str, now: Callable[[], datetime],
-                    still_current: OpeningCheck) -> Row:
-    claim = _claim(probe_id, expires_at, now, still_current, lambda held: not held, evidence["attempt"])
+                    still_current: OpeningCheck, plain: str) -> Row:
+    claim = _claim(probe_id, expires_at, now, still_current, lambda held: not held, (evidence["attempt"], plain))
     return _write(RESERVATION_DECISION, "human", "Reserved the one attempt on a Desktop test.",
                   {**evidence, "probe_id": probe_id}, existing=claim)[0]
 

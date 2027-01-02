@@ -153,7 +153,8 @@ class TestBatchApproval(unittest.TestCase):
                    "hooks": ["make lint", "make test", "make test"], "sensitivity_probes": [],
                    "read_only_probe_commands": []}
         expected = json.dumps(sources, sort_keys=True, separators=(",", ":")).encode("ascii")
-        self.assertEqual(_digest(manifest), hashlib.sha256(expected).hexdigest())
+        from tests._harness_fixtures import old_digest
+        self.assertEqual(old_digest(ha.compute_harness_command_digest(manifest)), hashlib.sha256(expected).hexdigest())
         self.assertEqual(_digest(_edited(manifest, 0, name="renamed", optional=True)), _digest(manifest))
 
     def test_the_plan_is_never_an_executable_command(self) -> None:

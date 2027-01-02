@@ -17,7 +17,7 @@ from ..config.config.settings import private_digest
 from ..foundation.private_text import for_record
 from ..ledger.events import recorded
 from ..ledger.questions import Conflict, NoteNeeded as NoteNeeded, Question, bound_terms, questions
-from .question_terms import check_note_length as _check_note, same_review as _same_review, terms as _terms, text as _text
+from .question_terms import get_question as _get, check_note_length as _check_note, same_review as _same_review, terms as _terms, text as _text
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
 from . import actions, limit_terms, pause_owner, promise_terms, refreshed_repair
@@ -66,12 +66,6 @@ def _require_answerable(stream: str, same: bool) -> None:
     if not same:
         raise Conflict("The record changed while checking this answer. Review it again.")
     _require_open(stream)
-
-
-def _get(events: list[Event], identity: str) -> Question:
-    if not isinstance(identity, str) or not (q := questions(events).get(identity)):
-        raise Conflict("This question is no longer available. Review the open questions.")
-    return q
 
 
 def ask_owner(args: dict[str, Any], session: str | None) -> dict[str, Any]:

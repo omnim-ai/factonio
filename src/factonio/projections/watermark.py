@@ -398,10 +398,10 @@ def workstream_maxima(conn: Optional[sqlite3.Connection], workstreams: Iterable[
 # --- cursor codec ---------------------------------------------------------------------------------------------
 
 
-def encode_cursor(mark: Watermark) -> str:
-    """Base64url (unpadded) compact JSON ``{"f", "k", "l", "t", "v"}``."""
+def encode_cursor(mark: Watermark, *, compact: bool = False) -> str:
+    """Base64url JSON. Line-separated fields distinguish cursors from credential tokens in host output."""
     body = {"f": dict(mark.f), "k": mark.k, "l": dict(mark.lin), "t": mark.t, "v": CURSOR_VERSION}
-    raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), indent=None if compact else 0).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
@@ -434,7 +434,7 @@ def decode_cursor(text: Any) -> Watermark:
         raise ValueError("cursor has the wrong shape or version")
     mark = Watermark(_strict_id(body["k"]), _strict_id(body["t"]), _digest_pairs(body["f"], FINGERPRINT_KEYS),
                      _digest_pairs(body["l"], LINEAGE_KEYS))
-    if encode_cursor(mark) != text:
+    if encode_cursor(mark) != text and encode_cursor(mark, compact=True) != text:
         raise ValueError("cursor is not in canonical form")
     return mark
 

@@ -2,7 +2,7 @@
 
 from typing import Collection
 
-from ..foundation.private_text import for_reader
+from ..foundation.private_text import HIDDEN, for_reader
 from ..foundation.vocabulary import HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE
 
 
@@ -19,7 +19,7 @@ def clip(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     end = max(0, limit)
-    for marker in (WITHHELD_SENSITIVE, WITHHELD_BARRIER, HOLDOUT_REDACTED):
+    for marker in (HIDDEN, WITHHELD_SENSITIVE, WITHHELD_BARRIER, HOLDOUT_REDACTED):
         start = text.rfind(marker, max(0, end - len(marker) + 1), end + len(marker) - 1)
         if start >= 0 and start < end < start + len(marker):
             end = start

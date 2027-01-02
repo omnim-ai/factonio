@@ -36,7 +36,7 @@ from tests.test_decision_host import (
     trail_rows,
 )
 
-SESSION = "agent:main:local:dm:local-1"
+SESSION = "main:local:dm:local-1"
 OPENING, RESERVED, CHOICE = (("decision_host_probe", "cli"), ("decision_host_reservation", "human"),
                              ("decision_host_choice", "human"))
 EFFECT = ("Reserve this test’s only attempt, then record Confirm or Decline. An interruption can leave this test "
@@ -339,12 +339,14 @@ class TestDesktopProbeCommit(unittest.TestCase):
                              {**SEALED, "reserved": True, "state": "decided", "continuation": "not_requested"})
 
     def test_desktop_probe_commit_a_reservation_stores_no_choice_and_no_attempt_key(self):
+        from factonio.config.config.settings import private_digest
         api = Desktop()
         with owner_home() as home:
             test, _ = api.reserved()
             row = dh.store.read_probe(test["id"])["reservations"][0]
             self.assertEqual(row["evidence"], {"probe_id": test["id"], "generation": 1, "terms_digest": test["terms_digest"],
-                                               "surface": "desktop", "attempt": core.attempt_digest(KEY)})
+                                               "surface": "desktop", "attempt": private_digest(KEY)})
+            self.assertNotEqual(row["evidence"]["attempt"], core.attempt_digest(KEY))
             shown = [api.view(test["id"]).text, run_cli("show", test["id"], "--json")[1], run_cli("show", test["id"])[1]]
             self.assertEqual(trail_rows(home), [OPENING, RESERVED])
         for text in (json.dumps(row), *shown):

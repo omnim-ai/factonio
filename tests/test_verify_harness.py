@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start, write_spec
+from tests._env import PLUGIN_ROOT, bind_filter, isolated_hermes_home, record_start, write_spec
 from tests._repo_fixtures import _get_task
 from tests._harness_fixtures import (
     HAND_VERIFY_MD,
@@ -714,6 +714,7 @@ class TestSurfaces(unittest.TestCase):
 
         with isolated_hermes_home(stores=True):
             ctx = _FakeCtx()
+            bind_filter(ctx)
             factonio.register(ctx)
             self.assertIn("harness-audit", ctx.blueprints)
             self.assertIn("retro", ctx.blueprints)

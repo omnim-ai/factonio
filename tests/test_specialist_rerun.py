@@ -1196,7 +1196,7 @@ class TestStaging(_Case):
             self.assertEqual((_task_count(), len(_rows())), before)
 
     def test_a_keyed_reason_that_differs_only_in_withheld_text_conflicts(self):
-        why = "CI failed, see https://ci.test/run/one and /home/me/log password=bluebird1"
+        why = "CI failed, see https://ci.test/run/one and /home/me/log DB_PASSWORD=bluebird1"
         with fixture() as fx:
             fx.settle()
             first = fx.tool(why=why, idempotency_key="k1")

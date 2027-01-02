@@ -8,10 +8,10 @@ from typing import Any
 from ..foundation.store_kanban import CardStateUnknown
 from ..ledger import LedgerUnavailable
 from ..ledger.merges import merge_history
-from ..config.config.settings import digest_matches, private_digest, stable_digest
+from ..config.config.settings import digest_matches, private_digest
 from ..verification.merge_only import Admission, MergeOnlyRequest, admissions, replayed as _replayed
 
-key_digest = stable_digest
+key_digest = private_digest
 
 
 def binding(change: dict[str, Any], req: MergeOnlyRequest) -> str:

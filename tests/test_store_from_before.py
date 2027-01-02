@@ -102,17 +102,45 @@ class Before(unittest.TestCase):
         path.write_text(json.dumps(manifest))
         result = self.w.owner_types("harness", "approve", self.w.name)
         self.assertEqual(result["exit"], 0, result)
-        keyed = compute_harness_command_digest(manifest)[0]
-        with mock.patch("factonio.foundation.private_text.for_record", lambda value: value):
-            plain = compute_harness_command_digest(manifest)[0]
-            self.assertNotEqual(keyed, plain)
-            self.assertNotIn(plain, str(result))
-            events = str(ledger.read("repo:local-app"))
-            self.assertIn(keyed, events)
-            self.assertNotIn(plain, events)
-            self.assertTrue(require_harness_approved(self.w.repo, doctor_commands=[command])["approved"])
-            path.write_text(json.dumps(manifest).replace("new", "now"))
-            self.assertFalse(require_harness_approved(self.w.repo, doctor_commands=[command.replace("new", "now")])["approved"])
+        import hashlib
+        from factonio.config.config.settings import private_digest
+        from factonio.foundation import host_bindings
+        from factonio.harness.approval import APPROVAL_SCHEMA_VERSION
+
+        keyed, commands = compute_harness_command_digest(manifest)
+        payload = {"schema_version": APPROVAL_SCHEMA_VERSION, **commands}
+        plain = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual(keyed, private_digest(payload))
+        self.assertNotEqual(keyed, plain)
+        self.assertNotIn(plain, str(result))
+        events = str(ledger.read("repo:local-app"))
+        self.assertIn(keyed, events)
+        self.assertNotIn(plain, events)
+        clear, hidden = mock.Mock(), mock.Mock()
+        clear.redact_text.side_effect = lambda text, force: text
+        hidden.redact_text.return_value = "hidden"
+        from factonio.config.config.settings import digest_matches
+        from factonio.config.config.specialists import brief_sha256
+        from factonio.ledger.questions import bound_terms, questions
+
+        stream, _ = self.old["pending"]
+        history = ledger.read(stream)
+        review = brief_sha256(command)
+        key = ledger.events.event_key(command)
+        self.assertTrue(questions(history))
+        for host in (clear, hidden, host_bindings.get_plugin_host()):
+            with mock.patch.object(host_bindings, "get_plugin_host", return_value=host):
+                self.assertEqual(brief_sha256(command), review)
+                self.assertEqual(ledger.events.event_key(command), key)
+                self.assertEqual(ledger.read(stream), history)
+                for question in questions(ledger.read(stream)).values():
+                    data = question.asked.data
+                    self.assertTrue(digest_matches(data["digest"], bound_terms(data)))
+                path.write_text(json.dumps(manifest))
+                self.assertEqual(compute_harness_command_digest(manifest)[0], keyed)
+                self.assertTrue(require_harness_approved(self.w.repo, doctor_commands=[command])["approved"])
+                path.write_text(json.dumps(manifest).replace("new", "now"))
+                self.assertFalse(require_harness_approved(self.w.repo, doctor_commands=[command.replace("new", "now")])["approved"])
 
     def reviewed(self):
         job = self.job("review")

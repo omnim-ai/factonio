@@ -771,6 +771,8 @@ class TestRoutingWake(unittest.TestCase):
 
         self.host = mock.Mock()
         self.host.inject_message.return_value = True
+        from tests._env import bind_filter
+        bind_filter(self.host)
         self.addCleanup(summaries.set_plugin_host, summaries.get_plugin_host())
         summaries.set_plugin_host(self.host)
         patcher = mock.patch("hermes_cli.profiles.get_active_profile_name", return_value="default")

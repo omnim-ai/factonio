@@ -81,7 +81,9 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
 
         return plan_checkpoint.admit_design(*args)
 
-    from .foundation import host_bindings
+    from .foundation import host_bindings, private_text
+
+    private_text.plugin_host = lambda: host_bindings.get_plugin_host()
 
     def _submit_delivery(*args: Any) -> dict[str, Any]:
         from .orchestrator.decisions import deliver

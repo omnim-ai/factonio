@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 import re
 import stat
@@ -26,7 +27,8 @@ from ..config.config import contract_version_path, get_root_hermes_home_path
 from ..config.config.settings import private_digest
 from ..foundation.confined_fs import open_parent
 from ..foundation.host_bindings import CardFence
-from ..foundation.run_files import AmendmentSourceUnavailable, document_copy, intact_version, seal
+from ..foundation.run_files import AmendmentSourceUnavailable, intact_version, stamp
+from ..foundation.private_text import for_record
 from ..foundation.store_kanban import board_id as board_id
 from ..foundation.validators import validate_workstream_slug
 from ..harness.checked_directory import open_checked_dir, publish_new_file
@@ -79,6 +81,20 @@ def _starts_with(path: Path, prefix: bytes) -> bool:
     """Whether the first bytes of ``path`` (`_read_regular_prefix`) are ``prefix``; reads only those bytes, so a
     document of any size is recognized."""
     return _read_regular_prefix(path, len(prefix)) == prefix
+
+
+def document_copy(text: str, name: str) -> str:
+    """Project a definition as data, not serialized prose: withholding must not break its JSON."""
+    if name != "definition.json":
+        return str(for_record(text, writing=True))
+    fields = json.loads(text)
+    clean = for_record(fields, writing=True)
+    return text if fields == clean else json.dumps(clean, ensure_ascii=False, indent=2) + "\n"
+
+
+def seal(data: bytes, mark: str, *, name: str = "") -> bytes:
+    """The safe copy and the mark of the original. The file checksum covers both."""
+    return stamp(document_copy(data.decode("utf-8"), name).encode("utf-8"), mark)
 
 
 def request_record(request: str) -> str:
@@ -204,7 +220,7 @@ def restore_draft(plan: Plan) -> None:
 
     directory = run_data_dir(plan.target.workstream)
     if plan.definition_text and original(plan.definition_text):
-        replace_public_documents(directory, {"definition.json": plan.definition_text}, lambda: True)
+        replace_public_documents(directory, {"definition.json": document_copy(plan.definition_text, "definition.json")}, lambda: True)
         return
     # A masked version cannot restore the draft. Only the exact original can stay in place.
     draft, _ = read_public_document(directory, "definition.json")

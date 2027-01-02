@@ -227,13 +227,8 @@ def compute_harness_command_digest(manifest: Optional[dict[str, Any]], verify_md
 def commands_digest(commands: dict[str, Any]) -> str:
     """The digest of an `extract_harness_commands` result (`compute_harness_command_digest`)."""
     from ..config.config.settings import private_digest
-    from ..foundation.private_text import for_record
-
-    payload = {"schema_version": APPROVAL_SCHEMA_VERSION, **commands}
-    # Keep public command ids and the integrity checksum of a grant's display stable.
-    if for_record(commands) != commands:
-        return private_digest(payload)
-    return hashlib.sha256(_canonical(payload).encode("ascii")).hexdigest()
+    ledger.check_location(require_outside_git)
+    return private_digest({"schema_version": APPROVAL_SCHEMA_VERSION, **commands})
 
 
 def commands_match(saved: object, commands: dict[str, Any]) -> bool:

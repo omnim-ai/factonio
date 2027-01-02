@@ -216,4 +216,4 @@ class SpecialistTerms(unittest.TestCase):
             terms = rr.sr.parse_request(fx.request(why=why), why_mark=private_digest(why)).terms(fx.unit, "acme-svc")
             self.assertIn(why, str(saved))
             self.assertNotEqual(saved["terms"], terms_digest(dict(terms, why_sha256=hashlib.sha256(why.encode()).hexdigest())))
-            self.assertEqual(saved["terms"], terms_digest(dict(terms, why_sha256=private_digest(why))))
+            self.assertEqual(saved["terms"], private_digest(dict(terms, why_sha256=private_digest(why))))

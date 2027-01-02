@@ -38,6 +38,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tools") not in sys.path:  # Hermes has a package `tools` too: our modules there are found by their directory
+    sys.path.append(str(ROOT / "tools"))
 PROPOSAL = ROOT / "docs" / "examples" / "journey-contracts" / "factonio-cold-sidebar.json"
 API = "/api/plugins/factonio"
 SEED = 20261211
@@ -81,6 +83,8 @@ def seed_home(scale: Mapping[str, int]) -> dict[str, int]:
 
     from factonio import ledger
     from factonio.trail import log_decision
+    from hermes_filter import bind_filter
+    bind_filter()
     ledger.append("factory", lambda _: [])
 
     workstreams, cards = int(scale["workstreams"]), max(2, int(scale["cards-per-workstream"]))
@@ -114,7 +118,9 @@ def _client() -> Any:
     from fastapi.testclient import TestClient
 
     from dashboard import plugin_api
+    from hermes_filter import bind_filter
 
+    bind_filter()
     app = FastAPI()
     app.include_router(plugin_api.router, prefix=API)
     return TestClient(app)

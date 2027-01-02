@@ -670,9 +670,9 @@ _CURSOR_TEXT_RE = re.compile(r"[A-Za-z0-9_-]+")
 DecisionsCursor = tuple[int, int, str]  # (block event id, ts_ms, decision id) of the last decision of a page
 
 
-def _encode_cursor(body: Mapping[str, Any]) -> str:
-    """Base64url (unpadded) compact, key-sorted JSON."""
-    raw = json.dumps(body, sort_keys=True, separators=(",", ":"))
+def _encode_cursor(body: Mapping[str, Any], *, compact: bool = False) -> str:
+    """Use the same line-separated JSON layout as change-feed cursors."""
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), indent=None if compact else 0)
     return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
 
 
@@ -685,7 +685,8 @@ def _decode_cursor(text: Any, keys: Sequence[str], error: CursorError) -> dict[s
         body = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode("utf-8"))
     except (binascii.Error, UnicodeDecodeError, ValueError):
         raise error from None
-    if not isinstance(body, dict) or sorted(body) != sorted(keys) or _encode_cursor(body) != text:
+    if not isinstance(body, dict) or sorted(body) != sorted(keys) or (
+            _encode_cursor(body) != text and _encode_cursor(body, compact=True) != text):
         raise error
     return body
 

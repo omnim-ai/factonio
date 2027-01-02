@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 from ..config.config import get_root_hermes_home_path, in_worker_context
 from ..foundation.validators import validate_workstream_slug
+from ..foundation.private_text import HIDDEN
 from ..foundation.vocabulary import (
     HOLDOUT_REDACTED, MECHANICAL_VERIFY_DECISIONS, WITHHELD_BARRIER, WITHHELD_SENSITIVE, contains_holdout_reference,
 )
@@ -57,15 +58,15 @@ _TERMINAL_CONTROL_RE = re.compile(
 )
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ALIASES = {t.code: t.aliases for t in taxonomy.DECISION_TYPES}
-_PLACEHOLDER_RE = re.compile("|".join(map(re.escape, (PATH_REDACTED, HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE))))
+_PLACEHOLDER_RE = re.compile("|".join(map(re.escape, (PATH_REDACTED, HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE, HIDDEN))))
 
 
 # --- cursor codec ---------------------------------------------------------------------------------------------
 
 
-def encode_cursor(ts: str, row_id: str) -> str:
-    """Base64url (unpadded) compact JSON ``{"id", "ts", "v"}`` of the last row of a page."""
-    raw = json.dumps({"id": row_id, "ts": ts, "v": CURSOR_VERSION}, sort_keys=True, separators=(",", ":"))
+def encode_cursor(ts: str, row_id: str, *, compact: bool = False) -> str:
+    """Base64url JSON of the last row, using the change-feed cursor layout."""
+    raw = json.dumps({"id": row_id, "ts": ts, "v": CURSOR_VERSION}, sort_keys=True, separators=(",", ":"), indent=None if compact else 0)
     return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
 
 
@@ -82,7 +83,7 @@ def decode_cursor(text: Any) -> tuple[str, str]:
     if not isinstance(body, dict) or sorted(body) != ["id", "ts", "v"] or type(body["v"]) is not int \
             or body["v"] != CURSOR_VERSION or not all(isinstance(body[k], str) and body[k] for k in ("id", "ts")):
         raise ValueError("before must be a cursor returned by GET /v2/trail")
-    if encode_cursor(body["ts"], body["id"]) != text:
+    if encode_cursor(body["ts"], body["id"]) != text and encode_cursor(body["ts"], body["id"], compact=True) != text:
         raise ValueError("before must be a cursor returned by GET /v2/trail")
     return body["ts"], body["id"]
 

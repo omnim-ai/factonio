@@ -31,9 +31,8 @@ from .rerun_target import ProvenTarget, governing_receipt, prove_target, same_re
 from .retry_limit import RetryLimitReached as RetryLimitReached
 from .retry_limit import assessment_state, load_unit_retry_context
 from .review_delivery import confirm_round
-from ..config.config.settings import digest_matches, stable_digest, private_digest
+from ..config.config.settings import digest_matches, private_digest
 from ..config.config.specialists import required_policy_revision
-from ..verification.decision_host import terms_digest
 from .run_documents import review_input_digests
 from .specialists import create_specialist_card, policy_reviewers, specialist_plan
 from .verify import create_verify_card, staged_round, verify_context
@@ -76,13 +75,13 @@ def rerun_locked(request: RerunRequest, actor: str, session_id: str | None, boar
                 data = event.data
                 binding = data["attempt"]["round"]
                 unit = request.unit if request.unit is not None else binding["unit"]
-                if data["terms"] != terms_digest(request.terms(unit, str(repo["slug"]))) or actor != data["origin"] or offer_problem(offered, binding):
+                if not digest_matches(data["terms"], request.terms(unit, str(repo["slug"]))) or actor != data["origin"] or offer_problem(offered, binding):
                     raise IdempotencyConflictError("idempotency_key was already used for a different request")
                 if event.id not in refused:
                     reviews(events)  # unresolved delivery cannot yield a receipt
                     return _receipt(event, replayed=True)
             with open_board(board) as conn:
-                key = stable_digest(raw_key) if raw_key else None
+                key = private_digest(raw_key) if raw_key else None
                 return _admit(conn, repo, request, actor, session_id, board, offered, key, len(previous))
         except (sqlite3.Error, OSError, SpecialistStoreUnavailableError, StoreUnreadable) as exc:
             raise CardStateUnknown(f"the rerun's records cannot be read or written ({exc})", request.workstream) from exc
@@ -193,7 +192,7 @@ def _admit(conn: Any, repo: Row, request: RerunRequest, actor: str, session_id: 
                                            prior_attempt=request.expected_attempt, prior_card_id=reviewer["card_id"],
                                            budget_epoch=epoch, budget=budget)
             data = dict(kind="specialist_card", unit=binding["unit"], board=board_id(board), cards=[card], origin=actor,
-                        why=request.why, key=key, terms=terms_digest(request.terms(binding["unit"], repo["slug"])), attempt=attempt)
+                        why=request.why, key=key, terms=private_digest(request.terms(binding["unit"], repo["slug"])), attempt=attempt)
 
             def start(events: list[ledger.Event]) -> list[ledger.New]:
                 current = reviews(events)[binding["unit"]][-1]

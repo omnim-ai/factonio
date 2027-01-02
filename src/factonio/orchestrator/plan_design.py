@@ -15,8 +15,7 @@ from ..foundation.confined_fs import observed_absent, read_confined
 from ..foundation.run_files import DOCUMENT_MAX_BYTES
 from ..foundation.store_kanban import WORKSTREAM_SELECT, query_workstream_cards, read_task_row, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
-from ..foundation.private_text import for_reader, for_record
-from ..verification.decision_host import terms_digest
+from ..foundation.private_text import for_reader
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
 from ..ledger.builds import builds
 from ..ledger.observations import design_assignments, handoff, observations
@@ -87,7 +86,7 @@ def record_design(card_id: str, run_id: int) -> None:
     files = _files(stream, design) if design.kind != CANDIDATE else {}
     if files:
         hidden = restricted_scenario_names(stream)
-        data.update(files=terms_digest(files) if for_record(files) == files else private_digest(files),
+        data.update(files=private_digest(files),
                     names=[for_reader(name, hidden) for name in sorted(files)])
 
     def submit(events: list[ledger.Event]) -> list[ledger.New]:

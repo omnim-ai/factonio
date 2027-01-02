@@ -72,9 +72,21 @@ def served_lines(value: str | bytes, names: Optional[Sequence[str]], *, max_byte
     if trimmed:
         served = clip(out, len(served))
     # Multiline secrets collapse to one marker. Count only lines with a visible replacement, once each.
-    withheld = sum(line in (HOLDOUT_REDACTED, WITHHELD_BARRIER) or WITHHELD_SENSITIVE in line
-                   for line in served.split("\n"))
+    withheld = _count_changes(text.split("\n"), lines, served.split("\n"))
     return ServedLines(served, trimmed or not complete, withheld)
+
+
+def _count_changes(original: list[str], lines: list[str], visible: list[str]) -> int:
+    # After a multiline replacement align the next intact line, not its old line number.
+    at = count = 0
+    for i, line in enumerate(visible):
+        while len(original) - at > len(lines) - i and original[at] != lines[i]:
+            at += 1
+        if (line in (HOLDOUT_REDACTED, WITHHELD_BARRIER) or WITHHELD_SENSITIVE in line
+                or at >= len(original) or not original[at].startswith(line) or line == lines[i] and line != original[at]):
+            count += 1
+        at += 1
+    return count
 
 
 def safe_lines(served: ServedLines) -> str:

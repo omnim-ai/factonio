@@ -6,7 +6,14 @@ import re
 from typing import Any
 
 from ..foundation.vocabulary import is_utf8_text
-from ..ledger.questions import FIELDS
+from ..ledger import Event
+from ..ledger.questions import FIELDS, Conflict, Question, questions
+
+
+def get_question(events: list[Event], identity: str) -> Question:
+    if not isinstance(identity, str) or not (q := questions(events).get(identity)):
+        raise Conflict("This question is no longer available. Review the open questions.")
+    return q
 
 
 def check_note_length(note: str) -> None:

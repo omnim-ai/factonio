@@ -29,6 +29,15 @@ BEHAVIOR_PLUGIN_CONFIG = PLUGIN_CONFIG + "  load_timeout_seconds: 600\n"
 NO_GIT_MAINTENANCE = "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n[receive]\n\tautogc = false\n"
 
 
+def bind_filter(host: Any = None) -> None:
+    """Hermes's own secret filter, bound as the tools bind it. Hermes has a package `tools` too, so this one is found by its directory."""
+    if str(PLUGIN_ROOT / "tools") not in sys.path:
+        sys.path.append(str(PLUGIN_ROOT / "tools"))
+    from hermes_filter import bind_filter as bind
+
+    bind(host)
+
+
 def _is_within(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 

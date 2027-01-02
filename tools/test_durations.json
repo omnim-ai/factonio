@@ -24,7 +24,7 @@
   "tests.test_absorbed_stack_readback.TestSettlementSafety": 12.3,
   "tests.test_accept_choice": 84.8,
   "tests.test_amendment_history": 94.5,
-  "tests.test_any_finished_card": 299.4,
+  "tests.test_any_finished_card": 440.0,
   "tests.test_architecture_invariants": 44.5,
   "tests.test_archive_board": 6.7,
   "tests.test_archived_workstream_admission": 13.2,

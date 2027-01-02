@@ -7,7 +7,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
-import hashlib
 import importlib.util
 import io
 import json
@@ -168,6 +167,8 @@ class TestTrailStore(unittest.TestCase):
 _COLD_START_CHILD = """
 import sys, time
 from pathlib import Path
+from tests._env import bind_filter
+bind_filter()
 from factonio import trail
 db, go, tag = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 while not go.exists():
@@ -1692,8 +1693,9 @@ class TestDecisionIdempotency(unittest.TestCase):
             self.assertNotEqual(trail.log_decision("note", **kw)["id"], plain["id"], "no key: every call appends")
             with contextlib.closing(sqlite3.connect(str(db))) as conn:
                 stored = conn.execute("SELECT substr(key,6), id FROM events WHERE key IS NOT NULL ORDER BY seq").fetchall()
-                self.assertEqual(stored, [(hashlib.sha256(b"k1").hexdigest(), row["id"]),
-                                          (hashlib.sha256(b"k2").hexdigest(), fix["id"])], "only key digests persist")
+                from factonio.config.config.settings import private_digest
+                self.assertEqual(stored, [(private_digest("k1"), row["id"]),
+                                          (private_digest("k2"), fix["id"])], "only key digests persist")
                 for stmt in ("UPDATE events SET key = NULL", "DELETE FROM events"):
                     with self.subTest(stmt=stmt), self.assertRaisesRegex(sqlite3.DatabaseError, "Cannot (edit|delete) an event"):
                         conn.execute(stmt)

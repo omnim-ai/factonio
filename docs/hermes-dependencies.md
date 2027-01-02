@@ -22,7 +22,7 @@ When an import goes away, remove its finding from the baseline and correct its r
 | **Native entry point:** `__init__.py` | 2 |
 
 - **Native entry point.** Both findings say one thing: the package exports `register(ctx)`, not an SDK `Plugin`.
-  - *Stays because* the SDK trial covers three read tools and three observers, offline. It does not cover hook order and vetoes, the CLI, model slots, skills, the prompt section or automation blueprints. The Hermes that CI pins, `050b618b`, has no SDK.
+  - *Stays because* the SDK trial covers three read tools and three observers, offline. It does not cover hook order and vetoes, the CLI, model slots, skills, the prompt section or automation blueprints.
   - *Fails by* refusing to load when a required registration raises. Model slots, blueprints and the worker observer are optional and are skipped. On an unsupported platform only a CLI that explains the error is registered.
   - *Retired by* one real installation, copied and linked, that keeps the plugin identity, permissions, tools, hook order, vetoes, CLI and stores through discovery, reload, upgrade and rollback. Two live entry points are never an intermediate step.
 

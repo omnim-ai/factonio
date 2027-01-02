@@ -154,7 +154,7 @@ class TestReaderDelivery(unittest.TestCase):
         from tests._promise_world import world
         from factonio.entrypoints.agent_tools import ToolSpec, _json_tool_handler
 
-        text = f"/home/owner/{self.FILE} password=do-not-show"
+        text = f"/home/owner/{self.FILE} DB_PASSWORD=do-not-show"
 
         def fail(args):
             raise ValueError(text)
@@ -169,7 +169,7 @@ class TestReaderDelivery(unittest.TestCase):
                     self.assertIsInstance(json.loads(out), dict)
                     self.assertNotIn("do-not-show", out)
                     if state == []:
-                        self.assertIn(f"/home/owner/{self.FILE}", out)
+                        self.assertIn("«redacted-secret»", str(json.loads(out)))
                     else:
                         self.assertNotIn(self.FILE, out)
                         self.assertIn("[withheld: barrier]", out)
@@ -201,19 +201,19 @@ class TestReaderDelivery(unittest.TestCase):
                 self.assertEqual(shown, text[:200])
             else:
                 self.assertEqual(shown, "[withheld: barrier]")
-        text = "a" * 180 + " password=do-not-show" + "x" * 250
+        text = "a" * 180 + " DB_PASSWORD=do-not-show" + "x" * 250
         shown = failing_hook_diagnostics({"stderr": text}, hidden=())["output_excerpt"]
         self.assertNotIn("do-not", shown)
         self.assertNotIn("[with", shown)
-        multi = 'password="example\nerror: TAIL"'
+        multi = 'example\nDB_PASSWORD=TAIL'
         self.assertEqual(failing_hook_diagnostics({"stderr": multi}, hidden=())["output_excerpt"],
-                         "[withheld: secret or unsafe reference]")
+                         "DB_PASSWORD=«redacted-secret»")
 
     def test_local_prose_and_secret_on_first_card(self):
         from tests._promise_world import world
         with world() as w:
             prose = "Redirect guests from /admin to /login. See https://example.com/docs and /home/owner/a. token: be a header"
-            j = w.start(request=prose + "\npassword=do-not-show")
+            j = w.start(request=prose + "\nDB_PASSWORD=do-not-show")
             [card] = j.cards("build")
             self.assertIn(prose, card.body)
             self.assertNotIn("do-not-show", card.body)

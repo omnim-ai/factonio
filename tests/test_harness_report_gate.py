@@ -1255,13 +1255,14 @@ class TestReportGateLoosening(unittest.TestCase):
         manifest = {"schema_version": 4, "hooks": [_rh(FLAGS, kind="flag_audit", name="flags")]}
         # Pinned before `max_dynamic` / `max_unreferenced` existed: an existing flag_audit hook keeps its approval.
         pinned = "e9084c160e24775dc0a0d5455309bb9b836e7691bc9ce8009f08be1e26f979ba"
-        self.assertEqual(compute_harness_command_digest(manifest)[0], pinned)
+        from tests._harness_fixtures import old_digest
+        self.assertEqual(old_digest(compute_harness_command_digest(manifest)), pinned)
         unset = {**manifest, "hooks": [_rh({**FLAGS, "thresholds": {"max_dynamic": None}}, kind="flag_audit",
                                            name="flags")]}
-        self.assertEqual(compute_harness_command_digest(unset)[0], pinned)
+        self.assertEqual(old_digest(compute_harness_command_digest(unset)), pinned)
         bounded = {**manifest, "hooks": [_rh({**FLAGS, "thresholds": {"max_dynamic": 0}}, kind="flag_audit",
                                              name="flags")]}
-        self.assertNotEqual(compute_harness_command_digest(bounded)[0], pinned)
+        self.assertNotEqual(old_digest(compute_harness_command_digest(bounded)), pinned)
 
     def test_check_flags_a_loosened_committed_flag_audit_report_in_a_schema_v4_harness(self):
         from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness

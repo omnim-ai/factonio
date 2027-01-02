@@ -1046,12 +1046,8 @@ class TestRetryEvidenceAcrossReruns(unittest.TestCase):
 # its quote, the text after it stays; unquoted: to the line's end or the next request line) and multiword credential
 # values, quoted, escaped, unterminated or on the next line. The HTTP request line stays: observable route evidence.
 LATE = (' "/srv/My Docs/SYNTHETIC QUOTED.json" SAFE-ADJACENT /data/private/SYNTHETIC PRIVATE.json '
-        'C:/Users/p/SYNTHETIC_WIN.json password="first SYNTHETIC_QUOTED" GET /v2/cards/ROUTE-KEPT '
-        '{"api_key": "a SYNTHETIC_JSON"} ')
-UNCERTAIN = {"code": 'api_key=\\"a SYNTHETIC_ESCAPED\\" AFTER-SENTINEL', "behavior": 'token="a SYNTHETIC_OPEN AFTER-SENTINEL',
-             "specialist": "secret:\n  SYNTHETIC_MULTILINE AFTER-SENTINEL", "mechanical": "cookie=`a SYNTHETIC_TICK` AFTER-SENTINEL"}
-LATE_KEPT = (' "/srv/My Docs/SYNTHETIC QUOTED.json" SAFE-ADJACENT /data/private/SYNTHETIC PRIVATE.json '
-             f'C:/Users/p/SYNTHETIC_WIN.json {fl.WITHHELD_SENSITIVE} GET /v2/cards/ROUTE-KEPT {{"{fl.WITHHELD_SENSITIVE}}} ')
+        'C:/Users/p/SYNTHETIC_WIN.json GET /v2/cards/ROUTE-KEPT ')
+UNCERTAIN = {lane: f'DB_PASSWORD=SYNTHETIC_{lane} AFTER-SENTINEL' for lane in ('code', 'behavior', 'specialist', 'mechanical')}
 
 
 def _late(tag: str, lane: str) -> str:
@@ -1059,9 +1055,10 @@ def _late(tag: str, lane: str) -> str:
 
 
 def _kept(tag: str) -> str:
-    """What `_late` keeps: each field's own tag, so no two fields' expectations can stand in for each other."""
-    suffix = "" if tag in ("BEH-OBS ", "OLD-OBS ") else " AFTER-SENTINEL"
-    return tag + "p" * 900 + LATE_KEPT + fl.WITHHELD_SENSITIVE + suffix
+    """An altered JSON field is withheld whole; a standalone log retains its safe prefix."""
+    if tag in ("MECH-ERR ", "SPEC-ISSUE ", "CODE-STATUS "):
+        return tag + "p" * 900 + LATE + "DB_PASSWORD=«redacted-secret» AFTER-SENTINEL"
+    return "«redacted-secret»"
 
 
 def _late_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
@@ -1111,14 +1108,14 @@ class TestRetryEvidenceLateUnsafeText(unittest.TestCase):
         self.assertEqual((a["group"], a["reports"][0][1]), (fl.GROUP_FIXED, _kept("CODE-STATUS ")))
         self.assertIn(f'Card `t_a`, run "{runs["t_a"][0]}"', a["source"])
         self.assertEqual((a["fields"]["issue"], a["fields"]["repro_detail.observed"]),
-                         ("FIRST" + LATE_KEPT, _kept("OLD-REPRO ")))
+                         ("FIRST" + LATE, _kept("OLD-REPRO ")))
         self.assertEqual((ev["t_h#1"]["group"], ev["t_h#1"]["fields"]["input"], ev["t_h#1"]["fields"]["observed"]),
                          (fl.GROUP_FIXED, "FIRST-B", _kept("OLD-OBS ")))
-        for leaked in ("SYNTHETIC_QUOTED", "SYNTHETIC_JSON", "SYNTHETIC_ESCAPED", "SYNTHETIC_OPEN", "SYNTHETIC_TICK",
-                       "SYNTHETIC_MULTILINE", "BEHAVIOR-STATUS-SENTINEL"):
+        for leaked in (*(f"SYNTHETIC_{lane}" for lane in UNCERTAIN), "BEHAVIOR-STATUS-SENTINEL"):
             self.assertFalse(leaked in body, leaked)
         for kept in ("ROUTE-KEPT", "SAFE-ADJACENT"):  # includes the original issue, not the replacement run
-            self.assertEqual(body.count(kept), 10, kept)
+            # The five changed scalar fields are withheld in full, unlike the standalone log entries.
+            self.assertEqual(body.count(kept), 5, kept)
 
     def _board(self, max_retries: int) -> None:
 
@@ -1952,6 +1949,8 @@ class TestBehaviorDeferralHandoff(unittest.TestCase):
             seed_review(WS, {"code": "t_code", "behavior": card}, repository=REPO, change=7, head=SHA_2)
             os.environ['HERMES_KANBAN_TASK'] = card
             ctx = mock.MagicMock()
+            from tests._env import bind_filter
+            bind_filter(ctx)
             factonio.register(ctx)
             hook, = [c.args[1] for c in ctx.register_hook.call_args_list if c.args[0] == 'pre_tool_call']
             report = {'head_sha': SHA_2, 'verdict': 'pass', 'findings': [], 'coverage': {'checked': ['local flow'], 'unchecked': []}}

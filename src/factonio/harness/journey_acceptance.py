@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
-from ..config.config.settings import digest_matches, private_digest, stable_digest
+from ..config.config.settings import digest_matches, private_digest
 from ..foundation.private_text import for_record
 from ..foundation.validators import is_full_sha, validate_repo_path, validate_runner_rel_path
 from ..foundation.vocabulary import JOURNEY_ACCEPTANCE_SCHEMA_VERSION
@@ -46,7 +46,7 @@ def _entries(raw: Any) -> Optional[list[tuple[str, str, str]]]:
 
 def journey_findings_digest(entries: Sequence[Mapping[str, Any]]) -> str:
     """Bind the original distinct findings before saving or presenting any of them."""
-    return stable_digest(findings_text(entries))
+    return private_digest(findings_text(entries))
 
 
 def findings_text(entries: Sequence[Mapping[str, Any]]) -> str:
@@ -109,7 +109,7 @@ def _accept(gate: Mapping[str, Any], accepted: Optional[Mapping[str, Any]], head
     if decision is None:
         return out
     text = findings_text(out["loosened_journeys"])
-    pin = digest if digest == private_digest(text) else stable_digest(text)
+    pin = private_digest(text)
     return {**out, "loosened": False, ACCEPTED_KEY: {"decision_id": decision, "findings_digest": pin}}
 
 

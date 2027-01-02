@@ -13,7 +13,7 @@ from typing import Any
 
 from .. import ledger
 from ..config.config import resolve_repo_slug
-from ..config.config.settings import digest_matches, stable_digest, private_digest
+from ..config.config.settings import digest_matches, private_digest
 from ..foundation.private_text import for_record
 from ..foundation.validators import decision_request_fingerprint, normalize_repo, validate_idempotency_key
 from ..foundation.vocabulary import (
@@ -150,6 +150,19 @@ def _checkout_reference(checkout: Any) -> Row:
     return item
 
 
+def _prior_note(events: list[ledger.Event], key: str, key_mark: str) -> ledger.Event | None:
+    # A replaced home key must not turn a replay into a new submission.
+    encodings = {"note:" + private_digest(key), "note:" + hashlib.sha256(key.encode()).hexdigest()}
+    for event in events:
+        if not event.key or not event.key.startswith("note:"):
+            continue
+        if event.data.get("note_key_mark", key_mark) != key_mark:
+            raise IdempotencyConflictError("Cannot verify earlier note keys. Restore the original digest key.")
+        if event.key in encodings:
+            return event
+    return None
+
+
 def log_decision_once(decision: str, *, workstream: str | None = None, repo_slug: str | None = None,
                       actor: str | None = None, why: str | None = None, evidence: Mapping[str, Any] | None = None,
                       phase: str | None = None, card_id: str | None = None, result: str | None = None,
@@ -174,7 +187,8 @@ def log_decision_once(decision: str, *, workstream: str | None = None, repo_slug
 
     def build(events: list[ledger.Event]) -> list[ledger.New]:
         nonlocal status, found
-        if key and (prior := next((e for e in events if e.key and e.key.startswith("note:") and digest_matches(e.key[5:], key)), None)):
+        key_mark = private_digest("note key") if key else ""
+        if key and (prior := _prior_note(events, key, key_mark)):
             if not digest_matches(prior.data.get("request_hash"), asked, plain=decision_request_fingerprint(**asked)):
                 raise IdempotencyConflictError("idempotency_key was already used for a different request.")
             status = "replayed"
@@ -191,10 +205,11 @@ def log_decision_once(decision: str, *, workstream: str | None = None, repo_slug
         if observation:
             data["kind"] = decision if decision in SAID else "transition"
         if key:
-            data["request_hash"] = decision_request_fingerprint(**asked) if for_record(json_value(asked)) == json_value(asked) else private_digest(asked)
+            data["note_key_mark"] = key_mark
+            data["request_hash"] = private_digest(asked)
         if decision == "intervention_request":
             data["request_mark"] = private_digest(data["evidence"])
-        return [ledger.New(kind, str(who), data, cause=sup, key="note:" + stable_digest(key) if key else None, identity=row_id)]
+        return [ledger.New(kind, str(who), data, cause=sup, key="note:" + private_digest(key) if key else None, identity=row_id)]
 
     written = _append_note(stream, workstream, build)
     if written:

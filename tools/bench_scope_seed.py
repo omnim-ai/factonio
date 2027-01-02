@@ -338,7 +338,9 @@ def seed_home(count: int, seed: int) -> dict[str, Any]:
     from hermes_cli.kanban_db_connect import connect_closing
 
     from factonio.config.config import save_repos_store
+    from hermes_filter import bind_filter
 
+    bind_filter()
     claim_home()
     rng = random.Random(seed)
     save_repos_store({slug: {"repo": repo, "forge": "github", "default_branch": "main",

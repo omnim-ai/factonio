@@ -174,10 +174,8 @@ def stored_policy(entry: Optional[Mapping[str, Any]]) -> Any:
 
 
 def brief_sha256(brief: str, *, recorded: str | None = None) -> str:
-    from .settings import digest_matches, private_digest, stable_digest
-    if recorded is None:
-        return stable_digest(brief)
-    return recorded if digest_matches(recorded, brief) else private_digest(brief)
+    from .settings import digest_matches, private_digest
+    return recorded if recorded is not None and digest_matches(recorded, brief) else private_digest(brief)
 
 
 def required_policy_revision(reviewers: list[SpecialistReviewer], *, roster: Mapping[str, Any] | None = None) -> Optional[str]:

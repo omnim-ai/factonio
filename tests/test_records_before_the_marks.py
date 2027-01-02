@@ -228,8 +228,7 @@ class MergeLimit(unittest.TestCase):
 
 
 class OrdinaryTextKeepsItsFingerprint(unittest.TestCase):
-    """Reviews, accepted findings and notes are found again by a digest of their text. A different digest after an update would ask for
-    every one of them again, so ordinary text keeps the plain one. Only text with something private gets a keyed one."""
+    """New fingerprints are keyed. Verify older plain evidence against the same original."""
 
     SECRET = "Use password=hunter2-canary for the test shop."
 
@@ -241,27 +240,31 @@ class OrdinaryTextKeepsItsFingerprint(unittest.TestCase):
         brief = "Check every new route for missing authorization."
         policy = validate_policy([dict(id="security", name="Security", role="required", brief=brief, model=None)])
         known = dict(v=1, required=[dict(id="security", brief_sha256=self.plain(brief), model=None)])
-        self.assertEqual(required_policy_revision(policy), self.plain(json.dumps(known, sort_keys=True, separators=(",", ":"))))
+        from factonio.config.config.settings import private_digest
+        self.assertEqual(required_policy_revision(policy, roster={"reviewers": known["required"]}),
+                         self.plain(json.dumps(known, sort_keys=True, separators=(",", ":"))))
+        self.assertEqual(brief_sha256(brief), private_digest(brief))
         self.assertNotEqual(brief_sha256(self.SECRET), self.plain(self.SECRET))
 
     def test_an_accepted_journey_finding_stays_accepted(self):
         from factonio.harness.journey_acceptance import journey_findings_digest
-        for reason, same in (("The step was removed.", True), (self.SECRET, False)):
+        from factonio.config.config.settings import private_digest
+        for reason in ("The step was removed.", self.SECRET):
             known = dict(schema_version=1, journey_findings=[["shop", "buy", reason]])
-            self.assertEqual(journey_findings_digest([dict(hook="shop", journey="buy", reason=reason)]) ==
-                             self.plain(json.dumps(known, separators=(",", ":"))), same)
+            self.assertEqual(journey_findings_digest([dict(hook="shop", journey="buy", reason=reason)]),
+                             private_digest(json.dumps(known, separators=(",", ":"))))
 
     def test_a_note_sent_again_is_recognized(self):
         from factonio.foundation.validators import decision_request_fingerprint
         from factonio.trail.decisions import log_decision_once
         with world() as w:
             j = w.start()
-            for n, (why, same) in enumerate((("Chose the smaller change.", True), (self.SECRET, False))):
+            for n, why in enumerate(("Chose the smaller change.", self.SECRET)):
                 ask = dict(workstream=j.id, why=why, actor="worker", idempotency_key=f"note-{n}")
                 _, first = log_decision_once("tradeoff", **ask)
                 [event] = [e for e in ledger.read(j.id) if e.data.get("code") == "tradeoff" and e.key and e.data.get("request_hash")][n:]
                 known = decision_request_fingerprint(decision="tradeoff", actor="worker", why=why, workstream=j.id, repo_slug=event.data["repo"], evidence={})
-                self.assertEqual(event.data["request_hash"] == known, same)
+                self.assertNotEqual(event.data["request_hash"], known)
                 self.assertEqual((first, log_decision_once("tradeoff", **ask)[1]), ("written", "replayed"))
 
 

@@ -18,7 +18,6 @@ from ..foundation.store_kanban import WorkstreamOnOtherBoard, open_kanban_ro, re
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.private_text import for_record
 from ..foundation.vocabulary import StateUnknown
-from ..verification.decision_host import terms_digest
 from ..metrics import thread_cards
 from ..metrics.workstream_closure import manual_done_decision, owed_changes
 from .. import ledger
@@ -132,7 +131,8 @@ def _check_key(key: str | None, request: str, res: dict[str, Any], reviewed: boo
     if prior and prior.stream == res["workstream"] and prior.data.get("request") == request:
         raise _Settled({**res, "ok": True, "done": True, "decision_id": prior.id,
                         **({"replayed": True} if reviewed else {})})
-    if prior:
+    from ..verification.decision_host import terms_digest
+    if prior or ledger.key_used("done:" + terms_digest({"key": key})):
         raise ledger.KeyReused("That idempotency key already names another request.")
 
 
@@ -167,7 +167,7 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
         unread = look(clean)
         from ..config.config import kanban_spawn_lock
         pin = {} if idempotency_key is None else {"key": validate_idempotency_key(idempotency_key)}
-        key = "done:" + (terms_digest(pin) if for_record(pin) == pin else private_digest(pin)) if pin else None
+        key = "done:" + private_digest(pin) if pin else None
 
         with kanban_spawn_lock(resolve_kanban_db_path(board)):
             if not ledger.read(clean):  # Never create a ledger to check Done.
