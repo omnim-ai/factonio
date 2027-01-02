@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
@@ -108,17 +109,36 @@ class TestStatusWatchdogFinding(unittest.TestCase):
         self.assertNotEqual(second["run_id"], first["run_id"])
         self.assertNotEqual(second["key"], first["key"])
 
-    def test_watchdog_does_not_redirect_a_private_session(self):
-        with isolated_hermes_home() as home:
+    def _four_ticks(self, column: str, value: str) -> tuple[list[tuple[str, dict[str, Any]]], int]:
+        """What four checks send about one stuck Card, and how often they ask the summary model."""
+        from factonio.runtime import watchdog
+
+        with isolated_hermes_home() as home, mock.patch.object(watchdog, "summarize_watchdog_alert_sync", return_value=None) as model:
             now = time.time()
             db = _seed(home, now)
             with _kanban_conn(db) as conn:
-                conn.execute("UPDATE tasks SET session_id = '/home/ann/private' WHERE id = 't_stale'")
+                conn.execute("DELETE FROM tasks WHERE id = 't_fresh'")
+                conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = 't_stale'", (value,))
             ctx = _FakeCtx()
-            with self.assertLogs('factonio.watchdog', level='WARNING') as logs:
-                self.assertEqual(_tick(ctx, db, home, now)['alerts'], [])
-            self.assertEqual(ctx.events, [])
-            self.assertNotIn('ann/private', str(logs.output))
+            for i in range(4):
+                self.assertTrue(_tick(ctx, db, home, now + 360 * i)["ran"])
+            return ctx.events, model.call_count
+
+    def test_a_hidden_session_name_stays_here_and_its_card_is_reported_once(self):
+        for session in ("agent:main:telegram:dm:8123456789", "agent:main:local:dm:local-1", "/home/ann/private"):
+            with self.subTest(session=session):
+                events, asked = self._four_ticks("session_id", session)
+                [(name, alert)] = events
+                self.assertEqual((name, alert["task_id"], alert["workstream"], alert["session_id"], asked),
+                                 ("watchdog_alert", "t_stale", WS, "", 1))
+                self.assertNotIn(session, json.dumps(alert))
+        [(_, alert)], asked = self._four_ticks("session_id", "20270101_abc")
+        self.assertEqual((alert["session_id"], asked), ("20270101_abc", 1))
+
+    def test_an_alert_that_cannot_name_its_workstream_is_never_prepared(self):
+        with self.assertLogs("factonio.watchdog", level="WARNING") as logs:
+            self.assertEqual(self._four_ticks("tenant", "/home/ann/private"), ([], 0))
+        self.assertNotIn("ann/private", str(logs.output))
 
     def test_status_reads_leave_tick_deduplication_untouched(self):
         with isolated_hermes_home() as home:

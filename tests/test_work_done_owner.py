@@ -506,6 +506,13 @@ class TestTampering(Owner):
         after = _bytes(home)
         self.assertEqual(sorted(name for name in {*before, *after} if before.get(name) != after.get(name)), [])
 
+    def test_a_review_whose_random_part_has_only_digits_can_be_confirmed(self) -> None:
+        with self.store():
+            with mock.patch("secrets.token_hex", lambda size: "1234567890123456"[:size * 2]):
+                review = self.review()
+            res = self.post({"review": review["review"], "entries": review["entries"], "confirmed": True})
+            self.assertEqual(res.status_code, 200, res.text)
+
     def test_anything_but_the_served_review_writes_nothing(self) -> None:
         with self.store() as home:
             review = self.review()

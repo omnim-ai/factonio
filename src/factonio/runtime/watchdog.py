@@ -345,14 +345,16 @@ def scan_stuck_cards(
             tid = finding["task_id"]
             revisions[tid] = _card_revision_digest(tasks[tid], activity["comments"].get(tid, []))
     visible = local_view(findings)
-    return [view for raw, view in zip(findings, visible, strict=True) if _same_route(raw, view)]
+    return [view for raw, shown in zip(findings, visible, strict=True) if (view := _addressed(raw, shown))]
 
 
-def _same_route(raw: dict[str, Any], shown: dict[str, Any]) -> bool:
-    if all(shown.get(k) == raw[k] for k in ("task_id", "session_id", "workstream")):
-        return True
-    logger.warning("Watchdog notice stopped. Check the Card, session and Workstream identifiers for private text.")
-    return False
+def _addressed(raw: dict[str, Any], shown: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """``shown`` while it still names its Card and Workstream. A session name that is hidden, such as that of a chat, is left
+    out: the Card is enough to find it."""
+    if all(shown.get(k) == raw[k] for k in ("task_id", "workstream")):
+        return {**shown, "session_id": raw["session_id"] if shown.get("session_id") == raw["session_id"] else ""}
+    logger.warning("Watchdog notice stopped. Check the Card and Workstream identifiers for private text.")
+    return None
 
 
 def _blocked_unit_retries(rows: list[Any]) -> dict[Any, Optional[int]]:
@@ -886,9 +888,11 @@ def run_watchdog_tick(
         key = f"{_alert_dedup_key(item)}:{revisions[tid]}"
         if reported.get(tid) == key:
             continue
+        if _addressed(item, outgoing(item)) is None:  # asked first: a summary costs a model call, and this one stays here
+            continue
         _summarize_alert(item, summary_cache, summary_deadline)
-        public = outgoing(item)
-        if not _same_route(item, public):
+        public = _addressed(item, outgoing(item))
+        if public is None:
             continue
         reported[tid] = key
         item = public
