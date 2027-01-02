@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from types import MappingProxyType
 from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.private_text import for_reader
@@ -634,19 +635,19 @@ def amendment_refusal(reason: Any, decision: Optional[Mapping[str, Any]], open_n
     return None
 
 
-def promise_digest(definition: Definition) -> str:
-    """Ordering, names and the method of checking a promise are not its terms."""
-    terms = sorted((c.kind, c.outcome, sorted(c.scope.units) if isinstance(c.scope, UnitScope) else None,
+def promise_digest(definition: Definition, outcomes: Mapping[str, str] = MappingProxyType({})) -> str:
+    """Ordering, names and the method of checking a promise are not its terms. ``outcomes``: other words, by criterion."""
+    terms = sorted((c.kind, outcomes.get(c.id, c.outcome), sorted(c.scope.units) if isinstance(c.scope, UnitScope) else None,
                     sorted((case.start, case.action, case.expected) for case in c.cases)) for c in definition.criteria)
     return private_digest([terms, sorted(definition.non_goals)])
 
 
-def promise_text(definition: Definition) -> str:
+def promise_text(definition: Definition, outcomes: Mapping[str, str] = MappingProxyType({})) -> str:
     kinds = {"local": "Checked locally", "forge_checks": "Forge checks", "forge_review": "Forge review"}
     lines = []
     for c in definition.criteria:
         scope = "Units: " + ", ".join(sorted(c.scope.units)) if isinstance(c.scope, UnitScope) else "Every delivery"
-        lines.append(f"{c.outcome} ({kinds[c.kind]}. {scope})")
+        lines.append(f"{outcomes.get(c.id, c.outcome)} ({kinds[c.kind]}. {scope})")
         for case in c.cases:
             lines.extend((f"Starting state: {case.start}", f"Action: {case.action}", f"Expected: {case.expected}"))
     return "\n".join([*lines, "Non-goals:", *definition.non_goals])

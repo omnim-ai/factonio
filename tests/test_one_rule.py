@@ -20,6 +20,7 @@ from unittest import mock
 from factonio.foundation import private_text
 from factonio.foundation.host_bindings import get_plugin_host
 from factonio.foundation.private_text import HIDDEN, for_outside, for_reader, for_record
+from factonio.foundation.validators import valid_session
 from factonio.foundation.vocabulary import WITHHELD_BARRIER
 from tests.test_private_addresses import HIDE, KEEP
 
@@ -155,6 +156,20 @@ class TestOneRule(unittest.TestCase):
             for who, left in readers({"tags": words}).items():
                 with self.subTest(words=words, who=who):
                     self.assertEqual(left, {"tags": words})
+
+    def test_an_answer_finds_its_chat_and_the_chat_stays_here(self) -> None:
+        """Hermes takes the name of every chat for a secret. Without it nobody in Telegram or Slack could be asked."""
+        for chat in ("agent:main:telegram:dm:8123456789", "agent:main:telegram:group:-1001234567890:17", "agent:main:slack:channel:C07ABCDEF12:1735800000.123456",
+                     "agent:main:discord:channel:1187654321098765432", "agent:main:whatsapp:dm:351912345678@s.whatsapp.net", "agent:main:local:dm:local-1"):
+            with self.subTest(chat=chat):
+                self.assertTrue(valid_session(chat))
+                row = {"session": chat, "driver_session": chat}
+                for shown in (for_record(row), for_reader(row, NAMES)):
+                    self.assertEqual((shown["session"], shown["driver_session"]), (chat, chat))
+                self.assertNotIn(chat.rsplit(":", 1)[1], repr(for_outside(row, NAMES, ROOTS)))
+        self.assertFalse(valid_session("API_TOKEN=Kx9fWq7mZtPv2"))
+        self.assertFalse(valid_session("agent:main:telegram:dm:holdout/a.md"))
+        self.assertEqual(for_reader({"session": "agent:main:telegram:dm:refund-twice.md"}, NAMES), {"session": WITHHELD_BARRIER})
 
     def test_a_text_is_checked_once_in_a_read_and_again_in_the_next(self) -> None:
         asked: list[str] = []

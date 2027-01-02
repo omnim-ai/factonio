@@ -47,10 +47,11 @@ class TestAddressBoundaries(unittest.TestCase):
             j = w.start()
             j.build()
             j.review()
-            reply = j.agent("publish", title="Fix /orders?token=masked123",
-                            body="Details\nPost to hooks.slack.com:443/services/K/L/masked123")
+            title = "Fix /orders?token=masked123"
+            body = "Details\nPost to https://site.test/orders?token=masked123"
+            reply = j.agent("publish", title=title, body=body)
             self.assertIn("question_id", reply)
             seen = str((reply, ledger.read(j.id)))
             self.assertNotIn("masked123", seen)
-            for clue in ("/orders?", "Post to", CUT):
+            for clue in ("/orders?", "Post to", for_record(title), for_record(body).splitlines()[-1]):
                 self.assertIn(clue, seen)

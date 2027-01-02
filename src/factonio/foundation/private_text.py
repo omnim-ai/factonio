@@ -264,6 +264,12 @@ def _command(items: list[Any]) -> bool:
         word.startswith("-") for word in items[1:])
 
 
+# Where an answer goes, not a text that somebody wrote. Hermes's filter takes every name of a chat for a secret, and then
+# nobody in Telegram or Slack could be asked. It stays on this machine: `for_outside` hides it.
+_SESSION_FIELDS = frozenset({"session", "session_id", "session_key", "driver_session"})
+_CHAT = re.compile(r"agent:[\w.-]{1,64}:[\w.-]{1,64}:[\w.:@+-]{1,200}")
+
+
 class _Projection:
     def __init__(self, names: Collection[str] | None, paths: _Paths | None = None, *, writing: bool = False) -> None:
         self.names = None if names is None else frozenset(names)
@@ -311,6 +317,8 @@ class _Projection:
 
     def walk(self, item: Any, key: str | None = None) -> Any:
         if isinstance(item, str):
+            if key in _SESSION_FIELDS and not self.paths and _CHAT.fullmatch(item) and not (self.unknown or _scenario(item, self.scenario)):
+                return item
             return self.text(item, key)
         if isinstance(item, list):
             if _command(item):

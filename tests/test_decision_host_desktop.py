@@ -36,7 +36,7 @@ from tests.test_decision_host import (
     trail_rows,
 )
 
-SESSION = "main:local:dm:local-1"
+SESSION = "agent:main:local:dm:local-1"
 OPENING, RESERVED, CHOICE = (("decision_host_probe", "cli"), ("decision_host_reservation", "human"),
                              ("decision_host_choice", "human"))
 EFFECT = ("Reserve this test’s only attempt, then record Confirm or Decline. An interruption can leave this test "

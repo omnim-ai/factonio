@@ -28,6 +28,7 @@ from ..foundation.host_bindings import (
     get_plugin_host as get_plugin_host, get_plugin_llm as get_plugin_llm, set_plugin_host as set_plugin_host,
     set_plugin_llm as set_plugin_llm,
 )
+from ..foundation.validators import valid_session
 from . import core, store
 
 logger = logging.getLogger(__name__)
@@ -103,11 +104,10 @@ def inject_session_notice(key_of: Callable[[], Optional[str]], notice: Callable[
         return False
     try:
         key = key_of()
-        if key is None:
+        if key is None or not valid_session(key):  # it names a chat of this machine's Hermes and is sent nowhere else
             return False
-        from .outside import outgoing, require_public
+        from .outside import outgoing
 
-        require_public(session=key)
         message = notice()
         if isinstance(message, tuple):
             prefix, fields = outgoing(list(message))

@@ -313,7 +313,7 @@ class _Http:
     def __init__(self) -> None:
         _, self.client = _client()
 
-    def open(self, session: Optional[str] = "main:local:dm:local-cli-driver") -> dict[str, Any]:
+    def open(self, session: Optional[str] = "agent:main:local:dm:local-cli-driver") -> dict[str, Any]:
         """Open a probe as the owner's CLI, then read it as the Dashboard serves it (dashboard-bound intents)."""
         probe_id = dh.open_probe(owner_cli(), driver_session=session)["id"]
         res = self.get(probe_id)
@@ -342,7 +342,7 @@ class TestAuthorityHttp(unittest.TestCase):
         self.assertEqual((first.json()["replayed"], again.json()["replayed"]), (False, True))
         self.assertEqual(rows, [("decision_host_probe", "cli"), ("decision_host_choice", "human"),
                                 ("decision_host_continuation", "human")])
-        self.assertEqual([c[2] for c in host.calls], ["main:local:dm:local-cli-driver"])
+        self.assertEqual([c[2] for c in host.calls], ["agent:main:local:dm:local-cli-driver"])
         self.assertIn(first.json()["receipt"]["id"], host.calls[0][0])
         self.assertEqual((view["state"], view["choices"], view["continuation"]), ("decided", [], "accepted"))
 
@@ -630,13 +630,10 @@ class TestAuthorityHttp(unittest.TestCase):
             with self.assertRaises(dh.DecisionRefused) as refused:
                 dh.open_probe(owner_cli(), driver_session="agent:main:local:dm:holdout/x")
             self.assertEqual(trail_rows(home), [])
-            with self.assertRaises(dh.DecisionRefused):
-                dh.open_probe(owner_cli(), driver_session="agent:main:local:dm:local-1")
-            self.assertEqual(trail_rows(home), [])
-            kept = dh.open_probe(owner_cli(), driver_session="main:local:dm:local-1")
+            kept = dh.open_probe(owner_cli(), driver_session="agent:main:local:dm:local-1")
             stored = dh.store.read_probe(kept["id"])["probe"]["evidence"]["driver_session"]
         self.assertEqual((refused.exception.status, refused.exception.code), (422, "invalid_request"))
-        self.assertEqual(stored, "main:local:dm:local-1", "the notice targets exactly the named key")
+        self.assertEqual(stored, "agent:main:local:dm:local-1", "the notice targets exactly the named key")
 
     def test_authority_probe_routes_reject_unknown_query_keys(self):
         api = _Http()
@@ -659,7 +656,7 @@ class TestAuthorityHttp(unittest.TestCase):
 class TestAuthorityContinuation(unittest.TestCase):
     def test_authority_each_choice_continues_only_its_own_named_session_once(self):
         api, host = _Http(), FakeHost()
-        driver, sibling = "main:local:dm:local-driver", "main:local:dm:local-sibling"
+        driver, sibling = "agent:main:local:dm:local-driver", "agent:main:local:dm:local-sibling"
         with owner_home(host):
             mine, other = api.open(session=driver), api.open(session=sibling)
             first = api.post(mine["id"], choice_body(mine, key="key-mine"))
@@ -681,7 +678,7 @@ class TestAuthorityContinuation(unittest.TestCase):
 
         from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
 
-        driver, outcomes, routed = "main:local:dm:local-driver", {}, []
+        driver, outcomes, routed = "agent:main:local:dm:local-driver", {}, []
         for shape in ("cli_process", "repl_host", "gateway"):
             with self.subTest(shape=shape), owner_home() as home:
                 (home / "config.yaml").write_text(
@@ -768,7 +765,7 @@ class TestAuthorityCli(unittest.TestCase):
         self.assertEqual(rows[-1], ("decision_host_choice", "cli"))
 
     def test_authority_cli_decide_on_a_decided_probe_reports_the_standing_receipt_without_prompting(self):
-        host, driver = FakeHost(), "main:local:dm:local-1"
+        host, driver = FakeHost(), "agent:main:local:dm:local-1"
         with owner_home(host) as home:
             probe = dh.open_probe(owner_cli(), driver_session=driver)
             prefix = intent_of(dh.probe_view(probe["id"], "cli"))[:core.INTENT_PREFIX_CHARS]
@@ -814,7 +811,7 @@ class TestAuthorityCli(unittest.TestCase):
         self.assertEqual((code, again["state"]), (1, "open"))
         self.assertIn("Cancelled; nothing was recorded.", both, "an interrupt at the prompt submits nothing")
         with owner_home(FakeHost()):
-            probe = dh.open_probe(owner_cli(), driver_session="main:local:dm:local-1")
+            probe = dh.open_probe(owner_cli(), driver_session="agent:main:local:dm:local-1")
             prefix = intent_of(dh.probe_view(probe["id"], "cli"))[:core.INTENT_PREFIX_CHARS]
             with mock.patch.object(dh, "_wake", side_effect=KeyboardInterrupt):
                 code, both, _ = self._run("decide", probe_id=probe["id"], choice="confirm", typed=prefix)

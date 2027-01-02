@@ -14,7 +14,6 @@ from ..config.config import in_worker_context
 from ..ledger import Event, New
 from ..ledger.landings import PriorLand
 from ..config.config.settings import private_digest
-from ..foundation.private_text import for_record
 from ..ledger.events import recorded
 from ..ledger.questions import Conflict, NoteNeeded as NoteNeeded, Question, bound_terms, questions
 from .question_terms import get_question as _get, check_note_length as _check_note, same_review as _same_review, terms as _terms, text as _text
@@ -160,7 +159,7 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
     fields = prepare(args)
     automatic = kind in ("retry_limit", "promise_change", "plan", "design", "worker_question", "merge_only")
     if session is not None or not (automatic or publishing and args["surface"] == "cli"):
-        if not isinstance(session, str) or not valid_session(session) or for_record(session) != session:
+        if not isinstance(session, str) or not valid_session(session):
             raise ValueError("The asking session is missing or cannot receive an answer.")
     repo = args["slug"] if publishing or automatic else pause_owner.repo_slug(stream)
     if not repo:

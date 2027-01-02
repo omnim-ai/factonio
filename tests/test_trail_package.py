@@ -359,7 +359,7 @@ class TestPackageLayering(unittest.TestCase):
 
 
 class TestStandaloneNoSite(unittest.TestCase):
-    def test_trail_imports_and_writes_under_python_dash_S(self):
+    def test_trail_imports_but_refuses_unchecked_writes_under_python_dash_S(self):
         code = textwrap.dedent(
             """
             import importlib, json, sys, types
@@ -373,9 +373,14 @@ class TestStandaloneNoSite(unittest.TestCase):
             from _factonio_eval_standalone.trail import get_root_hermes_home_path, normalize_repo
             from _factonio_eval_standalone.ledger import store
             store.ledger_path = lambda: db
-            row = trail.log_decision("standalone")
+            try:
+                trail.log_decision("standalone")
+            except ValueError as exc:
+                refusal = str(exc)
+            else:
+                raise AssertionError("the standalone process has no filter")
             print(json.dumps({
-                "id": row["id"],
+                "refusal": refusal,
                 "rows": len(trail.query_decisions()),
                 "facade": trail.common.facade() is trail,
                 "repo": normalize_repo("Omnim-AI/Factonio"),
@@ -394,7 +399,8 @@ class TestStandaloneNoSite(unittest.TestCase):
             )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
-        self.assertEqual(out["rows"], 1)
+        self.assertIn("Hermes could not check for secrets", out["refusal"])
+        self.assertEqual(out["rows"], 0)
         self.assertTrue(out["facade"])
         self.assertEqual(out["repo"], ["Omnim-AI/Factonio", "omnim-ai-factonio"])
         self.assertTrue(out["root_home"])
