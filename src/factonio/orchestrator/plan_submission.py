@@ -103,7 +103,7 @@ def plan_notice(text: str) -> str:
     from .common import hidden_notice
 
     fields = json.loads(text)
-    shown = for_record(fields)
+    shown = for_record(fields, writing=True)  # without the filter nothing is recorded, and the worker is told why
     changes = [(f"outcome {i}", original, cut) for i, (original, cut) in
                enumerate(zip(fields["criteria"], shown["criteria"], strict=True), 1)]
     changes.extend((key.replace("_", " "), fields.get(key), shown.get(key)) for key in

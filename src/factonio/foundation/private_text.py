@@ -7,6 +7,7 @@ import unicodedata
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from itertools import islice
 from typing import Any
 from unicodedata import normalize
 from urllib.parse import unquote
@@ -56,19 +57,28 @@ def decoded(text: str) -> str:
 # Carry source ranges through decoding and folding: never return the matching spelling to the caller.
 _View = tuple[str, Sequence[tuple[int, int]]]
 _ESCAPE = re.compile(r"%[c-fC-F][\da-fA-F](?:%[89aAbB][\da-fA-F]){1,3}|%[\da-fA-F]{2}|\\/")
-_WRITTEN = re.compile(r"(?<!\\)\\++(?:(?:u001[bB]|x1[bB]|033|e)\[[\d;]*m|[nrt]|u[\da-fA-F]{4})")
+# A terminal code that a log or JSON spells out, or that has lost its escape character: `\x1b[31m`, `\033[0K`, `[31m`.
+_SPELLED_CODE = r"\\(?<!\\\\)\\*+(?:[uU]0*1[bB]|x1[bB]|0?33|e)\[[0-?]*[ -/]*[@-~]|\[(?:[\d;]*[mK]|\d[\d;]*[A-Za-z])"
+_CODE = re.compile(_SPELLED_CODE)
+_WRITTEN = re.compile(_SPELLED_CODE + r"|\\(?<!\\\\)\\*+(?:[abfnrtv]|x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|[0-7]{1,3})")
+_ODD = re.compile(r"[\\%\[]")
 
 
 def _spoken(written: str) -> str:
+    """The character that an escape stands for. Anything that is not printed is a gap between two words."""
     plain = written.lstrip("\\")
-    if plain in ("n", "r", "t"):
+    if "[" in plain or plain[0] in "abfnrtv":
         return "\t" if plain == "t" else "\n"
-    ch = "" if "[" in plain else chr(int(plain[1:], 16))
-    return ch if ch.isprintable() and ch else "\n"
+    code = int(plain[1:], 16) if plain[0] in "xuU" else int(plain, 8)
+    ch = chr(code) if code < 0x110000 else "\n"
+    return ch if ch.isprintable() else "\n"
 
 
 def _rewrite(view: _View, pattern: re.Pattern[str], read: Callable[[str], str] | None = None) -> _View:
     text, positions = view
+    if not positions:  # only the words are asked for
+        plain = pattern.sub((lambda m: read(m[0])) if read else "", text)
+        return view if plain == text else (plain, positions)
     out, at = [], 0
     indices: list[tuple[int, int]] = []
     for match in pattern.finditer(text):
@@ -86,17 +96,14 @@ def _rewrite(view: _View, pattern: re.Pattern[str], read: Callable[[str], str] |
     return "".join(out) + text[at:], indices
 
 
-def _fold(view: _View, ansi: bool) -> _View:
-    chars, indices = [], []
+def _fold(view: _View, ansi: bool, gap: str = "") -> _View:
     keep = ANSI_SYNTAX if ansi else frozenset()
-    for ch, pos in zip(*view, strict=True):
-        if part := normalize("NFKC", replacement(ch, keep) or ""):
-            chars.append(part)
-            indices.extend([pos] * len(part))
-    folded: _View = ("".join(chars), indices)
+    parts = {ch: normalize("NFKC", replacement(ch, keep) or "") for ch in set(view[0])}
+    changed = "".join(ch for ch, part in parts.items() if ch != part)
+    folded = _rewrite(view, re.compile(f"[{re.escape(changed)}]"), parts.__getitem__) if changed else view
     if ansi:
         for _ in range(5):
-            stripped = _rewrite(folded, ANSI_ESCAPE_RE)
+            stripped = _rewrite(folded, ANSI_ESCAPE_RE, lambda _: gap)
             if stripped is folded:
                 break
             folded = stripped
@@ -107,15 +114,19 @@ def _fold(view: _View, ansi: bool) -> _View:
 _BREAKS = dict.fromkeys(map(ord, "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"), "\n")
 
 
-def _views(text: str) -> Iterator[_View]:
+def _views(text: str, *, placed: bool = False) -> Iterator[_View]:
+    """The text as written and every other way to read it. ``placed`` also says where each character came from, at a price."""
     yield text, ()
-    written = _WRITTEN.search(text)
-    if text.isascii() and text.isprintable() and "%" not in text and r"\/" not in text and not written:
+    plain = text.isascii() and text.isprintable()
+    if plain and not _ODD.search(text):
         return
-    positions = [(i, i + 1) for i in range(len(text))]
+    written = _WRITTEN.search(text)
+    if plain and not written and "%" not in text and r"\/" not in text:
+        return
+    positions = [(i, i + 1) for i in range(len(text))] if placed else ()
     starts: list[_View] = [(t, positions) for t in dict.fromkeys((text, text.translate(_BREAKS)))]
     if written:
-        starts.append(_rewrite(starts[0], _WRITTEN, _spoken))
+        starts += _rewrite(starts[0], _WRITTEN, _spoken), _rewrite(starts[0], _CODE)
     seen = {text}
     for start in starts:
         for view in _readings(start):
@@ -125,14 +136,15 @@ def _views(text: str) -> Iterator[_View]:
 
 
 def _readings(start: _View) -> Iterator[_View]:
-    """A control can split a percent escape, or be encoded itself. Check both orders."""
-    for ansi in (None, False, True):
+    """A control can split a percent escape, or be encoded itself. Check both orders. A terminal code can stand inside a
+    word or between two: read it as nothing and as a gap."""
+    for ansi, gap in ((None, ""), (False, ""), (True, ""), (True, " ")):
         view, unusual = start, False
         for _ in range(6):
             if not (view[0].isascii() and view[0].isprintable()):
                 unusual = True
                 if ansi is not None:
-                    view = _fold(view, ansi)
+                    view = _fold(view, ansi, gap)
             yield view
             if (plain := _rewrite(view, _ESCAPE, decoded)) is view:
                 break
@@ -141,14 +153,16 @@ def _readings(start: _View) -> Iterator[_View]:
             break
 
 
+# Only an ASCII letter or digit makes one word with a name. Chinese and Japanese put no space before one.
+_APART = "(?<![A-Za-z0-9])"
 # `data/holdout/` is part of a data set, and "hold out/in" a pair of words.
-_SCENARIO = re.compile(r"(?<![^\W_])(?<!\bdata/)(?<!\bdataset/)(?<!\bdatasets/)(?<!\bsplits/)(?!hold out/(?:in|up|on|off|down)\b(?![./-]))" + HOLDOUT_PATH_RE.pattern
-                       + r"|(?:(?<![\w:/.~-])[~/]|(?<![\w/-])runs/)[^\s\"'`]{0,400}?/holdouts?(?:/|(?![\w./-]))", re.I)
+_SCENARIO = re.compile(_APART + r"(?<!\bdata/)(?<!\bdataset/)(?<!\bdatasets/)(?<!\bsplits/)(?!hold out/(?:in|up|on|off|down)\b(?![./-]))" + HOLDOUT_PATH_RE.pattern
+                       + r"|(?:(?<![A-Za-z0-9:/.~-])[~/]|(?<![A-Za-z0-9/-])runs/)[^\s\"'`]{0,400}?/holdouts?(?:/|(?![A-Za-z0-9_./-]))", re.I)
 
 
 def _scenario_names(names: Collection[str]) -> re.Pattern[str] | None:
     cases = {normalize("NFKC", t).casefold() for name in names for t, _ in _views(name) if t.strip()}
-    return re.compile(r"(?<![^\W_])(?:" + "|".join(map(re.escape, cases)) + r")(?![^\W_])") if cases else None
+    return re.compile(_APART + "(?:" + "|".join(map(re.escape, cases)) + ")(?![A-Za-z0-9])") if cases else None
 
 
 def _scenario(text: str, pattern: re.Pattern[str] | None) -> bool:
@@ -163,9 +177,9 @@ def names_a_scenario_path(text: str, names: Collection[str] = ()) -> bool:
 
 
 _ROOT = "(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc|usr|data|run|Library)"
-_START = rf"(?:/{_ROOT}/|~[/\\]|[A-Za-z]:[/\\](?!/)|(?i:file):/|(?<![\w\\])\\\\[\w.$-]+[/\\])"
-_ADDRESS = (r"(?P<address>(?i:(?<![\w+.-])(?:https?(?::|%3a|%253a)|(?<![/\\~])(?:(?:[\w-]+\.)+[\w-]+(?::\d+)?(?=/|%2f|%252f)|localhost:\d+/))"
-            r'''|(?<![\w./~-])(?:\\?/|%2f|%252f)|[?&#])[^\s"'`<>]++(?:(?<==)(?:"[^"\r\n]*"|'[^'\r\n]*'))?)''')
+_START = rf"(?:/{_ROOT}/|~[/\\]|[A-Za-z]:[/\\](?!/)|(?i:file):/|(?<![A-Za-z0-9\\])\\\\[\w.$-]+[/\\])"
+_ADDRESS = (r"(?P<address>(?i:(?<![A-Za-z0-9+.-])(?:https?(?::|%3a|%253a)|(?<![/\\~])(?:(?:[\w-]+\.)+[\w-]+(?::\d+)?(?=/|%2f|%252f)|localhost:\d+/))"
+            r'''|(?<![A-Za-z0-9./~-])(?:\\?/|%2f|%252f)|[?&#])[^\s"'`<>]++(?:(?<==)(?:"[^"\r\n]*"|'[^'\r\n]*'))?)''')
 _FOLDER = re.compile(r"/@fs/|/(?:home|Users)/(?!(?:\d+|[\da-f-]{36}|[:{][^/]*)/)[^/?#]+/|/Volumes/|/var/folders/|\b[A-Za-z]:[/\\]|(?i:\.hermes|hermes[_-]home|plugin-data)")
 _PARAM = re.compile(r'''([?#&])([^?#&=]*+=(?:"[^"]*"|'[^']*'|[^&#]*)|[^?#&]+)''')
 _PATH_END = r'''[^\s"'`<>()[\]{}]*+'''
@@ -176,11 +190,13 @@ _METHOD = re.compile(r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) $")
 class _Paths:
     def __init__(self, roots: Collection[str] | None) -> None:
         folders = [rf"{re.escape(f.rstrip('/'))}(?![\w.-])" for f in sorted(roots or ()) if f]
-        start = "|".join((_START, r"~[a-z_][\w-]*/", rf"/{_ROOT}\b", r"(?:\.\.[/\\])+" + _ROOT + r"[/\\]", *(folders if roots is not None else ["/"])))
+        rooted = "|".join((_START, r"~[a-z_][\w-]*/", r"(?:\.\.[/\\])+" + _ROOT + r"[/\\]", *folders))
+        bare = rf"/{_ROOT}\b" + ("|/" if roots is None else "")  # "front/data" is no path, in any language
+        start = f"{rooted}|{bare}"
         self.quoted = re.compile("|".join(rf"(?<={q})(?:{start})[^{q}\r\n]*" for q in "\"'`"))
         self.scanner = re.compile("|".join((
-            rf"(?P<path>(?:(?<![\w./~-])|(?<=\s-[a-zA-Z]))(?:{start}){_PATH_END}|(?<![a-zA-Z\d])(?i:file):/{_PATH_END})",
-            _ADDRESS, rf"(?<![\w+.-])[A-Za-z][\w+.-]*+://{_PATH_END}")))
+            rf"(?P<path>(?:(?<![A-Za-z0-9./~-])(?:{rooted})|(?:(?<![\w./~-])|(?<=\s-[a-zA-Z]))(?:{start})){_PATH_END}|(?<![a-zA-Z\d])(?i:file):/{_PATH_END})",
+            _ADDRESS, rf"(?<![A-Za-z0-9+.-])[A-Za-z][\w+.-]*+://{_PATH_END}")))
         self.folders = folders if roots is not None else [r"^/"]
 
     def address(self, raw: str, depth: int = 0) -> Iterator[tuple[int, int]]:
@@ -211,7 +227,8 @@ class _Paths:
 
     def hide(self, text: str) -> str:
         cuts = bytearray(len(text))
-        for view, positions in _views(text):
+        placed = any(next(self.spans(view), None) for view, _ in islice(_views(text), 1, None))
+        for view, positions in _views(text, placed=True) if placed else [(text, ())]:
             for a, b in self.spans(view):
                 if positions:
                     a, b = positions[a][0], positions[b - 1][1]
@@ -242,6 +259,14 @@ def one_read() -> Iterator[None]:
         _ANSWERS.reset(token)
 
 
+_UNCHECKED = "Hermes could not check for secrets. Nothing was recorded."
+
+
+def _instead(value: str, mark: str) -> str:
+    """Our own sentence says why nothing is shown. Nothing else of the text comes with it."""
+    return _UNCHECKED if _UNCHECKED in value else mark
+
+
 def _filter(text: str) -> str:
     answers = _ANSWERS.get()
     if answers is not None and (known := answers.get(text)) is not None:
@@ -255,19 +280,28 @@ def _filter(text: str) -> str:
             return shown
     except Exception:
         pass
-    raise ValueError("Hermes could not check for secrets. Nothing was recorded.")
+    raise ValueError(_UNCHECKED)
 
 
 def _command(items: list[Any]) -> bool:
     """A program with an option. A list of plain words, such as labels, is no command."""
     return len(items) > 1 and all(isinstance(word, str) for word in items) and not re.search(r"\s", items[0]) and any(
-        word.startswith("-") for word in items[1:])
+        word.startswith("-") for word in items)
 
 
 # Where an answer goes, not a text that somebody wrote. Hermes's filter takes every name of a chat for a secret, and then
-# nobody in Telegram or Slack could be asked. It stays on this machine: `for_outside` hides it.
-_SESSION_FIELDS = frozenset({"session", "session_id", "session_key", "driver_session"})
+# nobody in Telegram or Slack could be asked. In these fields it stays as it is on this machine, and `for_outside` hides the
+# field. In the middle of a sentence Hermes does not know such a name.
+_SESSION_FIELDS = frozenset({"session", "session_id", "session_key", "driver_session", "check_session"})
 _CHAT = re.compile(r"agent:[\w.-]{1,64}:[\w.-]{1,64}:[\w.:@+-]{1,200}")
+
+
+def _chat(name: str) -> bool:
+    """The name of a chat, without a token in it. In the middle of a sentence Hermes sees only such a token."""
+    try:
+        return bool(_CHAT.fullmatch(name)) and "«redacted" not in _filter(f"x {name}")
+    except ValueError:
+        return False
 
 
 class _Projection:
@@ -291,7 +325,7 @@ class _Projection:
         if self.unknown or _scenario(value, self.scenario):
             if self.writing:
                 _filter(value)
-            return WITHHELD_BARRIER
+            return _instead(value, WITHHELD_BARRIER)
         try:
             shown = _filter(value)
             if key is not None and shown not in (MARK, HIDDEN):
@@ -302,7 +336,7 @@ class _Projection:
         except ValueError:
             if self.writing:
                 raise
-            return HOLDOUT_REDACTED
+            return _instead(value, HOLDOUT_REDACTED)
         return self.paths.hide(shown) if self.paths else shown
 
     def words(self, words: list[str]) -> list[str]:
@@ -313,11 +347,14 @@ class _Projection:
             if self.writing:
                 raise
             return [HOLDOUT_REDACTED] * len(words)
+        left = shlex.split(shown) if shown.count("'") == command.count("'") else []
+        if len(left) == len(words):
+            return [self.text(word) if word == kept else HIDDEN for word, kept in zip(words, left, strict=True)]
         return [self.text(word) if shown == command or shlex.quote(word) in shown else HIDDEN for word in words]
 
     def walk(self, item: Any, key: str | None = None) -> Any:
         if isinstance(item, str):
-            if key in _SESSION_FIELDS and not self.paths and _CHAT.fullmatch(item) and not (self.unknown or _scenario(item, self.scenario)):
+            if key in _SESSION_FIELDS and not (self.paths or self.unknown or _scenario(item, self.scenario)) and _chat(item):
                 return item
             return self.text(item, key)
         if isinstance(item, list):

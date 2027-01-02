@@ -168,13 +168,39 @@ class TestOneRule(unittest.TestCase):
                      "agent:main:discord:channel:1187654321098765432", "agent:main:whatsapp:dm:351912345678@s.whatsapp.net", "agent:main:local:dm:local-1"):
             with self.subTest(chat=chat):
                 self.assertTrue(valid_session(chat))
-                row = {"session": chat, "driver_session": chat}
+                row = {"session": chat, "driver_session": chat, "check_session": chat}
                 for shown in (for_record(row), for_reader(row, NAMES)):
-                    self.assertEqual((shown["session"], shown["driver_session"]), (chat, chat))
+                    self.assertEqual((shown["session"], shown["driver_session"], shown["check_session"]), (chat, chat, chat))
                 self.assertNotIn(chat.rsplit(":", 1)[1], repr(for_outside(row, NAMES, ROOTS)))
         self.assertFalse(valid_session("API_TOKEN=Kx9fWq7mZtPv2"))
         self.assertFalse(valid_session("agent:main:telegram:dm:holdout/a.md"))
+        token = "ghp_" + "Kx9fWq7mZtPv2Lr5Yt87kML6wX04abcdEFGH"
+        self.assertNotIn(token, repr(for_record({"session": f"agent:main:x:{token}"})))
         self.assertEqual(for_reader({"session": "agent:main:telegram:dm:refund-twice.md"}, NAMES), {"session": WITHHELD_BARRIER})
+
+    def test_nothing_in_front_of_a_hidden_name_uncovers_it(self) -> None:
+        """Logs put codes in front of a name, spelled out or real, and Chinese or Japanese puts no space there."""
+        before = [f"FAIL{code}" for code in ("\\n", "\\x0a", "\\x09", "\\012", "\\b", "\\f", "\\v", "\\U0000000a", "\\x1b[31m", "\\x1b[0K", "\\u001b[2K", "\\033[1;31m",
+                                            "[31m", "[0K", "[K", "\x1b[31m", "\x1b[0K", "\x1b[2K\x1b[1G", "\x9b31m", "%1B%5B31m")]
+        for glue in (*before, "运行", "运行：", "テスト", "시험", "тест", "é", "_"):
+            with self.subTest(glue=ascii(glue)):
+                self.assertEqual(for_reader(f"{glue}refund-twice.md: 403", NAMES), WITHHELD_BARRIER)
+                self.assertEqual(for_record(f"{glue}holdout/a1-secret-case.md: 403"), WITHHELD_BARRIER)
+                self.assertNotIn("a1-secret", for_outside(f"{glue}holdout/a1-secret-case.md: 403", (), ()))
+                self.assertNotIn("ann", for_outside(f"{glue}/home/ann/app/a.ts: 403", (), ()))
+        for plain in ("prerefund-twice.md", "refund-twice.mdx", "C:\\build\\new\\test", "see [main] and [1K] rows", "regex \\bword\\b and \\1", "data/holdout/labels.csv", "运行 npm test"):
+            with self.subTest(plain=plain):
+                self.assertEqual(for_reader(plain, NAMES), plain)
+
+    def test_without_the_filter_the_reader_is_told_why(self) -> None:
+        for broken in (mock.Mock(redact_text=mock.Mock(side_effect=RuntimeError)), None):
+            with mock.patch.object(private_text, "plugin_host", lambda broken=broken: broken):
+                with self.assertRaises(ValueError) as refused:
+                    for_record("A note.", writing=True)
+                for names in (NAMES, None):
+                    for text in (str(refused.exception), f"Cannot record it. {refused.exception} See Kx9fWq7mZtPv2."):
+                        self.assertEqual(for_reader(text, names), "Hermes could not check for secrets. Nothing was recorded.")
+                self.assertNotIn("Kx9fWq7mZtPv2", for_reader("See Kx9fWq7mZtPv2.", NAMES))
 
     def test_a_tool_without_hermes_shows_nothing(self) -> None:
         """A program that runs Factonio's code alone binds the filter first. Without Hermes it withholds the text, and says so."""

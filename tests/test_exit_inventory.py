@@ -70,7 +70,7 @@ REQUIRED = {
 EXCEPTIONS = {('evals/barrier.py', '<module>', 'holdout|git'), ('evals/barrier_argv.py', 'scratch_path', '/tmp/'),
               ('harness/work_root.py', 'work_root_spellings', '/var//tmp//etc/'),  # which folder a command may use
               ('repos/issue_text.py', '<module>', r'\b(token|secret|password'),
-              ('foundation/private_text.py', '<module>', r'|(?:(?<![\w:/.~-])[~/]|(?<![\w/-])runs/')}
+              ('foundation/private_text.py', '<module>', r'|(?:(?<![A-Za-z0-9:/.~-])[~/]|(?<![A-Za-z0-9/-])runs/')}
 
 
 def suspect(value):
