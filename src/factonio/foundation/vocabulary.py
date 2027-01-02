@@ -661,9 +661,6 @@ def scrub_public(value: Any) -> Any:
         named = {HOLDOUT_REDACTED if k == RETIRED_FLAG else k: [HOLDOUT_REDACTED if x == RETIRED_FLAG else x for x in v] if isinstance(v, list) else v
                  for k, v in checks.items()}
         data = {**data, "mechanical_checks": named}
-    if isinstance(data, dict) and any(not isinstance(key, str) for key in data):
-        public = for_record({k: v for k, v in data.items() if isinstance(k, str)})
-        return {**public, **{k: scrub_public(v) for k, v in data.items() if not isinstance(k, str)}}
     return for_record(data)
 
 

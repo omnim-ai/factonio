@@ -156,7 +156,7 @@ class TestTheClosedList(LedgerCase):
         self.assertRaises(ValueError, ledger.append, "w", lambda _: [ledger.New(NOTE, "somebody", {"text": "t"})])
 
     def test_what_cannot_be_stored_faithfully_is_refused(self) -> None:
-        for data in ({"text": "t", "x": float("nan")}, {"text": "t", "x": object()}, {"text": "t", 1: "x"}, ["text"]):
+        for data in ({"text": "t", "x": float("nan")}, {"text": "t", "x": object()}, {"text": "t", 1: "x"}, {"text": "t", "x": [{1: "y"}]}, ["text"]):
             with self.subTest(data=str(data)[:40]):
                 self.assertRaises((ValueError, TypeError), ledger.append, "w", lambda _, d=data: [ledger.New(NOTE, "system", d)])
         for stream in ("", " w", "w\n", "a/b", "../x"):

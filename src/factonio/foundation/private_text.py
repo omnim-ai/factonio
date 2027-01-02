@@ -382,7 +382,7 @@ class _Projection:
         result: dict[str, Any] = {}
         slot = 0
         for name, child in item.items():
-            shown = self.text(name)
+            shown = self.text(name) if isinstance(name, str) else name
             if shown != name:
                 base = MARK if shown in (MARK, WITHHELD_BARRIER) else shown
                 while shown in (MARK, WITHHELD_BARRIER) or shown in item or shown in result:

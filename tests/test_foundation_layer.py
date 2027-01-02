@@ -102,6 +102,9 @@ class TestVocabulary(unittest.TestCase):
             scrub_public({"holdout_path": "x", "why": "read holdout/a", "n": float("inf"), "ok": ["plain"]}),
             {"holdout_path": "x", "why": WITHHELD_BARRIER, "n": None, "ok": ["plain"]},
         )
+        # A key that is not text stays at any depth, and what it holds is still filtered.
+        self.assertEqual(scrub_public({1: "read holdout/a", "a": [{2: {None: "read holdout/a", "b": "plain"}}]}),
+                         {1: WITHHELD_BARRIER, "a": [{2: {None: WITHHELD_BARRIER, "b": "plain"}}]})
 
     def test_outside_withholds_paths_but_keeps_following_words(self):
         from factonio.foundation.private_text import for_reader, for_outside
