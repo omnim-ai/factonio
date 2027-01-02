@@ -243,6 +243,22 @@ class TestDecision(unittest.TestCase):
                 self.assertFalse(core.released_event(wait, changed, grant))
                 self.assertFalse(core.promotion_allowed(wait, changed, grant, "ready"))
 
+            recovery = _event(39, "triage_escalation_recovered")
+            reset = dict(queued["task"], block_kind=None, block_recurrences=0)
+            recovered = dict(board, task=reset, events=[*events, recovery, specified])
+            pair = core.Grant("todo", 40, recovered=True)
+            self.assertTrue(core.released_event(wait, recovered, pair))
+            self.assertFalse(core.released_event(wait, recovered, grant))
+            self.assertFalse(core.released_event(wait, queued, pair))
+            self.assertTrue(core.promotion_allowed(wait, recovered, pair, "ready"))
+            for wrong_task in (dict(reset, block_kind="needs_input"), dict(reset, block_recurrences=count),
+                               dict(reset, worker_pid=7), dict(reset, status="triage")):
+                self.assertFalse(core.promotion_allowed(wait, dict(recovered, task=wrong_task), pair, "ready"))
+            for wrong_moves in ([recovery], [dict(recovery, run_id=7), specified], [dict(recovery, payload={}), specified],
+                                [recovery, dict(specified, id=41)], [recovery, dict(specified, run_id=7)],
+                                [recovery, dict(specified, payload={})], [recovery, dict(specified, kind="unblocked")]):
+                self.assertIsNone(core.first_release(wait, dict(recovered, events=[*events, *wrong_moves])))
+
     def test_landing_and_receipt_rules(self):
         old, claim, block, comment = self.board["events"]
         review = {**self.board, "events": [old, {**claim, "payload": {"run_id": 7, "source_status": "review"}},
@@ -453,7 +469,8 @@ class TestGuardedResume(unittest.TestCase):
         real, calls = shell._qualified_host, []
 
         def host() -> Any:
-            connect, unblock = real()
+            qualified = real()
+            connect, unblock = qualified.connect, qualified.unblock
 
             @contextlib.contextmanager
             def connecting(**kw: Any) -> Any:
@@ -464,16 +481,16 @@ class TestGuardedResume(unittest.TestCase):
                 if closed:
                     closed()
 
-            def calling(conn: Any, card: str) -> bool:
+            def calling(conn: Any, card: str, **kwargs: Any) -> bool:
                 if before:
                     before(conn)
                 calls.append(card)
-                answered = bool(unblock(conn, card))
+                answered = bool(unblock(conn, card, **kwargs))
                 if after:
                     after(conn)
                 return answered
 
-            return connecting, calling
+            return qualified._replace(connect=connecting, unblock=calling)
 
         with mock.patch.object(shell, "_qualified_host", host):
             yield calls

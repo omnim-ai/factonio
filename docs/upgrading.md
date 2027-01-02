@@ -13,7 +13,7 @@ Scope: moving an existing installation from the old Decision Trail (`trail.db`) 
   - An unfinished Card **stops** the switch until you finish it or put it away.
   - Anything else that the old history does not show as finished is **listed** with the reason, and stays behind once you confirm. Old records can miss something, so do not rely on that list alone.
 - **You approve every project's commands again.** Repositories and their policies stay.
-- **Update Hermes first.** Factonio now needs Hermes 1.1.0 or later, and [hides secrets differently](#secrets-are-now-hidden-by-hermes).
+- **Finish your open Cards, then update Hermes, then Factonio.** Factonio now needs Hermes 1.1.0 or later, and [hides secrets differently](#secrets-are-now-hidden-by-hermes). Hermes v1.1.3 [treats waiting Cards differently](#when-you-update-hermes-to-v113).
 - **You can go back until the first change lands.** After that, going back would lose the record of it.
 
 ## Before you update
@@ -78,6 +78,18 @@ hermes plugins install --force --enable --ref <new commit> https://github.com/om
 
 Hermes updates plugins by itself, but holds this update until you approve it, because it adds a tool. Factonio needs Hermes 1.1.0 or later, so update Hermes first. `hermes --version` shows which one you have.
 
+## When you update Hermes to v1.1.3
+
+Hermes v1.1.3 stops a Card that asked several times and lets only a person move it on. It does not recognize such a Card if an older Hermes already continued it. The Card then goes back to `triage`, and the Inbox shows it without a button.
+
+Finish the Cards that are waiting or running before you update Hermes. If one is stuck afterwards, continue it by hand:
+
+```bash
+hermes kanban unblock <Card>
+```
+
+Hermes v1.1.3 also starts only one Card at a time in the same folder. Define, Build and Verify Cards have folders of their own and still run side by side. Design Cards work in the folder of the Repository, so they now run one after another, also when they belong to different Workstreams.
+
 ## Secrets are now hidden by Hermes
 
 Factonio no longer looks for secrets itself. It uses Hermes's filter, which leaves ordinary sentences alone more often but recognizes fewer secrets than Factonio did before. **A password it misses is saved and shown as typed, and can reach a public pull request.** It misses passwords
@@ -88,4 +100,3 @@ Factonio no longer looks for secrets itself. It uses Hermes's filter, which leav
 - that are short or ordinary words.
 
 So do not write real credentials into requests, notes or reports. The [threat model](THREAT_MODEL.md#trust-boundaries) has the full list.
-
