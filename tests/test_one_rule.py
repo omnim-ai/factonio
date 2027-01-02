@@ -210,6 +210,14 @@ class TestOneRule(unittest.TestCase):
             self.assertTrue(references_scenario(text, NAMES))
             self.assertFalse(references_scenario("Nothing hidden is named.", NAMES))
 
+    def test_a_page_named_like_a_root_folder_stays_readable(self) -> None:
+        for plain in ("Add the /home page", "Fix /data, /run and `/tmp`", 'href="/home"', "/home?tab=1"):
+            with self.subTest(plain=plain):
+                self.assertEqual(for_outside(plain, NAMES, ()), plain)
+        for private in ("/home/ann/x.log", "/data/app", "/var/log/app.log", "../home/ann"):
+            with self.subTest(private=private):
+                self.assertNotIn(private, for_outside(f"see {private}", NAMES, ()))
+
     def test_a_long_text_without_spaces_takes_seconds(self) -> None:
         start = time.process_time()
         self.assertEqual(for_outside("测试" * 50_000, NAMES, ()), "测试" * 50_000)

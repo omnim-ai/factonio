@@ -201,8 +201,8 @@ class _Paths:
     def __init__(self, roots: Collection[str] | None) -> None:
         folders = [rf"{re.escape(f.rstrip('/'))}(?![\w.-])" for f in sorted(roots or ()) if f]
         rooted = "|".join((_START, r"~[a-z_][\w-]*/", r"(?:\.\.[/\\])+" + _ROOT + r"[/\\]", *folders))
-        bare = rf"/{_ROOT}\b" + ("|/" if roots is None else "")  # "front/data" is no path, in any language
-        start = f"{rooted}|{bare}"
+        # "/home" alone is as often a page of an app as a folder, and it gives nothing away. "front/data" is no path, in any language.
+        start = rooted if roots is not None else f"{rooted}|/"
         self.quoted = re.compile("|".join(rf"(?<={q})(?:{start})[^{q}\r\n]*" for q in "\"'`"))
         self.scanner = re.compile("|".join((
             rf"(?P<path>(?:(?<![A-Za-z0-9./~-])(?:{rooted})|(?:(?<![\w./~-])|(?<=\s-[a-zA-Z]))(?:{start})){_PATH_END}|(?<![a-zA-Z\d])(?i:file):/{_PATH_END})",
