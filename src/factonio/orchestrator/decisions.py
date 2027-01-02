@@ -16,7 +16,7 @@ from ..ledger.landings import PriorLand
 from ..config.config.settings import private_digest
 from ..ledger.events import recorded
 from ..ledger.questions import Conflict, NoteNeeded as NoteNeeded, Question, bound_terms, questions
-from .question_terms import get_question as _get, check_note_length as _check_note, same_review as _same_review, terms as _terms, text as _text
+from .question_terms import get_question as _get, check_note_length as _check_note, same_facts, terms as _terms, text as _text
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
 from . import actions, limit_terms, pause_owner, promise_terms, refreshed_repair
@@ -112,9 +112,8 @@ def _repair_duplicate(q: Question, facts: dict[str, Any], previous: list[Questio
     if q.asked.data["kind"] in ("plan", "design"):
         if old["slug"] != facts["slug"]:
             return []
-        facts = old if _same_review(q.asked.data["kind"], old, facts) else facts
-        same_handoff = old == facts and q.asked.data["kind"] == "design"
-    if (not q.end and old == facts) or (q.end and q.end.type == "decision.made" and same_handoff):
+        same_handoff = same_facts(q.asked.data["kind"], old, facts) and q.asked.data["kind"] == "design"
+    if (not q.end and same_facts(q.asked.data["kind"], old, facts)) or (q.end and q.end.type == "decision.made" and same_handoff):
         previous.append(q)
     elif not q.end and (old["card_id"] == facts["card_id"] or q.asked.data["kind"] in ("plan", "design")):
         return _withdraw(q, "The terms changed.")
@@ -251,7 +250,7 @@ def _check_delivery(q: Question) -> dict[str, Any]:
     kind = q.asked.data["kind"]
     field = delivery_field[kind]
     d = q.asked.data[field]
-    if recorded(_KINDS[kind][0](d)) != q.terms() or d["workstream"] != q.asked.stream:
+    if terms_digest(bound_terms(q.asked.data)) != q.asked.data["digest"] or d["workstream"] != q.asked.stream:
         raise Conflict(f"The {field} no longer matches the question.")
     try:
         (Landing if kind == "land" else Publication).recheck(d)
@@ -286,13 +285,13 @@ def _check_repair(q: Question, *, local: bool) -> dict[str, Any]:
         reason = "The Change, its base or its earlier Builds changed."
     elif data["kind"] == "worker_question":
         facts = worker_facts(q.asked.stream, data["facts"]["card_id"], data["facts"]["board_mark"])
-        live = _review_data(dict(data, repo=facts["slug"]), facts) if facts else None
+        live = (data if same_facts(data["kind"], data["facts"], facts) else _review_data(dict(data, repo=facts["slug"]), facts)) if facts else None
         reason = "The Card no longer waits for this answer."
     elif data["kind"] in ("plan", "design"):
         from . import review_facts
         old = data["facts"]
         facts = review_facts(q.asked.stream, data["kind"], old["repository"], old["unit"])
-        if (facts and _same_review(data["kind"], old, facts)
+        if (facts and same_facts(data["kind"], old, facts)
                 and q.terms() == dict(_KINDS[data["kind"]][0](old), why=data["why"])):
             return {"kind": data["kind"]}
         live = _review_data(data, facts) if facts and facts["card_id"] == old["card_id"] else None

@@ -209,23 +209,39 @@ def before_request(repo: Mapping[str, Any], stream: str, key: str) -> Plan:
     return observe_plan(repo, stream, events[:active.n - 1])
 
 
+class DraftChanged(ValueError):
+    """The saved copy hides a part of the plan, and the draft promises something else than what was handed over."""
+
+
+def _keeps_promise(draft: str, plan: Plan) -> bool:
+    from ..verification.definition import decode_definition
+    from ..verification.retry_assessment import promise_digest
+
+    try:
+        return promise_digest(decode_definition(draft.encode())) == plan.promise_digest
+    except ValueError:
+        return False
+
+
 def restore_draft(plan: Plan) -> None:
     """A revision starts from the checked bytes, even if somebody has edited the output paths."""
     from ..config.config import run_data_dir
     from ..foundation.run_files import read_public_document, replace_public_documents
 
     def original(text: str) -> bool:
-        data = text.encode()
-        return hashlib.sha256(seal(data, private_digest(data), name="definition.json")).hexdigest() == plan.definition_digest
+        # The saved bytes end with the mark of the original. Filtering either text again would compare two filters.
+        return hashlib.sha256(stamp(plan.definition_text.encode(), private_digest(text.encode()))).hexdigest() == plan.definition_digest
 
     directory = run_data_dir(plan.target.workstream)
     if plan.definition_text and original(plan.definition_text):
-        replace_public_documents(directory, {"definition.json": document_copy(plan.definition_text, "definition.json")}, lambda: True)
+        replace_public_documents(directory, {"definition.json": plan.definition_text}, lambda: True)
         return
-    # A masked version cannot restore the draft. Only the exact original can stay in place.
+    # A masked version cannot restore the draft. The worker's own file stays in place while it keeps the promise: an editor
+    # may have added a line break. The revision is handed over and checked again in any case.
     draft, _ = read_public_document(directory, "definition.json")
-    if not draft or not original(draft):
-        raise ValueError("Restore the original definition.json before starting the revision.")
+    if not draft or not (original(draft) or _keeps_promise(draft, plan)):
+        raise DraftChanged("definition.json no longer holds the promise of this plan, and the saved copy hides a part of it. "
+                           "The work can start once the original definition.json is back.")
 
 
 def amendment_source(repo: Mapping[str, Any], stream: str, key: str | None, board: str | None) -> Plan:

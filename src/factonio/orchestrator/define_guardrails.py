@@ -236,9 +236,10 @@ def read_handoff_state(card: DefineCard) -> HandoffState:
         text, definition = read_definition(card.primary_path.parent)
     except DefinitionRefused as exc:
         return HandoffState(problem=str(exc), scenario_entries=entries)
-    if _unreadable_change(card, definition):
-        return HandoffState(problem="promise_changed: " + PRIVATE_PROMISE, scenario_entries=entries)
+    # The approval names the promise by its digest. What a later filter would hide in it takes nothing back.
     approved = promise_change_allowed(card.card_id, card.workstream, card.unit, card.amendment, definition)
+    if not approved and _unreadable_change(card, definition):
+        return HandoffState(problem="promise_changed: " + PRIVATE_PROMISE, scenario_entries=entries)
     return HandoffState(text, definition, scenario_entries=entries, promise_approved=approved)
 
 

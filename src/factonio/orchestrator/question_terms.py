@@ -27,11 +27,18 @@ def text(value: Any, field: str) -> str:
     return str(value.strip())
 
 
-def same_review(kind: str, old: dict[str, Any], live: dict[str, Any]) -> bool:
-    # The immutable version and documents pin the excerpt. The file set pins every name and byte.
-    # These two display fields alone can change when a later version withholds different words.
-    display = "names" if kind == "design" else "excerpt"
-    return old == {**live, display: old[display]} if display in old and display in live else old == live
+# A question is about records, commits and digests. These fields only show them: the version pins the excerpt, the file
+# set every name, the request or report its words, and the two digests a promise. A later filter can hide other words.
+_DISPLAY = {"plan": ("excerpt",), "design": ("names",), "worker_question": ("headline", "why", "options", "recommendation"),
+            "retry_limit": ("why", "recommendation"), "promise_change": ("before", "promise")}
+
+
+def same_facts(kind: str, old: dict[str, Any], live: dict[str, Any]) -> bool:
+    """Whether both name the same originals. The text shown to the owner never decides it."""
+    dropped = {k for k in _DISPLAY.get(kind, ()) if k in old and k in live}
+    if kind == "retry_limit" and "evidence" not in old:
+        dropped |= {"context", "evidence"}  # the older digest covered shown text, and `review` pins the round that was decided on
+    return {k: v for k, v in old.items() if k not in dropped} == {k: v for k, v in live.items() if k not in dropped}
 
 
 def terms(args: dict[str, Any]) -> dict[str, Any]:

@@ -276,6 +276,8 @@ def receipt(stream: str, decision: str, replayed: bool) -> dict[str, Any]:
         said = end.data["result"]["error"]
     elif state == "pending":
         said = f"Delivery to {phase} is pending." if phase else "What it starts is still pending. Factonio tries again by itself."
+        waits = [e.data["progress"] for e in events if e.cause == request.id and e.type == "observation.recorded" and e.data["kind"] == "waiting"]
+        said += f" {waits[-1]['error']}" if waits and waits[-1].get("error") else ""
     elif state == "refused":
         said = "It could not be carried out."
     else:

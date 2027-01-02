@@ -257,6 +257,12 @@ def _read(stream: str, *, local: bool, retired: dict[tuple[str, str], str] | Non
         raise StateUnknown(_UNKNOWN, stream) from exc
 
 
+def _pins(f: Row) -> Row:
+    """Without the words shown to the owner: the round, its reports and each reviewer's id and brief name the originals."""
+    return {**{k: v for k, v in f.items() if k not in ("findings", "failing", "review_reason")},
+            "reruns": {rid: attempt["attempt"] for rid, attempt in f["reruns"].items()}}
+
+
 def _same(old: Row, new: Row) -> bool:
     # The round selector proves the publication link. Only specialist terms also pin the target itself.
     if old.get("deciding_reports") != new.get("deciding_reports"):
@@ -264,7 +270,7 @@ def _same(old: Row, new: Row) -> bool:
     if old["after"] == "accept_review" and old["review"] == new["review"]:
         # A take-back stays available while this exact acceptance still clears the gate.
         return True
-    return old == dict(new, after=old["after"], change_id=old["change_id"], before_publication=old["before_publication"])
+    return _pins(old) == _pins(dict(new, after=old["after"], change_id=old["change_id"], before_publication=old["before_publication"]))
 
 
 def _withdraw(q: Question, successor: str | None = None) -> New:
@@ -295,7 +301,7 @@ def authorize(q: Question, choice: dict[str, str], events: list[Event]) -> Row:
     stream, data = q.asked.stream, q.asked.data
     require_active_board(stream, events)
     f = data["facts"]
-    if ledger.events.recorded(terms(f)) != q.terms() or not any(_same(f, live) for live in _read(stream, local=False)):
+    if not any(_same(f, live) for live in _read(stream, local=False)):
         ledger.append(stream, lambda current: [_withdraw(q)] if events == current else [])
         raise Conflict(_MOVED)
     if choice["id"].startswith("retry_"):
