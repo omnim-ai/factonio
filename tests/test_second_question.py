@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import tempfile
+import unittest
 from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
+from pathlib import Path
 from threading import Barrier
 from typing import Any
 from unittest import mock
@@ -17,6 +21,9 @@ from factonio.foundation.vocabulary import StateUnknown
 from factonio.orchestrator import guarded_resume as guard
 from factonio.orchestrator.actions import receipt
 from factonio.projections import worker_wait
+
+
+LOOP_HOLD = find_spec("hermes_cli.kanban_triage") is not None
 
 
 class TestAQuestionFromBefore(AskedCase):
@@ -63,9 +70,9 @@ class TestSecondQuestion(AskedCase):
         self.assertEqual(code, 200)
         return dict(item)
 
-    def ask_again(self, text: str = "Which file?") -> tuple[dict[str, Any], dict[str, Any]]:
+    def ask_again(self, text: str = "Which file?", status: str = "triage") -> tuple[dict[str, Any], dict[str, Any]]:
         self.w.question(self.card, text)
-        self.assertEqual(self.w.card(self.card).status, "triage")
+        self.assertEqual(self.w.card(self.card).status, status)
         item = self.inbox()
         self.assertEqual([a["pins"]["option"] for a in item["actions"] if a["enabled"]], ["a", "b"])
         key = item["actions"][0]["pins"]["question"]
@@ -80,8 +87,17 @@ class TestSecondQuestion(AskedCase):
         card = self.w.card(self.card)
         self.assertEqual((card.title, card.body, card.assignee), (self.original.title, self.original.body, self.original.assignee))
         events = _host(lambda kb, db: list(map(tuple, db.execute(
-            "SELECT kind,payload FROM task_events WHERE task_id=? AND kind IN ('unblocked','specified') ORDER BY id", (self.card,)))))
-        self.assertEqual(events, [("unblocked", None)] + [("specified", None)] * count)
+            "SELECT kind,payload FROM task_events WHERE task_id=? AND kind IN "
+            "('unblocked','specified','triage_escalation_recovered') ORDER BY id", (self.card,)))))
+        expected = ["unblocked"]
+        for number in range(1, count + 1):
+            if not LOOP_HOLD:
+                expected.append("specified")
+            elif number % 2:
+                expected.extend(["triage_escalation_recovered", "specified"])
+            else:
+                expected.append("unblocked")
+        self.assertEqual(events, [(kind, None) for kind in expected])
         self.assertEqual(self.w.said(self.card).count("Owner's answer:"), count + 1)
         answers = [e for e in ledger.read(self.job.id) if e.type == "decision.made" and e.data["kind"] == "worker_question"]
         self.assertEqual(len(answers), count + 1)
@@ -90,12 +106,14 @@ class TestSecondQuestion(AskedCase):
     def test_second_and_third_in_inbox_chat_and_terminal(self) -> None:
         old = self.first
         for number, surface in enumerate(("inbox", "chat", "terminal"), 1):
-            inbox, chat = self.ask_again(f"Which file for {surface}?")
+            # Explicit recovery clears the counter on 1.1.3, so question three is a fresh block.
+            status = "blocked" if LOOP_HOLD and number == 2 else "triage"
+            inbox, chat = self.ask_again(f"Which file for {surface}?", status)
             key = inbox["pins"]["question"]
             self.assertNotEqual(key, old["pins"]["question"])
             self.assertEqual(self.chat(old["pins"]["question"])["actions"], [])
             self.assertEqual(self.w.press(old)[0], 200)
-            self.assertEqual(self.w.card(self.card).status, "triage")
+            self.assertEqual(self.w.card(self.card).status, status)
             if surface == "terminal":
                 self.assertEqual(self.w.owner_types("decide", key, "--option", "b")["exit"], 0)
             else:
@@ -252,11 +270,12 @@ class TestSecondQuestion(AskedCase):
     def test_guard_vetoes_text_edits_in_the_release_transaction(self) -> None:
         inbox, _ = self.ask_again()
 
-        def edit(db: Any, card: str, *, triage: bool) -> bool:
-            from hermes_cli import kanban_db
-            return bool(kanban_db.specify_triage_task(db, card, title="Wrong title", body="Wrong body", assignee="other"))
+        host = guard._qualified_host()
 
-        with mock.patch.object(guard, "resume_amendment", edit):
+        def edit(db: Any, card: str, **kwargs: Any) -> bool:
+            return host.specify(db, card, title="Wrong title", body="Wrong body", assignee="other", **kwargs)
+
+        with mock.patch.object(guard, "_qualified_host", return_value=host._replace(specify=edit)):
             self.assertEqual(self.w.press(inbox)[1]["delivery"], "pending")
         self.assertEqual(self.w.card(self.card).status, "triage")
         self.w.tick()
@@ -265,21 +284,137 @@ class TestSecondQuestion(AskedCase):
 
     def test_guard_rechecks_the_stop_after_preflight(self) -> None:
         inbox, _ = self.ask_again()
-        specify = guard.resume_amendment
+        host = guard._qualified_host()
 
-        def race(db: Any, card: str, *, triage: bool) -> bool:
+        def race(db: Any, card: str, **kwargs: Any) -> bool:
             _host(lambda kb, other: other.execute("UPDATE tasks SET worker_pid=7 WHERE id=?", (card,)))
-            return specify(db, card, triage=triage)
+            return host.specify(db, card, **kwargs)
 
-        with mock.patch.object(guard, "resume_amendment", race):
+        with mock.patch.object(guard, "_qualified_host", return_value=host._replace(specify=race)):
             self.assertEqual(self.w.press(inbox)[1]["delivery"], "refused")
         self.w.tick()
         self.assertEqual(self.w.card(self.card).status, "triage")
         self.assertEqual(self.inbox()["actions"], [])
 
+    def released_as_1_1_3_does(self, first: str = "status='todo'", reset: str = "block_kind=NULL, block_recurrences=0", *, known: bool = True) -> Any:
+        """Hermes v1.1.3's own steps with a Card that it parked, on whatever Hermes runs here: CI has an older one."""
+        def specify(db: Any, card: str, **_: Any) -> bool:
+            from hermes_cli import kanban_db as kb
+            with kb.write_txn(db):
+                db.execute(f"UPDATE tasks SET {first} WHERE id=? AND status='triage'", (card,))
+                db.execute(f"UPDATE tasks SET {reset} WHERE id=?", (card,))
+                kb._append_event(db, card, "triage_escalation_recovered", None)
+                kb._append_event(db, card, "specified", None)
+            kb.recompute_ready(db)
+            return True
+
+        host = guard._qualified_host()
+        return mock.patch.object(guard, "_qualified_host", return_value=host._replace(specify=specify, loop_park=known))
+
+    def test_the_counter_that_a_newer_hermes_resets_first(self) -> None:
+        inbox, _ = self.ask_again()
+        with self.released_as_1_1_3_does():
+            self.assertEqual(self.w.press(inbox)[0], 201)
+        self.assertEqual(self.w.card(self.card).status, "ready")
+        self.w.tick()
+        self.assertEqual(self.w.press(inbox)[1]["delivery"], "done")
+        events = _host(lambda kb, db: [r[0] for r in db.execute("SELECT kind FROM task_events WHERE task_id=? AND kind IN "
+                                                                "('specified','triage_escalation_recovered')", (self.card,))])
+        self.assertEqual((events, self.w.said(self.card).count("Owner's answer:")), (["triage_escalation_recovered", "specified"], 2))
+
+    def test_any_other_change_to_the_counter_is_refused(self) -> None:
+        inbox, _ = self.ask_again()
+        for change in ({"reset": "block_kind=NULL, block_recurrences=1"}, {"reset": "block_kind='capability', block_recurrences=0"},
+                       {"reset": "status='ready', block_kind=NULL, block_recurrences=0"}, {"reset": "title='Other', block_kind=NULL, block_recurrences=0"},
+                       {"first": "status='todo', block_recurrences=0"}, {"first": "status='ready'"}, {"known": False}):
+            with self.subTest(change), self.released_as_1_1_3_does(**change):
+                self.w.press(inbox)
+                self.assertEqual(self.w.card(self.card).status, "triage")
+        self.w.tick()
+        self.assertEqual(self.w.card(self.card).status, "ready")
+        self.check_releases(1)
+
+    @unittest.skipUnless(LOOP_HOLD, "Hermes before 1.1.3 has no restore_loop_triage")
+    def test_hermes_restores_the_same_stop_after_the_answer(self) -> None:
+        inbox, _ = self.ask_again()
+        host = guard._qualified_host()
+        restored = []
+
+        def race(db: Any, card: str, **kwargs: Any) -> bool:
+            # A pre-fix automatic writer leaked the held Card into todo. Hermes restores it without an event.
+            _host(lambda kb, other: other.execute("UPDATE tasks SET status='todo' WHERE id=?", (card,)))
+            _host(lambda kb, other: kb.recompute_ready(other))
+            restored.append(self.w.card(card).status)
+            return host.specify(db, card, **kwargs)
+
+        resume = guard.resume_saved_wait
+        outcomes = []
+
+        def observe(wait: Any) -> guard.ResumeOutcome:
+            outcome = resume(wait)
+            outcomes.append(outcome)
+            return outcome
+
+        with mock.patch.object(guard, "_qualified_host", return_value=host._replace(specify=race)), \
+                mock.patch.object(guard, "resume_saved_wait", observe):
+            code, _ = self.w.press(inbox)
+        self.assertEqual((code, restored, self.w.card(self.card).status), (201, ["triage"], "ready"))
+        event = _host(lambda kb, db: db.execute("SELECT id FROM task_events WHERE task_id=? AND kind='specified'", (self.card,)).fetchone())
+        self.assertEqual(outcomes, [guard.ResumeOutcome("released", "released", "todo", event[0])])
+        self.w.tick()
+        self.w.tick()
+        self.assertEqual(self.w.press(inbox)[1]["delivery"], "done")
+        self.check_releases(1)
+
+    @unittest.skipUnless(LOOP_HOLD, "Hermes before 1.1.3 has no restore_loop_triage")
+    def test_guard_does_not_restore_another_parked_card(self) -> None:
+        inbox, _ = self.ask_again()
+        other = self.w.start(title="Unrelated work").ready("build").id
+        for turn in range(2):
+            self.w.claim(other)
+            self.assertTrue(_host(lambda kb, db: kb.block_task(db, other, reason="Missing tool", kind="capability")))
+            if not turn:
+                self.assertTrue(_host(lambda kb, db: kb.unblock_task(db, other)))
+        self.assertEqual(self.w.card(other).status, "triage")
+        _host(lambda kb, db: db.execute("UPDATE tasks SET status='todo' WHERE id=?", (other,)))
+        # Hermes tries to restore the other hold during recompute. Only that second transaction rolls back.
+        self.assertEqual(self.w.press(inbox)[1]["delivery"], "pending")
+        self.assertEqual((self.w.card(self.card).status, self.w.card(other).status), ("todo", "todo"))
+        self.check_releases(1)
+        _host(lambda kb, db: kb.recompute_ready(db))
+        self.w.tick()
+        self.assertEqual((self.w.card(self.card).status, self.w.card(other).status), ("ready", "triage"))
+        self.check_releases(1)
+
+    @unittest.skipUnless(LOOP_HOLD, "Hermes before 1.1.3 has no separate triage modules")
+    def test_changed_triage_source_keeps_the_answer_and_explains_the_wait(self) -> None:
+        from hermes_cli.kanban_triage import hold, promote
+
+        inbox, _ = self.ask_again()
+        self.assertTrue(guard.host_supported())
+        for module in (promote, hold):
+            with self.subTest(module.__name__), tempfile.TemporaryDirectory() as tmp:
+                copy = Path(tmp) / "changed.py"
+                copy.write_bytes(Path(module.__file__).read_bytes() + b"\n# changed\n")
+                with mock.patch.object(module, "__file__", str(copy)), mock.patch.object(module.__spec__, "origin", str(copy)):
+                    self.assertFalse(guard.host_supported())
+                    with self.assertRaisesRegex(guard.Refused, "host_unsupported"):
+                        guard._qualified_host()
+                    self.assertIn(guard.WAIT_FOR_HOST, self.w.press(inbox)[1]["message"])
+                    self.w.tick()
+                    self.assertEqual((self.w.card(self.card).status, self.w.said(self.card).count("Owner's answer:")), ("triage", 1))
+        self.w.tick()
+        self.assertEqual(self.w.card(self.card).status, "ready")
+        self.check_releases(1)
+
     def test_another_triage_reason_never_uses_an_old_question(self) -> None:
         inbox, _ = self.ask_again()
-        self.assertTrue(_host(lambda kb, db: kb.specify_triage_task(db, self.card)))
+        # A different person explicitly specifies this Card in Hermes, outside Factonio.
+        if LOOP_HOLD:
+            from hermes_cli.kanban_triage.promote import specify_triage_task
+            self.assertTrue(_host(lambda kb, db: specify_triage_task(db, self.card, allow_loop_parked=True)))
+        else:
+            self.assertTrue(_host(lambda kb, db: kb.specify_triage_task(db, self.card)))
         for _ in range(2):
             self.w.claim(self.card)
             self.assertTrue(_host(lambda kb, db: kb.block_task(db, self.card, reason="Which file?", kind="capability")))

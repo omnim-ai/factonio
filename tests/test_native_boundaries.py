@@ -101,7 +101,7 @@ REVIEWED = {
         "914a5b94cee03da1": "lazy_exports: imports relative to its caller's package; `_is_facade_table` checks every caller"},
     "src/factonio/orchestrator/guarded_resume.py": {
         "b880ef88f8bfc640": "_runs_source: compares the code of each function and returns a bool",
-        "8dae7e5da7eecd9d": "_qualified_host: fingerprints each module; returns two functions it imports by name"},
+        "b3c7a1b3f949363b": "_qualified_host: fingerprints each module; returns connect, unblock and the pinned specify function"},
 }
 # What looks a module up by name; `lazy_exports` is Factonio's own.
 LOOKUPS = frozenset({"import_module", "__import__", "lazy_exports"})

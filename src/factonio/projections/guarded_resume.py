@@ -82,6 +82,7 @@ class Grant:
 
     landing: str
     event_id: int
+    recovered: bool = False
 
 
 def terms_digest(request: iv.Request) -> str:
@@ -207,8 +208,13 @@ def first_release(wait: WorkerWait, board: Row) -> Grant | None:
         return None
     source, first = block["source_status"], moves[0]
     if "limit" in block:
-        if first["kind"] == "specified" and first["payload"] is None:
-            return Grant("todo", first["id"])
+        recovered = first["kind"] == "triage_escalation_recovered"
+        if recovered:
+            if first["payload"] is not None or len(moves) < 2 or moves[1]["id"] != first["id"] + 1:
+                return None
+            first = moves[1]
+        if first["kind"] == "specified" and first["payload"] is None and first["run_id"] is None:
+            return Grant("todo", first["id"], recovered)
     elif first["kind"] == "unblocked":
         for landing in (source, "todo"):
             payload = None if landing == source == "ready" else {"status": landing, "resume_status": source}
@@ -228,8 +234,14 @@ def promotion_allowed(wait: SavedWait, board: Row, grant: Grant, landing: Any) -
             or task["status"] != "todo" or not released_event(wait, board, grant)):
         return False
     # Recheck the whole wait except for the one transition we just proved.
-    prior = dict(board, task=dict(task, status="triage"),
-                 events=[e for e in board["events"] if e["id"] != grant.event_id])
+    before = dict(task, status="triage")
+    release_ids = {grant.event_id}
+    if grant.recovered:
+        if (task["block_kind"], task["block_recurrences"]) != (None, 0):
+            return False
+        before.update(block_kind="needs_input", block_recurrences=wait.recurrences)
+        release_ids.add(grant.event_id - 1)
+    prior = dict(board, task=before, events=[e for e in board["events"] if e["id"] not in release_ids])
     return board_refusal(wait, prior) is None
 
 
