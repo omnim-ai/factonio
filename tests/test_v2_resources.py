@@ -130,7 +130,7 @@ class TestBoard(_Resources):
             "duplicate": lambda: self.policy().write_text('{"browser":1,"browser":2}'),
             "writable by others": lambda: self.policy(browser=2).chmod(0o622),
             "directory": lambda: (self.data / "resources.json").mkdir(),
-            "name the API redacts": lambda: self.policy(browser=2, holdout_pool=1),
+            "scenario path": lambda: self.policy(browser=2, **{"holdout/pool": 1}),
         }
         for label, make in faults.items():
             path = self.data / "resources.json"

@@ -207,27 +207,15 @@ def protected_branches(root: Path, entry_or_checkout: Any, *extra: Optional[str]
     return frozenset(names)
 
 
-def _home_bases() -> list[tuple[Path, str]]:
-    bases: list[tuple[Path, str]] = []
-    for resolve, label in ((get_root_hermes_home_path, "<hermes-home>"), (Path.home, "~")):
-        try:
-            bases.append((resolve(), label))
-        except Exception:  # unresolvable home: nothing to fold
-            pass
-    return bases
-
-
 def scrub(scope: Optional[Scope], text: Any) -> str:
-    """``text`` with the checkout, workspace roots, Hermes home and user home folded into path-free labels (most
-    specific first), bounded to 200 chars."""
-    out = str(text)
-    bases = [(scope.root / ".worktrees", ".worktrees"), *((w, "kanban-workspaces") for w in scope.workspaces),
-             (scope.root, "<checkout>")] if scope is not None else []
-    forms = {(form, label) for base, label in (*bases, *_home_bases())
-             for form in (str(base), os.path.realpath(base)) if form != os.sep}
-    for form, label in sorted(forms, key=lambda f: len(f[0]), reverse=True):
-        out = out.replace(form, label)
-    return _bounded(out)
+    """A bounded housekeeping diagnostic, also returned to callers outside the checkout."""
+    from ..foundation.private_text import for_outside
+    from ..summaries.outside import current_names, installation_roots
+
+    roots = installation_roots()
+    if scope and roots is not None:
+        roots.update(str(p) for p in (scope.root, *scope.workspaces))
+    return _bounded(for_outside(str(text), current_names(), roots))
 
 
 def note_held(out: WorktreeCleanup, scope: Optional[Scope], worktree: Optional[str], branch: Optional[str],

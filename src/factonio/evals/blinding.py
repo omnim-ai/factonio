@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from contextvars import ContextVar
 from pathlib import PurePosixPath
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..foundation.vocabulary import ROUTER_PROVIDERS as _ROUTER_PROVIDERS, VENDOR_ALIASES as _VENDOR_ALIASES
 
@@ -45,11 +46,9 @@ _MODEL_RE = re.compile(
     + _RIGHT,
     re.IGNORECASE,
 )
-_HOME_RE = re.compile(r"(?:/home|/Users)/[^/\s'\"`:;,)\]}]+|[A-Za-z]:\\+Users\\+[^\\\s'\"`:;,)\]}]+")
 _CARD_RE = re.compile(_LEFT + r"t_[0-9a-f]{6,32}" + _RIGHT)
 
 REDACTION_PLACEHOLDERS = {
-    "home_path": "~",
     "card_id": "[REDACTED_CARD]",
     "candidate_label": "[REDACTED_LABEL]",
     "model_vendor": "[REDACTED_MODEL]",
@@ -98,13 +97,23 @@ def transcript_text(payload: Any) -> str:
     return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, default=str)
 
 
+def _fixture(value: Any) -> Any:
+    # The standalone, Hermes-free evaluator has no Workstreams or registered checkouts.
+    from ..foundation.private_text import for_outside
+    return for_outside(value, (), None)
+
+
+projection: ContextVar[Callable[[Any], Any]] = ContextVar("projection", default=_fixture)
+
+
 def sanitize_transcript(payload: Any, *, extra_labels: Optional[Any] = None) -> dict[str, Any]:
     """Redact model/provider/vendor names, candidate labels, card ids and home paths.
 
     ``payload`` may be text or any JSON-serializable transcript structure. Returns
     ``{sanitized_text, redaction_count, redacted_categories, category_counts}``.
     """
-    text = transcript_text(payload)
+    raw = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else payload
+    text = transcript_text(projection.get()(raw))
     counts: dict[str, int] = {}
 
     def apply(category: str, pattern: re.Pattern[str], current: str) -> str:
@@ -117,7 +126,6 @@ def sanitize_transcript(payload: Any, *, extra_labels: Optional[Any] = None) -> 
             counts[category] = counts.get(category, 0) + n
         return out
 
-    text = apply("home_path", _HOME_RE, text)
     text = apply("card_id", _CARD_RE, text)
     labels = sorted({str(x).strip() for x in (extra_labels or []) if x is not None and str(x).strip()})
     long_labels = [x for x in labels if not _is_weak_label(x)]

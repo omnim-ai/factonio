@@ -125,8 +125,10 @@ class TestValidateUnitSlug(unittest.TestCase):
 
     def test_fails_closed(self):
         bad = ("", "   ", " a", "a ", " unit-1 ", "\u00a0a", "-a", "a-", "a_b", "a b", "a.b", "a/b", "a" * 65, "unit\n", "u\x00n", "u\x1b[31mn",
-               "u\u2028n", "u\x7fn", "\x9bx", "holdout", "my-holdout-unit", "hold-out", "h\u200bi", "ünit",
+               "u\u2028n", "u\x7fn", "\x9bx", "holdout/s.md", "h\u200bi", "ünit",
                "a`b", *NON_STRINGS)
+        for slug in ("holdout", "my-holdout-unit", "hold-out"):
+            self.assertEqual(validators.validate_unit_slug(slug), slug)
         for value in bad:
             with self.assertRaises(ValueError, msg=repr(value)):
                 validators.validate_unit_slug(value)
@@ -424,8 +426,9 @@ class TestClassifyAndUnitParsing(unittest.TestCase):
         self.assertEqual(parse("- Unit: `Mixed-Case`\r\n"), "mixed-case")
         self.assertEqual(parse("- Unit: bare-token\n"), "bare-token")
         self.assertEqual(parse("- Unit: `same`\n- Unit: same\n"), "same")
+        self.assertEqual(parse("- Unit: `holdout-x`"), "holdout-x")
         for body in (None, 3, b"- Unit: `x`", "", "no stamp", "- Unit: two words\n", " - Unit: `indented`",
-                     "- Unit: `bad slug`", "- Unit: `holdout-x`", "- Unit: `a`\n- Unit: `b`", "- Unit: ``",
+                     "- Unit: `bad slug`", "- Unit: `holdout/x`", "- Unit: `a`\n- Unit: `b`", "- Unit: ``",
                      "- Unit: `ok`\n- Unit: `-bad`", "- Unit: Bad_Token"):
             self.assertIsNone(parse(body), repr(body))
 
@@ -1230,7 +1233,7 @@ def _reference_drop_controls(text: str, keep: frozenset) -> str:
             out.append(" " if not keep else ch)
         elif unicodedata.category(ch) in ("Zl", "Zp"):
             out.append(" ")
-        elif unicodedata.category(ch).startswith("C") or ord(ch) in vocabulary._INVISIBLE:
+        elif unicodedata.category(ch).startswith("C") or ord(ch) in vocabulary.INVISIBLE_CODE_POINTS:
             continue
         else:
             out.append(ch)
@@ -1291,7 +1294,10 @@ class TestCountersignGoverningProjection(unittest.TestCase):
             self.assertNotIn("head_sha", self._row(evidence={**self.EV, "head_sha": sha})["evidence"], sha)
         for actor in ("worker", "orchestrator", "CLI", "cli", "human", "", None, ["cli"]):
             self.assertIsNone(self._row(actor=actor)["actor"], actor)
-        for why in ("see /srv/private/notes.md", "~/x", r"C:\x", "a\x00b", "   ", "x" * 501, "see holdout/s1.md", None, 5):
+        for why in ("see /srv/private/notes.md", "~/x", r"C:\x"):
+            self.assertEqual(self._row(why=why)["why"], why)
+        self.assertEqual(self._row(why="x" * 501)["why"], "x" * 500)
+        for why in ("a\x00b", "   ", "see holdout/s1.md", None, 5):
             self.assertIsNone(self._row(why=why)["why"], why)
         self.assertEqual(self._row(why="x" * 500)["why"], "x" * 500)
         self.assertEqual(self._row(evidence="not a mapping")["evidence"], {})

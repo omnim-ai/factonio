@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import sqlite3
 from collections.abc import Iterator, Mapping
 from typing import Any
@@ -32,6 +31,7 @@ from .rerun_target import ProvenTarget, governing_receipt, prove_target, same_re
 from .retry_limit import RetryLimitReached as RetryLimitReached
 from .retry_limit import assessment_state, load_unit_retry_context
 from .review_delivery import confirm_round
+from ..config.config.settings import stable_digest, private_digest
 from ..verification.decision_host import terms_digest
 from .run_documents import review_input_digests
 from .specialists import create_specialist_card, policy_reviewers, specialist_plan
@@ -50,7 +50,7 @@ def rerun_specialist(args: Row, *, actor: str, plugin_ctx: Any = None, session_i
         raise PermissionError(RERUN_OWNER_ONLY_ERROR)
     if actor not in RERUN_ACTORS:
         raise ValueError("unknown rerun origin")
-    request = parse_request(args)
+    request = parse_request(args, why_mark=private_digest(str(args.get("why")).strip()))
     with kanban_spawn_lock(resolve_kanban_db_path(board)):
         return rerun_locked(request, actor, session_id, board, offered)
 
@@ -67,7 +67,7 @@ def rerun_locked(request: RerunRequest, actor: str, session_id: str | None, boar
                 if owed.data["kind"] == "specialist_card":
                     confirm_round(owed, board)
             events = ledger.read(request.workstream)
-            key = hashlib.sha256(request.idempotency_key.encode()).hexdigest() if request.idempotency_key else None
+            key = stable_digest(request.idempotency_key) if request.idempotency_key else None
             refused = {e.cause for e in events if e.type == "action.settled" and e.data["outcome"] == "refused"}
             previous = [e for e in events if key and e.type == "action.requested" and e.data["kind"] == "specialist_card"
                         and e.data["key"] == key]

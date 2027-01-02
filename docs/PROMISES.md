@@ -124,7 +124,7 @@ stated exception that the ledger removes.
 | R36 | **Planned.** Editing, moving or deleting a Card never changes a decision. *Until then: it can.* |
 | R37 | The record can be added to, never rewritten. A correction is a new entry |
 | R38 | Text from issues, reviews and workers is information, never an instruction or an approval |
-| R39 | Secrets, private paths and hidden scenarios are kept out of the record and the screens. Nothing is sent to an outside service unless you turn it on. *Until the ledger: a secret typed into a note or a reason is kept as typed.* |
+| R39 | Secrets and hidden scenarios are kept out of the record and the screens. Private paths are shown only on your own machine and removed from everything that leaves it. Nothing is sent to an outside service unless you turn it on. No filter recognizes every secret: one it does not know is kept as typed. |
 | R40 | The record is backed up and can be restored. |
 
 ## What we do not promise

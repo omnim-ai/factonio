@@ -233,12 +233,14 @@ class TestKeptOut(LedgerCase):
 
     def test_what_is_replaced_leaves_the_rest_of_the_sentence(self) -> None:
         token = "ghp_" + "a1B2" * 9
+        for sentence in (f"The helper in {self.home}/app/helper.py is not needed.",
+                         "Read '/home/someone/My Files/plan.md' first, then stop."):
+            [note] = ledger.append("w", lambda _, s=sentence: [ledger.New("note.recorded", "owner", {"text": s})])  # type: ignore[misc]
+            self.assertEqual(note.data["text"], sentence)
         for text, gone, kept in (
-                (f"The helper in {self.home}/app/helper.py is not needed.", str(self.home), ("The helper in", "is not needed.")),
-                ("Read '/home/someone/My Files/plan.md' first, then stop.", "My Files", ("Read", "first, then stop.")),
                 (f"Used {token} to check, then dropped the helper.", token, ("Used", "to check, then dropped the helper.")),
                 ("Set password: hunter2 and then restart.", "hunter2", ("and then restart.",)),
-                ("Compare runs/w/holdout/value.md, then take option b.", "holdout/value", ("Compare", "then take option b."))):
+                ("Compare runs/w/holdout/value.md, then take option b.", "holdout/value", ("[withheld: barrier]",))):
             with self.subTest(text=text[:30]):
                 [event] = ledger.append("w", lambda _, t=text: [ledger.New("note.recorded", "owner", {"text": t})])  # type: ignore[misc]
                 self.assertNotIn(gone, event.data["text"])

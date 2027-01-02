@@ -106,11 +106,10 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
 
 
 def _promise(unit: str | None, tasks: list[dict[str, Any]], runs: dict[str, Any],
-             card_id: str, block: dict[str, Any] | None, before: Definition, after: Definition) -> dict[str, Any]:
+             card_id: str, block: dict[str, Any] | None, before: Definition, after: Definition, digest: str) -> dict[str, Any]:
     card = next((t for t in tasks if t["id"] == card_id), None)
     if not card or not block or not awaits_reply(card):
         raise Changed("The amendment is no longer waiting for this answer.")
-    digest = rules.promise_digest(before)
     proposed = rules.promise_digest(after)
     if proposed == digest:
         raise Changed("There is no longer a changed promise to approve.")
@@ -145,7 +144,8 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
             block = current_block(conn, card_id) if kind == "promise_change" else None
         from ..ledger.observations import assessment_inputs
         from ..ledger.plans import governing_plan
-        from ..projections.plan_source import recorded_definition, recorded_document
+        from ..projections.plan_source import recorded_document
+        from .run_documents import recorded_promise
         from .define_guardrails import read_definition
         tasks = assessment_inputs(events, tasks)
         asking = next((t for t in tasks if t["id"] == card_id), {})
@@ -163,8 +163,9 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
             prior = governing_plan(events[:record.request.n - 1]).submission
             if not prior:
                 raise Changed("The original promise is unavailable.")
+            before, digest = recorded_promise(prior)
             _, after = read_definition(run_data_dir(stream))
-            data = _promise(record.request.data["unit"], tasks, runs, card_id, block, recorded_definition(prior), after)
+            data = _promise(record.request.data["unit"], tasks, runs, card_id, block, before, after, digest)
             token = data["proposed"]
         else:
             if record.request and record.request.data.get("requests_plan") and not record.submission:

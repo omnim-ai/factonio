@@ -646,6 +646,34 @@ class TestRouting(unittest.TestCase):
 
         return contextvars.copy_context().run(turn)
 
+    def test_completion_gateway_quotes_only_the_outside_title_and_handoff(self) -> None:
+        from types import SimpleNamespace
+        from gateway.kanban_watchers_notifier import _KanbanNotification, _fmt_completed
+
+        with self.home():
+            request = "Repair /home/ann/private.py then test /login"
+            out = _call("factonio_start", session_id="sess-9", repo="acme/svc", request=request)
+            self.assertTrue(out["subscribed"], out)
+            card = out["task_id"]
+            [(title, body, assignee)] = _query("SELECT title, body, assignee FROM tasks WHERE id=?", card)
+            task = SimpleNamespace(title=title, body=body, assignee=assignee, result="Fallback")
+            self.assertIn(request, task.body)
+            self.assertIn("/login", task.title)
+            self.assertNotIn("/home/ann", task.title)
+            sub = dict(_subs(card)[0], task_id=card)
+            gateway = mock.Mock()
+            notice = _KanbanNotification(gateway, dict(task=task, sub=sub), platform_cls=object, sub_fail_counts={})
+            self.assertTrue(notice.wake_agent)
+            for payload, expected in (({"summary": "Done\nextra"}, "Done"), ({}, "Fallback")):
+                notice.task = SimpleNamespace(result="Fallback", title=task.title, body=task.body)
+                ping, wake, _ = _fmt_completed(SimpleNamespace(payload=payload), notice)
+                gateway.send(sub["chat_id"], ping, wake)
+                self.assertEqual(wake, expected)
+                self.assertIn(task.title, ping)
+                self.assertIn(expected, ping)
+                self.assertNotIn("/home/ann", str(gateway.send.call_args))
+                self.assertNotIn("extra", ping)
+
     def test_routing_gateway_turn_keeps_every_delivery_anchor(self) -> None:
         topic = {"platform": "telegram", "chat_id": "c1", "chat_type": "dm", "message_id": "m5"}
         reply = {"telegram_dm_topic_reply_fallback": True, "telegram_reply_to_message_id": "m5", "chat_type": "dm"}

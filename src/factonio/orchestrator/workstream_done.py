@@ -16,13 +16,15 @@ from typing import Any, Callable, Mapping, NamedTuple, Never, Optional, Sequence
 
 from ..foundation.store_kanban import WorkstreamOnOtherBoard, open_kanban_ro, real_board_path, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import StateUnknown, scrub_public
+from ..foundation.private_text import for_record
+from ..foundation.vocabulary import StateUnknown
+from ..verification.decision_host import terms_digest
 from ..metrics import thread_cards
 from ..metrics.workstream_closure import manual_done_decision, owed_changes
 from .. import ledger
 from ..foundation import host_bindings
 from ..foundation.validators import validate_idempotency_key
-from ..verification.decision_host import terms_digest
+from ..config.config.settings import private_digest
 from .change_looks import look
 from .common import digest_of
 from .pause_actions import require_archive_board
@@ -164,7 +166,8 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
         require_archive_board(clean, str(path), _ACTION)
         unread = look(clean)
         from ..config.config import kanban_spawn_lock
-        key = None if idempotency_key is None else "done:" + terms_digest({"key": validate_idempotency_key(idempotency_key)})
+        pin = {} if idempotency_key is None else {"key": validate_idempotency_key(idempotency_key)}
+        key = "done:" + (terms_digest(pin) if for_record(pin) == pin else private_digest(pin)) if pin else None
 
         with kanban_spawn_lock(resolve_kanban_db_path(board)):
             if not ledger.read(clean):  # Never create a ledger to check Done.
@@ -231,7 +234,7 @@ def mark_reviewed_done(entries: Sequence[Mapping[str, Any]], checks: Checks) -> 
         try:
             outcome, reason, decision_id = _reviewed_outcome(entry, checks)
         except Exception as exc:  # one target's failure is its own; its commit may have happened, so nothing is claimed
-            logging.getLogger("factonio.orchestrator").warning("factonio mark Done of %s not confirmed: %s", scrub_public(entry["workstream"]), type(exc).__name__)
+            logging.getLogger("factonio.orchestrator").warning("factonio mark Done of %s not confirmed: %s", for_record(entry["workstream"]), type(exc).__name__)
             outcome, reason, decision_id = "unreadable", UNCONFIRMED, None
         results.append({"workstream": entry["workstream"], "title": entry["title"], "outcome": outcome, "reason": reason,
                         "decision_id": decision_id})

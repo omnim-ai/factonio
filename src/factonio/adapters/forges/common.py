@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
+
+from ...foundation.registries import load_adapters
 
 from ...foundation.ports import (
     ChangeId,
@@ -22,6 +24,25 @@ from ...foundation.ports import (
 )
 from ...foundation.validators import require_clean_str, validate_change_id, validate_full_sha
 from ...foundation.vocabulary import CLOSE_CHANGE_REASONS, MERGE_METHODS
+
+
+# Bound by the package loader, also for directly constructed adapters.
+def _unbound(*args: Any) -> Any:
+    raise ForgeError("Cannot confirm privacy settings. Reload the plugin.")
+
+
+project: Callable[[Any], Any] = _unbound
+check_arguments: Callable[[list[str], Optional[str], str], None] = _unbound
+
+
+def outgoing(value: Any) -> Any:
+    load_adapters()
+    return project(value)
+
+
+def check_forge(repo: RepoIdentity, args: list[str]) -> None:
+    load_adapters()
+    check_arguments(args, repo.host, repo.path)
 
 
 def command_error(proc: subprocess.CompletedProcess, what: str) -> str:

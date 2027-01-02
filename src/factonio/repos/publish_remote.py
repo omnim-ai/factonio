@@ -73,6 +73,9 @@ def push_destination(entry: Mapping[str, Any], cwd: Path, remote: str) -> Option
 
 def push_commit(cwd: Path, destination: str, remote: str, sha: str, branch: str) -> tuple[Optional[str], bool]:
     """Error and whether Git definitely refused. Never include a push URL in the result."""
+    from .push_messages import push_problem
+    if problem := push_problem(cwd, destination, sha, branch):
+        return problem, True
     try:
         push = _facade._run_git(["push", "--", destination, f"{sha}:refs/heads/{branch}"], cwd=cwd, timeout=120)
     except subprocess.TimeoutExpired as exc:

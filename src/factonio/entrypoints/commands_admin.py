@@ -420,13 +420,15 @@ def collect_trail_export(args: Any) -> tuple[list[WorkstreamExport], Optional[st
 
 
 def print_trail_export(res: dict[str, Any], exports: list[WorkstreamExport], as_json: bool) -> None:
+    from ..runtime.otlp_sinks import public_export
     if as_json:
-        emit_json(res)
+        from ..summaries.outside import local_view, outgoing
+        emit_json({**outgoing(res), "out": local_view(res["out"])})
         return
     send = res["send"]
     sent = f"Sent {send['sent']} new event(s) to the OTLP endpoint." if send else ""
     if res["out"] is None:
-        print("".join(f"{e.line}\n" for e in exports), end="")
+        print("".join(f"{public_export(e.line)}\n" for e in exports), end="")
         if sent:
             print(sent, file=sys.stderr)
     else:
@@ -482,9 +484,15 @@ def build_eval_parser(p: Any) -> Any:
 
 
 def handle_eval(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..evals.blinding import projection
     from ..evals.eval_skills import run_eval_cli
+    from ..summaries.outside import outgoing
 
-    code = run_eval_cli(args)
+    token = projection.set(outgoing)
+    try:
+        code = run_eval_cli(args)
+    finally:
+        projection.reset(token)
     if code:
         sys.exit(code)
 

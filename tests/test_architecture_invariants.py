@@ -244,10 +244,10 @@ class TestImportGraph(unittest.TestCase):
 
     def test_leaf_layer_imports_only_the_leaf_layer(self):
         allowed = {
-            "foundation.vocabulary": set(),
+            "foundation.vocabulary": {"foundation.private_text"},
             "foundation.git_cli": set(),
             "foundation.validators": {"foundation.vocabulary"},
-            "foundation.private_text": {"foundation.vocabulary"},
+            "foundation.private_text": set(),
             "foundation.kanban_subscribe": set(),
             "foundation.store_kanban": {"foundation.kanban_subscribe", "foundation.vocabulary"},
             "foundation.journey_contract": set(),
@@ -1367,7 +1367,8 @@ def _domain(name: str, *files: str) -> dict[str, str]:
 
 TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("arena", "arena"),
-    **_domain("foundation", "ledger", "ledger_storage", "storage_edges", "ledger_backups", "owner_commands"),
+    **_domain("foundation", "exit_bytes", "exit_inventory", "outside_edges", "records_before_the_marks",
+              "ledger", "ledger_storage", "storage_edges", "ledger_backups", "owner_commands"),
     **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e", "decision_host",
               "decision_host_page", "decision_host_dashboard", "decision_host_desktop", "resource_status", "orchestrator_tool_calls"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
@@ -1409,7 +1410,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trace_record", "ledger_measurements", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
     **_domain("orchestrator", "promises", "limit_choice", "repair_questions", "repair_start", "start_repairs", "owner_questions", "question_card", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
-              "build_record", "landed_record", "private_terms", "private_addresses", "decision_edges", "switch_list", "each_on_its_own", "board_turns", "review_record", "review_history", "checks_record", "any_finished_card", "worker_results", "define_publication", "plan_choice", "plan_receipt", "plan_receipt_stages", "plan_record", "plan_newer", "plan_typed", "plan_change", "plan_review",
+              "build_record", "private_examples", "prior_privacy", "one_rule", "landed_record", "private_terms", "private_addresses", "decision_edges", "switch_list", "each_on_its_own", "board_turns", "review_record", "review_history", "checks_record", "any_finished_card", "worker_results", "define_publication", "plan_choice", "plan_receipt", "plan_receipt_stages", "plan_record", "plan_newer", "plan_typed", "plan_change", "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs", "code_check_build_count",
               "pause_and_done_record", "restack_record",

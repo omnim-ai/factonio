@@ -89,7 +89,7 @@ class Seeder:
         self.ws, self.session = "", ""
         policy = validate_policy(POLICY)
         self.revision = required_policy_revision(policy)
-        self.repos = {full: Repo(full, slug, *(((), None) if full == PLAIN else (tuple(policy), self.revision)))
+        self.repos = {full: Repo(full, slug, () if full == PLAIN else tuple(policy))
                       for full, slug in REPOS.items()}
 
     def head(self) -> str:

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from ...foundation.git_cli import dirty_status_entries, parse_worktrees_z, run_git, run_git_ro
+from .common import outgoing
 from ...foundation.ports import (
     ChangeBase,
     ChangeId,
@@ -384,9 +385,9 @@ class LocalForgeAdapter:
             _git(cwd, ["cherry-pick", f"{base_sha}..{sha}"], "git cherry-pick")
         elif req.method == "squash":
             _git(cwd, ["merge", "--squash", sha], "git merge --squash")
-            _git(cwd, ["commit", "-m", req.commit_title or f"{branch} (squashed)"], "git commit")
+            _git(cwd, ["commit", "-m", outgoing(req.commit_title or f"{branch} (squashed)")], "git commit")
         else:
-            _git(cwd, ["merge", "--no-ff", "-m", req.commit_title or f"Merge branch '{branch}'", sha], "git merge")
+            _git(cwd, ["merge", "--no-ff", "-m", outgoing(req.commit_title or f"Merge branch '{branch}'"), sha], "git merge")
 
     def _build_landing(self, cwd: Path, req: LandReq, branch: str, sha: str, base_sha: str, tree: str) -> str:
         """Create the landing commit in a throwaway detached worktree at ``base_sha`` and return its exact OID; no

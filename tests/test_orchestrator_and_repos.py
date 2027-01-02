@@ -1066,7 +1066,7 @@ class TestCardRuntimeWrapperInstructions(unittest.TestCase):
 
         manifest = {"schema_version": 3, "runtime": {"runner": "mise"}}
         cases = {"barrier": ({"runner": "mise", "config_file": "x/holdout/m.toml"}, True),
-                 "barrier tool": ({"runner": "mise", "tools": ["node@20", "holdout@1"]}, True),
+                 "barrier tool": ({"runner": "mise", "tools": ["node@20", "holdout/node@1"]}, True),
                  "backtick": ({"runner": "mise", "config_file": "a`b"}, False),
                  "control": ({"runner": "devcontainer", "workspace_folder": "/w\u202e"}, False),
                  "partial tools": ({"runner": "mise", "tools": ["node@20", ""]}, False)}

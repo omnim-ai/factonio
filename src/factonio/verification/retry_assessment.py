@@ -45,10 +45,11 @@ import re
 import shlex
 from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
+from ..foundation.private_text import for_reader
+
 from ..config.config.settings import private_digest
 from ..foundation.vocabulary import (
     AMENDMENT_REASONS as AMENDMENT_REASONS, ASSESS_PHASE, REJECT_VERDICTS, RETRY_OUTCOMES as OUTCOMES,
-    contains_holdout_reference,
 )
 from .findings_ledger import (
     GROUP_OPEN_CODE, LANE_VERDICTS, LEDGER_HEADING, VERIFY_LANES, WITHHELD_BARRIER, card_lane, finding_failures,
@@ -491,24 +492,25 @@ def retry_choice_failures(metadata: Any, open_code_ids: Sequence[str], choice: s
 
 
 def _shown(value: Any) -> str:
-    """One holdout-scrubbed line: newlines folded to spaces, holdout text withheld."""
-    text = " ".join(str(value).split())
-    return WITHHELD_BARRIER if contains_holdout_reference(text) else text
+    """Fold only after the caller has projected the complete field."""
+    return " ".join(str(value).split())
 
 
-def render_fix_inventory(inventory: Sequence[Mapping[str, Any]], decision: Mapping[str, Any]) -> str:
-    """The complete inventory. The owner note is in the accompanying direction section."""
-    items = [f"- `{', '.join(_shown(i) for i in item['finding_ids'])}` at {_shown(item['location'])}: "
-             f"{_shown(item['violation'])}\n  - fix: {_shown(item['fix'])}" for item in inventory]
+def render_fix_inventory(inventory: Sequence[Mapping[str, Any]], names: Optional[Sequence[str]]) -> str:
+    """Keep the assignment ids even when all descriptive fields must be withheld."""
+    items = []
+    for item in inventory:
+        location, violation, fix = for_reader([item[k] for k in ("location", "violation", "fix")], names)
+        items.append(f"- `{', '.join(item['finding_ids'])}` at {_shown(location)}: {_shown(violation)}\n  - fix: {_shown(fix)}")
     return (f"\n{FIX_INVENTORY_HEADING}\n"
             "The owner chose `complete_fix` after the Retry-limit assessment. Fix every item below in this Change.\n"
             + "\n" + ("\n".join(items) or "none") + "\n")
 
 
-def render_owner_direction(decision: Mapping[str, Any], recommendation: Any) -> str:
+def render_owner_direction(names: Optional[Sequence[str]], decision: Mapping[str, Any], recommendation: Any) -> str:
     """Quote free text below the header so the note cannot supply a stamp or heading."""
-    note = str(decision.get("why") or "")
-    quoted = "\n".join("> " + line for line in note.splitlines()) if not contains_holdout_reference(note) else WITHHELD_BARRIER
+    note, recommendation = for_reader([str(decision.get("why") or ""), recommendation], names)
+    quoted = WITHHELD_BARRIER if note == WITHHELD_BARRIER else "\n".join("> " + line for line in note.splitlines())
     return (f"\n{OWNER_DIRECTION_HEADING}\nThe owner chose `{decision['choice']}` (decision `{decision['id']}`). "
             "The owner's direction wins over the brief and the assessment wherever they differ.\n"
             f"Owner's direction: {quoted or 'No additional note.'}\n"
@@ -522,7 +524,8 @@ def _choices_rule(mode: Any) -> str:
             "the owner's choice and optional note direct the next Build.")
 
 
-def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[str, str]], ledger: str) -> str:
+def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[str, str]], ledger: str,
+                           names: Optional[Sequence[str]]) -> str:
     """The assessment Card body: trusted header, read-only deliverable, Information Barrier, then the full ledger.
 
     ``header`` carries ``full_repo``, ``repo_path``, ``workstream``, ``unit_line``, ``retries_used``,
@@ -534,7 +537,7 @@ def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[
     why = (f"A completed repair left the same blocking findings open ({repeated}), so no further automatic Retry runs."
            if repeated else "The Unit reached its Retry limit.")
     stamp = f"{REPEATED_LABEL} {repeated}\n" if repeated else ""
-    previous = "".join(f"- Previous Build Card: `{cid}` ({_shown(title)})\n" for cid, title in builds)
+    previous = "".join(f"- Previous Build Card: `{cid}` ({_shown(for_reader(title, names))})\n" for cid, title in builds)
     return (
         "## Factonio Retry Assessment Card\n"
         f"- Repository: `{h['full_repo']}` (`{h['repo_path']}`)\n"
@@ -697,18 +700,18 @@ def _continuation(reason: str) -> str:
     return "Build continues on the Current Change; no new Workstream."
 
 
-def render_decision(decision: Optional[Mapping[str, Any]], assessment: Mapping[str, Any]) -> str:
+def render_decision(decision: Optional[Mapping[str, Any]], assessment: Mapping[str, Any], names: Optional[Sequence[str]]) -> str:
     if decision is None:
         return "## Owner Decision\nnone: a `scenario_fix` amendment answers the open non-code findings below.\n\n"
-    return (render_owner_direction(decision, assessment.get("recommendation")) + "\n" +
+    return (render_owner_direction(names, decision, assessment.get("recommendation")) + "\n" +
             "## Retry-limit Assessment\n"
             f"- Assessment Card: `{decision['assessment_card_id']}`\n"
             f"- Outcome: `{_folded(assessment.get('outcome'))}`\n"
-            f"- Why: {_folded(assessment.get('why'))}\n\n")
+            f"- Why: {_folded(for_reader(assessment.get('why'), names))}\n\n")
 
 
 def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mapping[str, Any]],
-                          assessment: Mapping[str, Any], brief: str, ledger: str) -> str:
+                          assessment: Mapping[str, Any], brief: str, ledger: str, names: Optional[Sequence[str]]) -> str:
     """The amendment Define Card body: trusted header (outputs, stamps, current Change), the deliverable, the owner's
     decision with its assessment, the brief, then the full ledger.
 
@@ -731,8 +734,8 @@ def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mappi
         "this Unit's hidden scenarios (paths above) together so they stay consistent with each other, and keep every "
         f"other Unit's content. Read the Repository in this Card's own worktree. {_promise_rule(h['reason'])} {_continuation(h['reason'])} {h.get('contract_rule', '')}"
         "Complete as §4.\n\n"
-        f"{render_decision(decision, assessment)}"
-        f"## Brief\n{brief.strip()}\n"
+        f"{render_decision(decision, assessment, names)}"
+        f"## Brief\n{for_reader(brief, names).strip()}\n"
         f"{ledger}"
     )
 
@@ -797,7 +800,10 @@ def _code_finding(facts: FindingFacts, fid: str, lane: str, item: Any) -> dict[s
         raise selection_refusal(f"{fid} is a {kind} finding; it needs a scenario or verification fix and re-Verify, not a Build")
     if entry is None or entry["status"] != "open" or kind != "code" or finding_failures(lane, 1, item):
         raise selection_refusal(f"{fid} is not an open, valid `code` finding of its {lane} lane")
-    return {"id": fid, "by": f"lane `{lane}`", "evidence": {"severity": entry["severity"], **entry["evidence"]}}
+    from ..foundation.vocabulary import hidden_names
+    hidden = hidden_names(item, facts.restricted_names)
+    evidence = {k: for_reader(v, names=hidden) for k, v in entry["evidence"].items()}
+    return {"id": fid, "by": f"lane `{lane}`", "evidence": {"severity": entry["severity"], **evidence}}
 
 
 def select_findings(facts: FindingFacts, ids: Sequence[str]) -> tuple[ReviewTarget, Mapping[str, Any], list[dict[str, Any]]]:

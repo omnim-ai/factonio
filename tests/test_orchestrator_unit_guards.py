@@ -146,7 +146,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
             for kind in ("feature", "bug", "investigate", "refactor", "perf"):
                 with self.assertRaisesRegex(ValueError, "unit applies only to direct Build workstreams"):
                     start_workstream(REPO, "Plan it", mode=kind, unit="api-guards")
-            for bad in ("", "  ", "Bad Unit", "-x", "a\x00b", "holdout", 7, True, "a" * 65):
+            for bad in ("", "  ", "Bad Unit", "-x", "a\x00b", "holdout/case", 7, True, "a" * 65):
                 with self.assertRaises(ValueError):
                     start_workstream(REPO, "Fix it", mode="quick", unit=bad)
             self.assertEqual(_tasks(), {})
@@ -285,7 +285,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             bad_calls: list[dict[str, Any]] = [
-                {"unit": ""}, {"unit": "Bad Unit"}, {"unit": 3}, {"unit": "holdout-x"},
+                {"unit": ""}, {"unit": "Bad Unit"}, {"unit": 3}, {"unit": "holdout/x"},
                 {"allow_closed_workstream": 0}, {"allow_closed_workstream": "true"},
             ]
             for kw in bad_calls:
@@ -762,7 +762,7 @@ class TestWorkstreamSlugAndShellQuoting(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             for name, call in calls.items():
-                for bad in ("foo/bar", "../x", "a\nb", " ws", "holdout-x", *(() if name == "arena" else ("",))):
+                for bad in ("foo/bar", "../x", "a\nb", " ws", "holdout/x", *(() if name == "arena" else ("",))):
                     with self.subTest(name=name, workstream=bad), self.assertRaisesRegex(ValueError, "workstream"):
                         call(bad)
             self.assertEqual(_tasks(), {})
@@ -853,7 +853,7 @@ class TestJourneyContractPropagation(unittest.TestCase):
         self.assertIn("trigger `replays holdout/s1.md`", relaxed[0])
         self.assertIn("trigger (withheld)", contract_journey_lines(self._hooks(trigger="a `b` c"))[0])
         unnamed = self._hooks()
-        unnamed[1]["name"] = "holdout-perf"
+        unnamed[1]["name"] = "holdout/perf"
         ticked = self._hooks()
         ticked[1]["name"] = "a`b"
         self.assertEqual(contract_journey_lines(ticked, forbid_holdout=False)[0], (
@@ -869,9 +869,14 @@ class TestJourneyContractPropagation(unittest.TestCase):
                                                      contract_journey_lines)
 
         unnamed = self._hooks()
-        unnamed[1]["name"] = "holdout-perf"
-        cases = {"withheld_id": (self._hooks(id="holdout.s1"), 1), "withheld_signal": (
-            self._hooks(end_boundary={"description": "row rendered", "signal": "holdout.rows"}), 1), "withheld_hook": (unnamed, 2),
+        unnamed[1]["name"] = "holdout/perf"
+        # Neither an id nor a signal admits a slash. Ordinary names survive, but the blind footer still forbids listing.
+        named = self._hooks(id="holdout.s1", end_boundary={"description": "row rendered", "signal": "holdout.rows"})
+        ordinary = contract_journey_lines(named)
+        self.assertIn("Journey `holdout.s1`", ordinary[1])
+        self.assertIn("signal `holdout.rows`", ordinary[1])
+        self.assertEqual(ordinary[-1], JOURNEY_BLIND_LINE)
+        cases = {"withheld_hook": (unnamed, 2),
             "invalid": (self._hooks(statistic="p99", trigger="replays holdout/s1.md"), 0)}
         for case, (hooks, count) in cases.items():
             with self.subTest(case=case):
@@ -941,12 +946,14 @@ class TestJourneyContractPropagation(unittest.TestCase):
 
     def test_withheld_contracts_are_not_looked_up_by_blind_cards(self):
         with isolated_hermes_home(stores=True) as home:
-            self._harness(home, self._hooks(id="holdout.s1"))
+            hooks = self._hooks(id="holdout.s1")
+            hooks[1]["name"] = "holdout/perf"
+            self._harness(home, hooks)
             bodies = self._bodies()
         for phase in ("define", "build", "code"):
             with self.subTest(phase=phase):
-                self.assertIn("- 1 journey contract(s) withheld from this card: never look them up", bodies[phase])
-                for leak in ("holdout.s1", "List them with", "journeys . --evidence"):
+                self.assertIn("- 2 journey contract(s) withheld from this card: never look them up", bodies[phase])
+                for leak in ("holdout/perf", "holdout.s1", "app.warm", "List them with", "journeys . --evidence"):
                     self.assertNotIn(leak, bodies[phase])
         self.assertIn("- Journey `holdout.s1`", bodies["behavior"])
         self.assertIn("List them with `hermes factonio harness journeys . --json`", bodies["behavior"])

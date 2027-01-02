@@ -801,15 +801,18 @@ def write_specialist_policy(
             current = None
         new = _specialists.validate_policy(edit(current))
         require_reasoning_effort_support(r["model"]["reasoning_effort"] for r in new if r["model"])
-        digest = _specialists.policy_digest(stored)
-        if expected_policy_digest is not None and expected_policy_digest != digest:
-            raise SpecialistPolicyConflictError(
-                "The specialist policy changed since it was read: reload it and edit again", {"policy_digest": digest})
-        evidence = _specialists.policy_change(current or [], new)
-        if new == stored:
-            return _policy_result(slug, entry, evidence, changed=False, decision_id=None)
-        evidence.update(old_policy_digest=digest, new_policy_digest=_specialists.policy_digest(new),
-                        old_policy_valid=current is not None)
+        try:
+            digest = _specialists.policy_digest(stored)
+            if expected_policy_digest is not None and expected_policy_digest != digest:
+                raise SpecialistPolicyConflictError(
+                    "The specialist policy changed since it was read: reload it and edit again", {"policy_digest": digest})
+            evidence = _specialists.policy_change(current or [], new)
+            if new == stored:
+                return _policy_result(slug, entry, evidence, changed=False, decision_id=None)
+            evidence.update(old_policy_digest=digest, new_policy_digest=_specialists.policy_digest(new),
+                            old_policy_valid=current is not None)
+        except OSError as exc:
+            raise SpecialistPolicyUnavailableError("Cannot verify the specialist policy: nothing was written.") from exc
         if new:
             entry[_specialists.POLICY_KEY] = new
         else:

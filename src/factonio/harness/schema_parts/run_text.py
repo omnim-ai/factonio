@@ -5,7 +5,7 @@ keys, watched-file warnings, unit scenario scopes, worktree-path scrubbing and c
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional
 
 
 def carried_pack_ids(carried: Mapping[str, Any]) -> set[str]:
@@ -71,28 +71,10 @@ def scope(unit: Optional[str], mode: str, subdir: Optional[str] = None, error: O
     return {"unit": unit, "mode": mode, "subdir": subdir, "errors": [error] if error else []}
 
 
-WORKTREE_PLACEHOLDER = "[worktree]"
-
-
-SCENARIO_DIR_PLACEHOLDER = "[scenario-dir]"
-
-
 MAX_SHOWN_MUTATION_PATHS = 5
 
 
 PUBLIC_EXCERPT_CHARS = 200
-
-
-def replace_longest_first(text: str, needles: Sequence[str], placeholder: str) -> str:
-    """``text`` with every non-empty string of ``needles`` (deduplicated, longest first) replaced by ``placeholder``."""
-    for needle in sorted({n for n in needles if isinstance(n, str) and n}, key=lambda n: (-len(n), n)):
-        text = text.replace(needle, placeholder)
-    return text
-
-
-def scrub_worktree_paths(text: str, worktree_paths: Sequence[str]) -> str:
-    """``text`` with every non-empty path in ``worktree_paths`` (longest first) replaced by ``[worktree]``."""
-    return replace_longest_first(text, worktree_paths, WORKTREE_PLACEHOLDER)
 
 
 CONTAINER_CACHE_PREFIX = "/tmp/factonio-cache-"

@@ -69,17 +69,17 @@ class TestSanitize(unittest.TestCase):
         for leaked in ("claude", "gemini", "openrouter", "GPT", "o3-mini", "deepseek", "anthropic",
                        "command-r", "t_e1c9c120", "alice", "bob", "skill-v2", "baseline"):
             self.assertNotIn(leaked.lower(), out.lower(), leaked)
-        self.assertIn("~/dev/repo/x.py", out)
-        self.assertEqual(res["redacted_categories"], ["candidate_label", "card_id", "home_path", "model_vendor"])
+        self.assertNotIn("dev/repo/x.py", out)
+        self.assertEqual(res["redacted_categories"], ["candidate_label", "card_id", "model_vendor"])
         self.assertEqual(res["redaction_count"], sum(res["category_counts"].values()))
         self.assertEqual(res["category_counts"]["card_id"], 1)
-        self.assertEqual(res["category_counts"]["home_path"], 2)
+        self.assertNotIn("~/.hermes", sanitize_transcript("~/.hermes")["sanitized_text"])
         self.assertEqual(res["category_counts"]["candidate_label"], 2)
 
     def test_keeps_ordinary_words_that_share_ambiguous_aliases(self):
         from factonio.evals.eval_skills import sanitize_transcript
 
-        text = "Run the command `hermes factonio eval` together with a custom meta vertex; ~/.hermes stays."
+        text = "Run the command `hermes factonio eval` together with a custom meta vertex."
         res = sanitize_transcript(text)
         self.assertEqual(res["sanitized_text"], text)
         self.assertEqual((res["redaction_count"], res["redacted_categories"]), (0, []))

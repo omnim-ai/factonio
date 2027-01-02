@@ -129,14 +129,8 @@ def _owner_pause_action(workstream: str, payload: Any, action: Callable[..., dic
 
 
 def served_pause(body: Any) -> Any:
-    """Every pause / resume response body, success or refusal, and the `/v2` detail's ``pause`` summary: terminal
-    controls stripped, every Hermes home and registered checkout path (and any other host path) redacted, then
-    barrier-scrubbed. Running Card titles, the pause's why, warnings and store refusals never say where they live."""
-    try:
-        registry = _config.list_repos()
-    except ValueError:
-        registry = {}
-    return validation.scrub_public(_projection_ledger.redact_host_paths(body, _watermark.host_roots(registry)))
+    """The owner reads the local paths on pause and resume too."""
+    return validation.scrub_public(body)
 
 
 def pause_workstream(workstream: str, payload: Any) -> Any:
@@ -177,11 +171,7 @@ def audit_repo_harness(slug: str, payload: Any) -> Any:
     try:
         audit = _harness.audit_harness(repo_slug, base_ref=base_ref, actor="human")
     except ValueError as exc:
-        message = str(exc)
-        aliases = {path, str(Path(path).expanduser()), str(Path(path).expanduser().resolve())}
-        for alias in sorted(aliases, key=len, reverse=True):
-            message = message.replace(alias, "<checkout>")
-        raise validation.unprocessable(validation.scrub_public(message)) from exc
+        raise validation.unprocessable(validation.scrub_public(str(exc))) from exc
     out = {k: v for k, v in audit.items() if k != "repo_path"}
     return validation.scrub_public({**out, "ok": bool(out.get("ok", True)), "slug": repo_slug})
 

@@ -128,7 +128,8 @@ class TestPluginRegistration(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker123"}):
                 vetoes = mgr.invoke_hook("pre_tool_call", tool_name="kanban_complete", args=leak)
                 self.assertEqual([v["action"] for v in vetoes], ["block"])
-                self.assertIn("[redacted]", vetoes[0]["message"])
+                self.assertIn("withhold the whole field", vetoes[0]["message"])
+                self.assertNotIn("s1.md", vetoes[0]["message"])
                 self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="kanban_complete", args=clean), [])
             self.assertEqual(mgr.invoke_hook("post_approval_response", pattern_key="plugin_rule:x", choice="once"), [])
             self.assertIn("factonio:retro", mgr._automation_blueprints)

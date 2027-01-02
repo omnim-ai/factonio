@@ -143,7 +143,7 @@ class TestLiveSnapshotCore(unittest.TestCase):
         self.assertEqual(normalize_live_snapshot(good), good)
         bad_cases = [
             None, [], {**good, "schema_version": 2}, {**good, "schema_version": True}, {**good, "writer_pid": 0},
-            {**good, "writer_pid": True}, {**good, "workstream": ""}, {**good, "workstream": "holdout-x"},
+            {**good, "writer_pid": True}, {**good, "workstream": ""}, {**good, "workstream": "holdout/x"},
             {**good, "repo": " x"}, {**good, "repo_slug": ""}, {**good, "target_mode": "branch"},
             {**good, "pr_number": 0}, {**good, "pr_number": True}, {**good, "target_mode": "local", "branch": None},
             {**good, "head_sha": "abc"}, {**good, "started_at": "yesterday"}, {**good, "updated_at": None},
@@ -251,7 +251,7 @@ class TestLiveSnapshotFiles(unittest.TestCase):
             path = write_live_check_progress(_snap(now_iso=_iso(datetime.now(timezone.utc))))
             self.assertEqual(path.parent, live_checks_dir())
             self.assertEqual(list(live_checks_dir().iterdir()), [path])
-            out = read_live_check_progress(["t1", "t2", "holdout-x", "", None])
+            out = read_live_check_progress(["t1", "t2", "holdout/x", "", None])
             self.assertEqual(set(out), {"t1", "t2"})
             self.assertEqual(len(out["t1"]), 1)
             self.assertEqual((out["t1"][0]["live"], out["t1"][0]["pr_number"]), (True, 7))
@@ -559,14 +559,14 @@ class TestTrackerNeverPoisonsCleanup(unittest.TestCase):
             tracker = LiveCheckTracker.start(
                 workstream="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
                 base_branch=None, head_sha=None, ci_policy="auto", ci_required=False)
-            tracker.update(head_sha=SHA, base_branch=TAINTED_BASE)
+            tracker.update(head_sha=SHA, base_branch="fix/holdout/case.md")
             self.assertEqual((tracker.snapshot["head_sha"], tracker.snapshot["base_branch"]), (SHA, None))
             tracker.update(pr_number=8)  # retargeting would orphan the published file: dropped
             self.assertEqual(tracker.snapshot["pr_number"], 7)
             tracker.check_group("harness", "running")
             (entry,) = read_live_check_progress(["t1"])["t1"]
             self.assertEqual((entry["head_sha"], entry["base_branch"], entry["mechanical_checks"]), (SHA, None, "running"))
-            tracker.snapshot = {**tracker.snapshot, "base_branch": TAINTED_BASE}  # even a poisoned state clears
+            tracker.snapshot = {**tracker.snapshot, "base_branch": "fix/holdout/case.md"}  # even a poisoned state clears
             tracker.clear()
             self.assertEqual(list(live_checks_dir().iterdir()), [])
 
@@ -956,7 +956,7 @@ class TestGateSnapshotCore(unittest.TestCase):
         snap = _build(_gh_gate())
         ci = snap["ci"]
         self.assertEqual([c["name"] for c in ci["checks"]], ["lint", "build / test", "e2e", "deploy", "docs",
-                                                             "Check name withheld", "Check name withheld",
+                                                             "Check name withheld", "run /home/me/.hermes/x",
                                                              "Check name withheld"])
         self.assertEqual((ci["checks_passed"], ci["checks_failed"], ci["checks_pending"], ci["checks_skipped"]),
                          (4, 1, 2, 1))
@@ -975,7 +975,7 @@ class TestGateSnapshotCore(unittest.TestCase):
         self.assertEqual(snap["branch"], {"mergeable": True, "merge_state_status": "BEHIND", "conflicts": False,
                                           "behind": True, "draft": False})
         text = json.dumps(snap)
-        for leaked in ("holdout", "/home/me", ".hermes", "\x1b", "failure)", "checks_green"):
+        for leaked in ("holdout", "\x1b", "failure)", "checks_green"):
             self.assertNotIn(leaked, text)
 
     def test_check_urls_keep_only_clean_https_links(self):

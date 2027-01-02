@@ -8,7 +8,17 @@ from typing import Any
 from ..foundation.store_kanban import CardStateUnknown
 from ..ledger import LedgerUnavailable
 from ..ledger.merges import merge_history
-from ..verification.merge_only import Admission, admissions, key_digest
+from ..config.config.settings import stable_digest as key_digest, private_digest
+from ..verification.merge_only import Admission, MergeOnlyRequest, admissions, replayed as _replayed
+
+
+def binding(change: dict[str, Any], req: MergeOnlyRequest) -> str:
+    return private_digest(["merge_only", change, req.workstream, req.card_id, req.head_sha, req.base_sha, req.reason])
+
+
+def replayed(found: list[Admission], req: MergeOnlyRequest, change: dict[str, Any]) -> Admission | None:
+    return _replayed(found, key_digest(req.idempotency_key), binding(change, req))
+
 
 Rows = list[dict[str, Any]]
 

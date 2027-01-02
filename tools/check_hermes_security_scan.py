@@ -44,7 +44,7 @@ def _shown_match(category: object, match: object) -> str:
     """The finding's match, with a possible credential value masked so the report never discloses it."""
     text = str(match)
     if category == "credential_exposure":
-        return f"{_clean(text[:4])}...[{len(text)} chars redacted]"
+        return f"{len(text)} characters withheld"
     return _clean(text)
 
 

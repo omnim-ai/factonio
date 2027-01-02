@@ -174,7 +174,8 @@ def stored_policy(entry: Optional[Mapping[str, Any]]) -> Any:
 
 
 def brief_sha256(brief: str) -> str:
-    return _sha256(brief)
+    from .settings import stable_digest
+    return stable_digest(brief)
 
 
 def required_policy_revision(reviewers: list[SpecialistReviewer]) -> Optional[str]:
@@ -189,10 +190,11 @@ def required_policy_revision(reviewers: list[SpecialistReviewer]) -> Optional[st
 
 
 def policy_digest(raw: Any) -> Optional[str]:
-    """SHA-256 of the canonical JSON of the whole stored value (concurrent-edit detection only); ``None`` when it
+    """Keyed digest of the canonical JSON of the whole stored value (concurrent-edit detection only); ``None`` when it
     cannot be serialized canonically."""
     try:
-        return _sha256(_canonical_json(raw))
+        from .settings import private_digest
+        return private_digest(_canonical_json(raw).encode("ascii"))
     except (TypeError, ValueError):
         return None
 
@@ -256,6 +258,7 @@ def specialist_policy_view(raw: Any, code_check_model: Mapping[str, Any]) -> dic
     """The read view of a stored policy (``specialists list``): ``valid`` / ``error``, both digests and every reviewer
     with its brief digest, model selection and resolved model. An invalid policy is ``valid: False`` with its
     ``error`` and no reviewers; callers must refuse it, never act on it as an empty policy."""
+    from ...foundation.private_text import for_record
     digest = policy_digest(raw)
     try:
         reviewers = validate_policy(raw)
@@ -265,7 +268,7 @@ def specialist_policy_view(raw: Any, code_check_model: Mapping[str, Any]) -> dic
     return {
         "valid": True, "error": None, "policy_digest": digest,
         "required_policy_revision": required_policy_revision(reviewers),
-        "reviewers": [{"id": r["id"], "name": r["name"], "role": r["role"], "brief": r["brief"],
+        "reviewers": [{"id": r["id"], "name": for_record(r["name"]), "role": r["role"], "brief": for_record(r["brief"]),
                        "brief_sha256": brief_sha256(r["brief"]), "model": model_selection(r),
                        "resolved_model": resolve_reviewer_model(r, code_check_model)} for r in reviewers],
     }

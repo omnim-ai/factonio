@@ -56,7 +56,7 @@ def _source_protected(entry: Mapping[str, Any], change_id: Any) -> Optional[bool
     try:
         return repo_forge(entry).source_branch_protected(repo_identity(entry), change_id)
     except Exception as exc:  # an unknown protection keeps the children
-        logger.warning("factonio: protection of the source branch of #%s not read: %s", change_id, exc)
+        logger.warning("factonio: protection of the source branch of #%s not read: %s", change_id, type(exc).__name__)
         return None
 
 
@@ -68,7 +68,7 @@ def _listed(entry: Mapping[str, Any], parent: ParentLanding) -> Inventory:
         listed = repo_forge(entry).list_open_changes(repo_identity(entry), base_branch=str(parent.head_branch))
         return Inventory(*direct_children(parent, listed))
     except Exception as exc:  # discovery is cleanup, never a gate
-        logger.warning("factonio: open children of #%s not listed: %s", parent.change_id, exc)
+        logger.warning("factonio: open children of #%s not listed: %s", parent.change_id, type(exc).__name__)
         return Inventory()
 
 
@@ -76,7 +76,7 @@ def _read(entry: Mapping[str, Any], number: int) -> Optional[ChangeMerge]:
     try:
         return repo_forge(entry).inspect_merge(repo_identity(entry), number)
     except Exception as exc:  # an unreadable child is reported as unknown
-        logger.warning("factonio: child #%s could not be read: %s", number, exc)
+        logger.warning("factonio: child #%s could not be read: %s", number, type(exc).__name__)
         return None
 
 
@@ -86,7 +86,7 @@ def _pause_reason(entry: Mapping[str, Any], change: Union[int, str]) -> Optional
     try:
         refusal = forge_pause_refusal(None, str(entry["repo"]), change, "retargeting")
     except Exception as exc:  # an unknown pause state protects the child
-        logger.warning("factonio: pause state of child %s unknown: %s", change, exc)
+        logger.warning("factonio: pause state of child %s unknown: %s", change, type(exc).__name__)
         return _STATE_UNREAD
     if refusal is None:
         return None
@@ -115,7 +115,7 @@ def _protect_one(entry: Mapping[str, Any], parent: ParentLanding, number: int) -
     try:
         repo_forge(entry).retarget_change(repo_identity(entry), number, str(parent.merged_base_branch))
     except Exception as exc:  # the readback below decides what happened
-        logger.warning("factonio: child #%s was not confirmed retargeted: %s", number, exc)
+        logger.warning("factonio: child #%s was not confirmed retargeted: %s", number, type(exc).__name__)
     after = _read(entry, number)
     if after is None:
         return branch_kept(number, "a base change was sent, but its result could not be read")
@@ -134,7 +134,7 @@ def _branch_exists(entry: Mapping[str, Any], change_id: Any) -> Optional[bool]:
     try:
         return repo_forge(entry).source_branch_exists(repo_identity(entry), change_id, checkout=entry_checkout(entry))
     except Exception as exc:  # reporting only
-        logger.warning("factonio: source branch of %s not read: %s", change_id, exc)
+        logger.warning("factonio: source branch of %s not read: %s", change_id, type(exc).__name__)
         return None
 
 

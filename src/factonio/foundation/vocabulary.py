@@ -1,4 +1,4 @@
-"""Foundation-layer canonical vocabularies and holdout-barrier text helpers (stdlib only, no package imports).
+"""Foundation-layer canonical vocabularies and adapters for the private_text rule.
 
 Every Factonio module (and the standalone ``python3 -S tools/eval_skills.py`` loader) imports these
 names from here, so each vocabulary has exactly one definition. Legacy modules re-export them.
@@ -6,6 +6,7 @@ names from here, so each vocabulary has exactly one definition. Legacy modules r
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import unicodedata
@@ -13,6 +14,19 @@ from collections.abc import Collection, Iterator, Mapping
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Optional
+
+from .private_text import (
+    ANSI_ESCAPE_RE as _ANSI_ESCAPE_RE, ANSI_SYNTAX as _ANSI_SYNTAX, replacement as _replacement,
+    INVISIBLE_CODE_POINTS as INVISIBLE_CODE_POINTS, HOLDOUT_REDACTED as HOLDOUT_REDACTED,
+    REDACTED_PATH as REDACTED_PATH, WITHHELD_BARRIER as WITHHELD_BARRIER, MARK,
+    for_record as for_record,
+)
+
+# Freshness limits shared by gate snapshots and publishing.
+PENDING_TTL_S = 25
+TERMINAL_TTL_S = 180
+
+WITHHELD_SENSITIVE = MARK
 
 PLUGIN_ID = "factonio"
 CONTRACT_VERSIONS_DIR = "acceptance-versions"  # a run's assigned Acceptance Contracts, each `<sha256>.md`
@@ -455,50 +469,6 @@ ROUTER_PROVIDERS: frozenset[str] = frozenset(
 
 # --- holdout information barrier ---------------------------------------------------------------
 
-# Recall text can be injected into Definition cards: never echo holdout paths or scenario names.
-# Matching runs after NFKC folding with format/control characters removed, so zero-width joiners,
-# full-width letters or "hold-out" spellings cannot smuggle a reference past the barrier.
-# Whitespace-interleaved spellings ("hol\tdout/x") count only when followed by a path separator, so
-# prose such as "hold out for review" stays readable.
-_HOLDOUT_PATH = re.compile(r"h\s*o\s*l\s*d[\s_./\\-]*o\s*u\s*t\s*s?\s*[/\\]", re.IGNORECASE)
-HOLDOUT_RE = re.compile(r"hold[_./\\-]*outs?|" + _HOLDOUT_PATH.pattern, re.IGNORECASE)
-HOLDOUT_REDACTED = "[redacted]"
-
-
-# Default-ignorable code points outside the ``C*`` categories (variation selectors, fillers, joiners).
-_INVISIBLE = frozenset(
-    [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0, *range(0x180B, 0x1810), *range(0xFE00, 0xFE10),
-     *range(0xE0100, 0xE01F0)]
-)
-INVISIBLE_CODE_POINTS = _INVISIBLE
-
-
-# Complete terminal escape sequences (7-bit ESC and 8-bit C1 forms). Deleting only the ESC byte
-# would leave printable parameters (``ho[31mldout``) splitting the marker the matcher looks for.
-_ANSI_ESCAPE_RE = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]"  # CSI
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x9d[^\x07\x9c]*(?:\x07|\x9c|$)"  # OSC
-    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\|$)|[\x90\x98\x9e\x9f][^\x9c]*(?:\x9c|$)"  # DCS/SOS/PM/APC
-    r"|\x1b[ -/]*[0-~]"  # other ESC sequences (two-byte Fe/Fp/Fs, nF charset designations)
-)
-# Bytes that introduce or terminate escape sequences; kept until sequences are stripped.
-_ANSI_SYNTAX = frozenset("\x07\x1b\x90\x98\x9b\x9c\x9d\x9e\x9f")
-
-
-def _replacement(ch: str, keep: frozenset) -> Optional[str]:
-    """What ``_drop_controls`` turns ``ch`` into: itself, a space, or ``None`` (deleted)."""
-    if ch in keep:
-        return ch
-    if ch in "\t\n\r":
-        return ch if keep else " "
-    category = unicodedata.category(ch)
-    if category in ("Zl", "Zp"):
-        return " "
-    if category.startswith("C") or ord(ch) in _INVISIBLE:
-        return None
-    return ch
-
-
 def _non_ascii_drop_table(text: str, keep: frozenset) -> dict[int, Optional[str]]:
     """A ``str.translate`` table for the distinct characters of ``text`` that change (non-ASCII text, a custom
     ``keep``, and the prebuilt ASCII tables)."""
@@ -549,44 +519,14 @@ def fold_text_plain(text: str) -> str:
     return _drop_controls(unicodedata.normalize("NFKC", str(text)))
 
 
-def _ascii_holdout(text: str) -> bool:
-    """`has_holdout_reference` of ESC-free ASCII ``text``: holding no escape sequence and NFKC-stable, both its
-    readings are the ASCII control fold (the identity on printable ASCII)."""
-    return HOLDOUT_RE.search(text if text.isprintable() else text.translate(_ASCII_DROP_TABLE)) is not None
-
-
-def has_holdout_reference(text: str, folded: Optional[str] = None) -> bool:
-    # Fail closed if EITHER reading names holdout: stripping a sequence must never hide a marker
-    # that byte-deletion alone would have exposed (e.g. an unterminated OSC swallowing the path).
-    if folded is None and type(text) is str and text.isascii() and "\x1b" not in text:
-        return _ascii_holdout(text)
-    folded = fold_text(text) if folded is None else folded
-    return bool(HOLDOUT_RE.search(folded) or HOLDOUT_RE.search(fold_text_plain(text)))
-
-
-def redact_holdout_text(text: str) -> str:
-    """Fold ``text``; if it references holdout anywhere, replace the WHOLE string.
-
-    Partial substitution cannot know where a path ends (quoted paths may contain spaces), so any
-    trailing fragment could be a scenario name: fail closed on the entire field or line.
-    """
-    folded = fold_text(text)
-    return HOLDOUT_REDACTED if has_holdout_reference(text, folded) else folded
-
-
-def contains_holdout_path(text: str) -> bool:
-    """The scenario directory followed by a separator, not the word in ordinary prose."""
-    if text.isascii() and text.isprintable():
-        return _HOLDOUT_PATH.search(text) is not None
-    return bool(_HOLDOUT_PATH.search(fold_text(text)) or _HOLDOUT_PATH.search(fold_text_plain(text)))
+RETIRED_FLAG = "executable_holdouts_ok"
 
 
 def contains_holdout_reference(text: Any) -> bool:
-    """True when ``text`` mentions a holdout path or name (after the same folding the redactor uses)."""
+    """Test a directory reference, not the word alone or an already withheld field. A recorded receipt that still has the
+    retired flag is refused too: nothing checks that flag any more."""
     s = str(text or "")
-    if s.isascii() and s.isprintable():  # both barrier readings are `s` itself
-        return HOLDOUT_RE.search(s) is not None
-    return has_holdout_reference(s)
+    return s != WITHHELD_BARRIER and (RETIRED_FLAG in s or for_record(s) == WITHHELD_BARRIER)
 
 
 _ASCII_CONTROLS_TO_SPACE = {cp: " " for cp in (*range(0x20), 0x7F)}
@@ -700,136 +640,32 @@ def is_public_hook_name(value: Any) -> bool:
             and not any(marker in value for marker in ("/", "\\", "..")))
 
 
-def _public_key(key: Any) -> bool:
-    if type(key) is str and key.isascii() and key.isprintable():  # UTF-8, and both barrier readings are `key`
-        return HOLDOUT_RE.search(key) is None
-    return not contains_holdout_reference(str(key)) and (not isinstance(key, str) or is_utf8_text(key))
-
-
-def scrub_public(value: Any) -> Any:
-    """Public serializer: drop holdout-named keys, redact any string referencing holdout, null non-finite floats.
-
-    Strings without a holdout reference pass through byte-for-byte, so ordinary rows are unchanged; a string that
-    cannot encode to UTF-8 (an unpaired surrogate) has each such code point replaced with ``?`` and such a key is
-    dropped, so a public JSON response never fails to encode.
-    """
-    kind = type(value)  # exact-type dispatch first: the hot JSON shapes skip the `Mapping` ABC check below
-    if kind is str and value.isascii() and value.isprintable():  # UTF-8, and both barrier readings are `value`
-        return HOLDOUT_REDACTED if HOLDOUT_RE.search(value) else value
-    if kind is int or kind is bool or value is None:
-        return value
+def json_value(value: Any) -> Any:
     if isinstance(value, str):
-        if contains_holdout_reference(value):
-            return HOLDOUT_REDACTED
         return value if is_utf8_text(value) else value.encode("utf-8", "replace").decode("utf-8")
     if isinstance(value, float) and not math.isfinite(value):
         return None
-    if kind is dict or kind is not list and kind is not tuple and isinstance(value, Mapping):
-        return {k: scrub_public(v) for k, v in value.items() if _public_key(k)}
-    if isinstance(value, (list, tuple)):
-        return [scrub_public(v) for v in value]
-    return value
-
-
-def stored_text(value: Any) -> str:
-    """``value`` as a Decision Trail row stores a text field (trimmed, `scrub_public`-cleaned): compare identities in it."""
-    return str(scrub_public(str(value or "").strip()))
-
-
-# --- host-path vocabulary -------------------------------------------------------------------------
-
-# Absolute / home-relative / Windows paths, backslashes, parent traversal and Hermes home markers (check names).
-HOST_PATH_RE = re.compile(
-    r"(?:^|[\s\"'=(\[:,])(?:/[\w.~-]|~/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data", re.IGNORECASE,
-)
-# Narrower than `HOST_PATH_RE` for free-text evidence: ``...`` ellipses, ``a..b`` ranges and ``GET /status`` survive.
-_HOST_PATH_START_RE = re.compile(r"(?:/|~/|~\\|[A-Za-z]:[\\/])")
-_HOST_PATH_MARKER_RE = re.compile(r"\.hermes|hermes_home|hermes-home|plugin-data", re.IGNORECASE)
-# The path of a URI without an authority (``sqlite:///home/...``) counts; ``https://b.example/home/x`` does not.
-_HOST_PATH_TOKEN_RE = re.compile(
-    r"(?:^|[\s\"'=(\[:,`]|:/{2,})(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/|[A-Za-z]:\\)"
-)
-# A ``file:`` URI that names something, with or without a host; the bare scheme in prose does not count.
-_FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:[\\/]+[\w.~%$@+\[-]", re.IGNORECASE)
-
-
-# `_HOST_PATH_START_RE` (anchored), `_HOST_PATH_MARKER_RE` and `_FILE_URI_RE` (case-insensitive) or
-# `_HOST_PATH_TOKEN_RE`, in one scan.
-_HOST_PATH_ANY_RE = re.compile(
-    rf"\A(?:{_HOST_PATH_START_RE.pattern})|(?i:{_HOST_PATH_MARKER_RE.pattern}|{_FILE_URI_RE.pattern})"
-    rf"|(?:{_HOST_PATH_TOKEN_RE.pattern})"
-)
-
-
-def is_host_path_value(value: Any) -> bool:
-    """A string evidence value that is, or embeds, a host filesystem path (never raises; non-strings are ``False``)."""
-    if not isinstance(value, str):
-        return False
-    if value.isascii() and "/" not in value and "\\" not in value:  # every pattern but the markers needs one
-        low = value.lower()
-        if "hermes" not in low and "plugin-data" not in low:
-            return False
-    return _HOST_PATH_ANY_RE.search(value.strip()) is not None
-
-
-REDACTED_PATH = "<path>"
-# A file URI, or a URI whose path starts at a host directory (including ssh:/~/x).
-_URI_HOST_PATH_RE = re.compile(
-    r"(?:^|[^\w+.-])(?:file:/|[A-Za-z][\w+.-]*:/*(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/))",
-    re.IGNORECASE,
-)
-
-
-def is_host_path_token(token: str, *, prose: bool = False) -> bool:
-    """In prose a leading slash alone may name an API route, not a local file."""
-    if prose and token.startswith("/"):
-        return bool(_HOST_PATH_TOKEN_RE.match(token) or _HOST_PATH_MARKER_RE.search(token)
-                    or token.startswith(("/etc/", "/usr/", "/data/", "/run/")))
-    return is_host_path_value(token) or _URI_HOST_PATH_RE.search(token) is not None
-
-
-def scrub_host_paths(value: Any) -> Any:
-    """``value`` with every dict entry / list element whose string value `is_host_path_value` omitted, at any depth."""
     if isinstance(value, Mapping):
-        return {k: scrub_host_paths(v) for k, v in value.items() if v != REDACTED_PATH and not is_host_path_value(v)}
+        return {k: json_value(v) for k, v in value.items() if not isinstance(k, str) or is_utf8_text(k)}
     if isinstance(value, (list, tuple)):
-        return [scrub_host_paths(v) for v in value if v != REDACTED_PATH and not is_host_path_value(v)]
+        return [json_value(v) for v in value]
     return value
 
 
-# --- sensitive-text vocabulary --------------------------------------------------------------------
+def scrub_public(value: Any) -> Any:
+    """Keep the proof-facing JSON contract, including non-string keys and finite numbers."""
+    data = json_value(value)
+    if isinstance(data, dict) and isinstance(checks := data.get("mechanical_checks"), dict) and RETIRED_FLAG in json.dumps(checks):
+        # Its name goes, its result stays: a failing one still fails the receipt.
+        named = {HOLDOUT_REDACTED if k == RETIRED_FLAG else k: [HOLDOUT_REDACTED if x == RETIRED_FLAG else x for x in v] if isinstance(v, list) else v
+                 for k, v in checks.items()}
+        data = {**data, "mechanical_checks": named}
+    if isinstance(data, dict) and any(not isinstance(key, str) for key in data):
+        public = for_record({k: v for k, v in data.items() if isinstance(k, str)})
+        return {**public, **{k: scrub_public(v) for k, v in data.items() if not isinstance(k, str)}}
+    return for_record(data)
 
-# What a correction handoff never forwards, wherever it sits in a text: a private key block; a credential (an assignment
-# to a credential-named key, or a bearer value) with its value: one whitespace-free word, one quoted string without
-# escapes or line breaks, else (extent uncertain: escaped, unterminated, multiline or empty) everything after the key;
-# a known token shape; a URL; a host path (the `_HOST_PATH_TOKEN_RE` roots, `/etc`, any other rooted path unless it is
-# the route of an HTTP request line such as `GET /v2/cards`, a drive or UNC path); a Hermes path; a traversal. A path
-# inside quotes runs to its closing quote; an unquoted one may contain spaces, so where it ends is unknown: it runs to
-# the end of its line, or to the next HTTP request line (` GET /`), which stays. Each alternative starts only at a
-# token boundary and never backtracks across a word, so a long text costs linear time.
-_HTTP_METHODS = ("GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS")
-_HTTP_ROUTE = "".join(f"(?<!{method} )" for method in _HTTP_METHODS)
-_PATH_START = (r"(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc)\b|~[/\\]|[A-Za-z]:[/\\]"
-               rf"|{_HTTP_ROUTE}/(?=\S)|(?<![\w\\])\\\\[\w.$-]+[/\\])")
-LINE_TAIL = rf"(?:(?!\s(?:{'|'.join(_HTTP_METHODS)}) /)[^\r\n])*"
-CREDENTIAL_RE = re.compile("|".join((
-    r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z ]*PRIVATE KEY-----|\Z)",
-    r"(?i:(?<![\w-])(?=[\w-]*?(?:authorization|bearer|passw(?:or)?d|secret|token|api[-_]?key|access[-_]?key|"
-    r"private[-_]?key|credential|cookie))[\w-]*+\\?[\"']?[ \t]*[:=]++>?[ \t]*(?:(?:bearer|basic|token)[ \t]+)?"
-    r"|(?<![\w-])bearer[ \t]+)(?:\"[^\"\\\r\n]*\"|'[^'\\\r\n]*'|[^\s\"'`\\]++(?=\s|\Z)|[\s\S]*)",
-    r"(?<![\w-])(?:gh[pousr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|AIza)[\w-]{8,}",
-    r"(?<![\w-])eyJ[\w-]{8,}\.[\w-]+\.[\w-]*",
-)))
-SENSITIVE_TEXT_RE = re.compile("|".join((
-    CREDENTIAL_RE.pattern,
-    r"(?<![\w+.-])[A-Za-z][\w+.-]*://\S+",
-    *(rf"(?<={q}){_PATH_START}[^{q}\r\n]*(?={q})" for q in "\"'`"),
-    rf"(?<![\w./~-]){_PATH_START}{LINE_TAIL}",
-    rf"(?<!\S)\S*?(?:(?i:\.hermes|hermes[_-]home|plugin-data)|(?<!\.)\.\.[/\\]){LINE_TAIL}",
-)))
 
-WITHHELD_BARRIER = "[withheld: barrier]"
-WITHHELD_SENSITIVE = "[withheld: secret or unsafe reference]"
 PATH_TOKEN_RE = re.compile(r"[^\s'\"`()<>\[\]{},;]+")
 
 
@@ -875,18 +711,8 @@ def hidden_names(item: Any, restricted_names: Any) -> Optional[frozenset[str]]:
     return frozenset(n for n in names if not contains_holdout_reference(n))
 
 
-def barrier_text(text: str, hidden: Optional[Collection[str]] = ()) -> str:
-    """``text`` in full: withheld when it mentions a holdout or any reading (`_readings`) of it contains a ``hidden``
-    name (``None``: always); else each secret, URL, rooted path or traversal in it (`SENSITIVE_TEXT_RE`) is
-    `WITHHELD_SENSITIVE`."""
-    if hidden is None or contains_holdout_reference(text) or names_any(text, hidden):
-        return WITHHELD_BARRIER
-    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)
-
-
 def names_any(text: str, names: Collection[str]) -> bool:
-    """Does any reading (`_readings`) of ``text`` contain one of the casefolded ``names``? Decided on ``text`` alone, so
-    no other reason `barrier_text` withholds it masks a match."""
+    """Match lane identifiers even when the rest of the text is unavailable."""
     return bool(names) and any(name in reading for reading in _readings(text) for name in names)
 
 

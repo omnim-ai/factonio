@@ -91,37 +91,39 @@ class TestVocabulary(unittest.TestCase):
                 parse_iso(text)
 
     def test_holdout_detection_and_public_scrub(self):
-        from factonio.foundation.vocabulary import contains_holdout_reference, redact_holdout_text, scrub_public
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER, contains_holdout_reference, scrub_public
 
-        for text in ("runs/x/holdout/case.md", "HOLD-OUT", "ho\x1b[31mldout/a", "h\u200bold\u200bout", "hol\tdout/x"):
+        for text in ("runs/x/holdout/case.md", "HOLD-OUT/a", "ho\x1b[31mldout/a", "h\u200bold\u200bout/a", "hol\tdout/x"):
             self.assertTrue(contains_holdout_reference(text), repr(text))
-        for text in ("hold out for review", "", None, "household"):
+        for text in ("hold out for review", "", None, "household", "HOLD-OUT", "h\u200bold\u200bout"):
             self.assertFalse(contains_holdout_reference(text), repr(text))
-        self.assertEqual(redact_holdout_text("see holdout/a b.md now"), "[redacted]")
+        self.assertEqual(scrub_public("see holdout/a b.md now"), WITHHELD_BARRIER)
         self.assertEqual(
             scrub_public({"holdout_path": "x", "why": "read holdout/a", "n": float("inf"), "ok": ["plain"]}),
-            {"why": "[redacted]", "n": None, "ok": ["plain"]},
+            {"holdout_path": "x", "why": WITHHELD_BARRIER, "n": None, "ok": ["plain"]},
         )
 
-    def test_barrier_withholds_whole_quoted_paths_and_unquoted_ones_to_their_line_end(self):
-        from factonio.foundation.vocabulary import WITHHELD_BARRIER as B, WITHHELD_SENSITIVE as W, barrier_text
+    def test_outside_withholds_paths_but_keeps_following_words(self):
+        from factonio.foundation.private_text import for_reader, for_outside
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER as B, WITHHELD_SENSITIVE as W
 
         cases = [('see "/home/me/Customer export.csv" ok', f'see "{W}" ok'), ("'/data/p/a b.txt' ok", f"'{W}' ok"),
                  ("`C:\\Users\\me\\My Docs\\a b.txt` ok", f"`{W}` ok"), ('"\\\\h\\s\\a b.txt" ok', f'"{W}" ok'),
-                 ('"~/a b" ok', f'"{W}" ok'), ("x /home/me/Customer export.csv y\nnext", f"x {W}\nnext"),
-                 ("x /data/p/a b.txt, GET /v2/cards ok", f"x {W} GET /v2/cards ok"), ('open "/srv/a b', f'open "{W}'),
-                 ("C:\\My Docs\\a b.txt\r\nnext", f"{W}\r\nnext"), ("../My Docs/a b\nok", f"{W}\nok"),
+                 ('"~/a b" ok', f'"{W}" ok'), ("x /home/me/Customer export.csv y\nnext", f"x {W} export.csv y\nnext"),
+                 ("x /data/p/a b.txt, GET /v2/cards ok", f"x {W} b.txt, GET /v2/cards ok"), ('open "/srv/a b', f'open "{W}'),
+                 ("C:\\My Docs\\a b.txt\r\nnext", f"{W} Docs\\a b.txt\r\nnext"), ("../My Docs/a b\nok", "../My Docs/a b\nok"),
                  ("GET /v2/cards?x=1 then POST /login", "GET /v2/cards?x=1 then POST /login"),
                  ('a "quoted" and/or 3/4 src/a.py:3', 'a "quoted" and/or 3/4 src/a.py:3')]
         for text, expected in cases:
             with self.subTest(text=text):
-                self.assertEqual(barrier_text(text), expected)
-        self.assertEqual(barrier_text("see LOGIN.md", frozenset({"login.md"})), B)
-        self.assertEqual(barrier_text("see login.md", frozenset({"other.md"})), "see login.md")
-        self.assertEqual((barrier_text("safe", None), barrier_text("holdout/u1/a.md")), (B, B))
+                self.assertEqual(for_reader(text, ()), text)
+                self.assertEqual(for_outside(text, (), ()), expected)
+        self.assertEqual(for_reader("see LOGIN.md", frozenset({"login.md"})), B)
+        self.assertEqual(for_reader("see login.md", frozenset({"other.md"})), "see login.md")
+        self.assertEqual((for_reader("safe", None), for_reader("holdout/u1/a.md", ())), (B, B))
         start = time.monotonic()
         for long in ('"/' * 100000, "'/a " * 50000, " /a" * 100000, "x ../" * 50000, "\\" * 100000):  # linear time
-            barrier_text(long)
+            for_outside(long, (), ())
         self.assertLess(time.monotonic() - start, 10)
 
     def test_names_any_matches_on_the_text_alone_whatever_else_withholds_it(self):
@@ -140,7 +142,7 @@ class TestVocabulary(unittest.TestCase):
         from factonio.foundation.vocabulary import hidden_names
 
         item = {"a": ["see holdout/u1/Deep/Login.MD.", {"holdout/x/b.feature": "x"}], "b": "holdout/"}
-        self.assertEqual(hidden_names(item, [" Top.MD ", "", "holdout"]), frozenset({"top.md", "login.md",
+        self.assertEqual(hidden_names(item, [" Top.MD ", "", "holdout"]), frozenset({"top.md", "login.md", "holdout",
                                                                                       "b.feature"}))
         for listing in (None, "a.md", [1], ["a.md", None]):
             with self.subTest(listing=listing):
@@ -148,8 +150,8 @@ class TestVocabulary(unittest.TestCase):
         self.assertEqual(hidden_names("plain", ()), frozenset())
 
     def test_restricted_names_match_every_folded_reading_of_either_side(self):
-        from factonio.foundation.vocabulary import WITHHELD_BARRIER as B, WITHHELD_SENSITIVE as W, barrier_text, \
-            hidden_names
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER as B, hidden_names
+        from factonio.foundation.private_text import for_reader
 
         listed = ("Login.md", "Lo\u200bgin.md", "ＬＯＧＩＮ.md", "\x1b[1mLogin\x1b[0m.md", " LOGIN.MD ")
         derived = ("see holdout/u1/Login.md", "see holdout／u1／Ｌogin.md", "see holdout/u1/\x1b[1mLo\u200bgin.md\x1b[0m")
@@ -159,11 +161,11 @@ class TestVocabulary(unittest.TestCase):
         for hidden in [hidden_names({}, [n]) for n in listed] + [hidden_names(d, []) for d in derived]:
             with self.subTest(hidden=hidden):
                 self.assertIn("login.md", hidden or ())
-                self.assertEqual([barrier_text(f, hidden) for f in fields], [B] * len(fields))
-                self.assertEqual([barrier_text(s, hidden) for s in safe], list(safe))  # verbatim, never folded
-                self.assertEqual(barrier_text("ok /home/me/x \u200b", hidden), f"ok {W}")  # redaction kept
+                self.assertEqual([for_reader(f, hidden) for f in fields], [B] * len(fields))
+                self.assertEqual([for_reader(s, hidden) for s in safe], list(safe))
+                self.assertEqual(for_reader("ok /home/me/x \u200b", hidden), "ok /home/me/x \u200b")
         self.assertEqual(hidden_names("holdout/u1/\x1b[1mA.md", ["\u200b", "\x1b"]), frozenset({"a.md", "u1"}))
-        self.assertEqual([barrier_text(f, None) for f in safe], [B, B])  # an unreadable listing withholds all
+        self.assertEqual([for_reader(f, None) for f in safe], [B, B])
 
     def test_gate_loosening_hint_scrub(self):
         from factonio.foundation.vocabulary import norm_token_text, scrub_loosening_hints
@@ -232,7 +234,7 @@ class TestValidators(unittest.TestCase):
         self.assertEqual(validators.safe_workstream_dirname("A/B..c"), "a-b-c")
         self.assertEqual(validators.safe_workstream_dirname(""), "default")
         self.assertEqual(validators.validate_workstream_slug("acme-1.x"), "acme-1.x")
-        for bad in ("../x", "a/b", "", "holdout-x", 3):
+        for bad in ("../x", "a/b", "", "holdout/x", 3):
             with self.assertRaisesRegex(ValueError, "workstream must match"):
                 validators.validate_workstream_slug(bad)
 
@@ -272,7 +274,7 @@ class TestValidators(unittest.TestCase):
 
         for good in ("k", "dk_0b7c-UUID.v1", "x" * 128, "café:1"):
             self.assertIs(validate_idempotency_key(good), good)
-        for bad in (None, 1, "", " k", "k ", "a\tb", "\u00a0k", "k\x7f", "k\u2028", "x" * 129, "my-holdout-key", "\ud800"):
+        for bad in (None, 1, "", " k", "k ", "a\tb", "\u00a0k", "k\x7f", "k\u2028", "x" * 129, "my-holdout/key", "\ud800"):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^Idempotency-Key"):
                 validate_idempotency_key(bad, "Idempotency-Key")
         base = decision_request_fingerprint(decision="note", why="w", evidence={"a": 1, "b": {"c": 2}})
@@ -337,7 +339,7 @@ class TestForgeFoundation(unittest.TestCase):
             with self.subTest(host=bad), self.assertRaisesRegex(ValueError, "optional :port"):
                 validate_forge_host(bad)
         self.assertEqual(validate_repo_path("g/s/t/r"), "g/s/t/r")
-        for bad in ("r", "g//r", "g/../r", "-g/r", "g/r ", "g/holdout", "g/r\x00"):
+        for bad in ("r", "g//r", "g/../r", "-g/r", "g/r ", "g/holdout/x", "g/r\x00"):
             with self.subTest(path=bad), self.assertRaises(ValueError):
                 validate_repo_path(bad)
         with self.assertRaises(ValueError):
@@ -1180,7 +1182,7 @@ class TestValidatorBarrierDiagnostics(unittest.TestCase):
                     fn(bad)
                 self.assertIn("<redacted>", str(ctx.exception))
                 self.assertFalse(contains_holdout_reference(str(ctx.exception)), str(ctx.exception))
-        for bad_branch in ("-holdout/x", "a..holdout", "holdout bad", "hold\tout/x", "hol\x00dout/x", ["hold\tout/x"]):
+        for bad_branch in ("-holdout/x", "a../holdout/x", "holdout/x bad", "hold\tout/x", "hol\x00dout/x", ["hold\tout/x"]):
             with self.subTest(branch=bad_branch), self.assertRaises(ValueError) as ctx:
                 validators.validate_default_branch(bad_branch)
             self.assertIn("<redacted>", str(ctx.exception))

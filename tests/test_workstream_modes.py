@@ -764,7 +764,7 @@ class TestDefineHandoffGate(unittest.TestCase):
                 self.assertEqual((card.factory, card.arena), (False, None))
                 self.assertFalse(self.dg.role_drift_decision(card, elapsed=9e9, primary_ok=False, modified=()))
                 self.assertIsNone(self._complete(card_id))
-                leak = self._complete(card_id, {"summary": "all holdouts passed"})
+                leak = self._complete(card_id, {"summary": "all holdouts/s1.md checks passed"})
                 assert leak is not None
                 self.assertIn("kanban_complete summary mentions", leak["message"])
         self.assertTrue(self.dg.load_define_card(skilled).factory)
@@ -832,7 +832,7 @@ class TestDefineHandoffGate(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": res["task_id"]}):
             for name in ("terminal", "kanban_block", "factonio_change_gate", ""):
                 self.assertIsNone(self.hook(tool_name=name, args={}))
-        leak = self._complete(res["task_id"], {"summary": "all holdouts passed"})
+        leak = self._complete(res["task_id"], {"summary": "all holdouts/s1.md checks passed"})
         assert leak is not None
         self.assertIn("kanban_complete summary mentions", leak["message"])
         self.assertNotIn("define handoff", leak["message"])

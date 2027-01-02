@@ -72,6 +72,9 @@ def _disposition(req: RebaseRequest, target: Target, base: str, replay: Replay) 
 def _push(target: Target, old: str, new: str, result: dict[str, Any]) -> None:
     """Push exactly ``new`` over exactly ``old``. A failed push that left the old head in place refuses; any other end
     than the remote showing ``new`` after this push moved it raises `_Unconfirmed`."""
+    from .push_messages import push_problem
+    if problem := push_problem(target.cwd, REMOTE, new, target.branch):
+        raise RebaseRefused(problem)
     ref = f"refs/heads/{target.branch}"
     result["pushed"] = None  # unknown until Git answers
     try:

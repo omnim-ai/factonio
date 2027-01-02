@@ -20,12 +20,13 @@ from .. import ledger
 from ..ledger.plans import governing_plan
 from ..projections.plan_source import observe_plan, recorded_document
 from ..verification.define_outputs import AmendmentRevision, Gap, Version, UNREADABLE, UNFINISHED
+from ..verification.definition import Definition
 from ..verification.plan_review import Plan, PlanRefused
 from ..config.config import contract_version_path, get_root_hermes_home_path
 from ..config.config.settings import private_digest
 from ..foundation.confined_fs import open_parent
 from ..foundation.host_bindings import CardFence
-from ..foundation.run_files import intact_version, seal
+from ..foundation.run_files import AmendmentSourceUnavailable, document_copy, intact_version, seal
 from ..foundation.store_kanban import board_id as board_id
 from ..foundation.validators import validate_workstream_slug
 from ..harness.checked_directory import open_checked_dir, publish_new_file
@@ -88,16 +89,16 @@ def request_record(request: str) -> str:
 
 def render_direct_spec(request: str, *, title: str, mode: str, workstream: str) -> str:
     """The Specification of a direct Build (``quick`` / ``skip_define``) Workstream: its request record, then the
-    owner's full request, verbatim in a fence longer than any backtick run it holds (its own headings stay inside the
-    Goals section), as the Goals and Acceptance Criteria. Nothing is generated or inferred."""
-    body = request.strip()
+    owner's request in a fence longer than any backtick run it holds. Nothing is generated or inferred."""
+    mark = request_record(request)
+    body = document_copy(request.strip(), "spec.md")
     fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", body)), default=0))
-    heading = " ".join(title.split()) or workstream
+    heading = " ".join(document_copy(title, "spec.md").split()) or workstream
     return (
-        f"{request_record(request)}\n"
+        f"{mark}\n"
         f"# {heading}\n\n"
         "## Goals and acceptance criteria\n\n"
-        f"The owner's full request below, verbatim, is the Goals and Acceptance Criteria of this direct Build "
+        f"The owner's request below, with private material withheld, is the Goals and Acceptance Criteria of this direct Build "
         f"Workstream (mode `{mode}`, Define skipped). No criteria were generated or inferred.\n\n"
         f"{fence}text\n{body}\n{fence}\n\n"
         "## Provenance\n\n"
@@ -170,10 +171,10 @@ def publish_private(path: Path, data: bytes) -> None:
         os.close(versions)
 
 
-def store_contract(workstream: str, data: bytes) -> tuple[str, Path]:
+def store_contract(workstream: str, data: bytes, *, name: str = "") -> tuple[str, Path]:
     """``(SHA-256, private file)`` of the content-addressed version holding ``data`` and its last line (`run_files.seal`), stored
     once; `OSError` unless it is that exact version."""
-    data = seal(data, private_digest(data))
+    data = seal(data, private_digest(data), name=name)
     home, digest = get_root_hermes_home_path(), hashlib.sha256(data).hexdigest()
     path = contract_version_path(workstream, digest)
     if not intact_version(home, path):
@@ -206,7 +207,7 @@ def amendment_source(repo: Mapping[str, Any], stream: str, key: str | None, boar
     try:
         plan = before_request(repo, stream, key) if key else observe_plan(repo, stream, ledger.read(stream))
     except (PlanRefused, OSError, ValueError) as exc:
-        raise ValueError("The recorded plan cannot be read. No amendment was started.") from exc
+        raise AmendmentSourceUnavailable() from exc
     if not plan.adopted or plan.target.board != board_id(board):
         raise ValueError("The Workstream has no adopted plan to amend on this board.")
     return plan
@@ -238,15 +239,27 @@ def record_request(stream: str, board: Optional[str], **accepted: Any) -> None:
 
 
 def original_promise(events: list[ledger.Event], request: ledger.Event) -> str | None:
-    from ..projections.plan_source import recorded_definition
-    from ..verification.retry_assessment import DIGEST_REASONS, promise_digest
+    from ..verification.retry_assessment import DIGEST_REASONS
 
     if request.data["reason"] not in DIGEST_REASONS:
         return None
     prior = governing_plan(events[:request.n - 1])
     if not prior.submission:
         raise ValueError("The original promise is unavailable.")
-    return promise_digest(recorded_definition(prior.submission))
+    return recorded_promise(prior.submission)[1]
+
+
+def recorded_promise(submission: ledger.Event) -> tuple[Definition, str]:
+    from ..projections.plan_source import recorded_definition
+    from ..verification.retry_assessment import promise_digest
+
+    definition = recorded_definition(submission)
+    if ledger.plans.before_marks(submission):
+        return definition, promise_digest(definition)
+    mark = submission.data.get("promise_mark")
+    if not isinstance(mark, str) or not ledger.events.valid_mark(mark):
+        raise ValueError("The original promise cannot be compared. Request a fresh plan.")
+    return definition, mark
 
 
 def _contract_side(stream: str, submission: ledger.Event | None) -> Gap | Version:

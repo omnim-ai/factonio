@@ -877,7 +877,7 @@ class TestEvaluateReport(unittest.TestCase):
         findings = tuple(ReportFinding("rule\nx", "warning", "a holdout/s.md leak", "p\tq", 3) for _ in range(20))
         res = evaluate_report(self._config(), self._summary(findings=findings, count=99))
         self.assertEqual((res["finding_count"], len(res["findings"])), (99, 20))
-        self.assertEqual(res["findings"][0], {"rule": "rule x", "level": "warning", "message": "[redacted]",
+        self.assertEqual(res["findings"][0], {"rule": "rule x", "level": "warning", "message": "[withheld: barrier]",
                                               "path": "p q", "line": 3})
         long = report_text("x" * 500)
         self.assertEqual((len(long), long[-1]), (MAX_REPORT_TEXT, "\u2026"))

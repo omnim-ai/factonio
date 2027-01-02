@@ -101,6 +101,7 @@ class TestReproDirPath(unittest.TestCase):
             holdout = config.holdout_dir_path(WORKSTREAM)
             self.assertFalse(path.is_relative_to(holdout) or holdout.is_relative_to(path))
             self.assertFalse(contains_holdout_reference(str(path)))
+            self.assertTrue(contains_holdout_reference(str(holdout / "case.md")))
             self.assertTrue(contains_holdout_reference(str(holdout)))
             self.assertEqual(config.repro_dir_path(WORKSTREAM), path)
             self.assertFalse(path.exists())
@@ -309,9 +310,9 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         from factonio.orchestrator.contracts import render_impl_repro_section, repro_prove_red
 
         tail = ' --cmd "<test command>" --test-file <test path> --json'
-        for ref in ("main", "origin/main", "origin/release/1.x", "feature/stack-2"):
+        for ref in ("main", "origin/main", "origin/release/1.x", "feature/stack-2", "origin/holdout"):
             self.assertEqual(repro_prove_red(ref), f"hermes factonio harness prove-red . --base {ref}{tail}")
-        for bad in (None, "", "  ", "a`b", "a\nb", "a b", "--upload-pack=x", "-x", "origin/holdout", 7, "x" * 1025):
+        for bad in (None, "", "  ", "a`b", "a\nb", "a b", "--upload-pack=x", "-x", "origin/holdout/file", 7, "x" * 1025):
             self.assertIn(" --base origin/<base> --cmd", repro_prove_red(bad), repr(bad))
         section = render_impl_repro_section("/r/repro", ["/r/repro/a.py"], None, base_ref="trunk")
         self.assertIn("`hermes factonio harness prove-red . --base trunk --cmd", section)

@@ -39,7 +39,7 @@ import json
 import re
 from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
-from ..foundation.private_text import review_text as _barrier
+from ..foundation.private_text import for_reader
 from ..foundation.vocabulary import (
     WITHHELD_BARRIER as WITHHELD_BARRIER, WITHHELD_SENSITIVE as WITHHELD_SENSITIVE,
     DEFERRED_CRITERIA_CONTRACT, VERIFY_HANDOFF_PREFIX as VERIFY_HANDOFF_PREFIX, hidden_names as hidden_names,
@@ -63,8 +63,8 @@ BEHAVIOR_SYMPTOMS = ("input", "observed", "expected")
 CODE_EVIDENCE = ("location", "issue", "repro", "attribution", "fix")
 _LANE_TEXT_FIELDS = {"code": CODE_EVIDENCE, "behavior": BEHAVIOR_SYMPTOMS}
 RULE_NOT_STATED = "(not stated)"
-WITHHELD_UNSTRUCTURED = "[withheld: unstructured Behavior Check finding]"
-NOT_TEXT = "[withheld: recorded as a structure, not text]"
+WITHHELD_UNSTRUCTURED = "(unstructured Behavior Check finding)"
+NOT_TEXT = "(recorded as a structure, not text)"
 MAX_TEXT_CHARS = 800
 EVIDENCE_HEADING = "### Finding Evidence"
 REPRO_MODES = ("checkout", "inline", "trace")
@@ -75,7 +75,7 @@ CLASS_NOT_RECORDED, CLASS_INVALID = "unavailable: not recorded", "unavailable: n
 NO_HEAD = "unavailable: no full head SHA in its Card's target stamp or run metadata (missing, malformed or conflicting)"
 REPRO_NOT_RECORDED = ("unavailable: not recorded (the report has no repro_detail: it predates that contract or omitted "
                       "it), so only the repro text exists and nothing was verified")
-WITHHELD_BEHAVIOR_STATUS = "[withheld: Behavior Check status text stays in its lane]"
+WITHHELD_BEHAVIOR_STATUS = "(Behavior Check status text stays in its lane)"
 GROUP_OPEN_CODE = "Open: fix in this Change"
 GROUP_OPEN_NON_CODE = "Open: routed to a scenario or verification fix (change no code for these)"
 GROUP_OPEN_ADVISORY = "Open advisories: optional, no repair owed (they stay listed until a Verdict reports them fixed)"
@@ -234,7 +234,8 @@ def _verify_status(finding_id: str, source: Mapping[str, Any], verdicts: Sequenc
 
 
 def _preview(text: str, finding_id: str) -> str:
-    return f"{text[:MAX_TEXT_CHARS]} [truncated: {finding_id}]" if len(text) > MAX_TEXT_CHARS else text
+    from ..trail.reader_text import clip
+    return f"{clip(text, MAX_TEXT_CHARS)} [truncated: {finding_id}]" if len(text) > MAX_TEXT_CHARS else text
 
 
 def _kind(item: Any) -> str:
@@ -242,14 +243,14 @@ def _kind(item: Any) -> str:
 
 
 def _full_rule(item: Any, hidden: Optional[Collection[str]] = ()) -> str:
-    return _barrier(item["rule"], hidden) if isinstance(item, Mapping) and _nonblank(item.get("rule")) else RULE_NOT_STATED
+    return for_reader(item["rule"], hidden) if isinstance(item, Mapping) and _nonblank(item.get("rule")) else RULE_NOT_STATED
 
 
 def _behavior_fields(item: Any, hidden: Optional[Collection[str]]) -> dict[str, str]:
     """The Behavior Check symptoms in full: only ``input`` / ``observed`` / ``expected``, never another key."""
     if not isinstance(item, Mapping) or not any(isinstance(item.get(k), str) for k in BEHAVIOR_SYMPTOMS):
         return {"finding": WITHHELD_UNSTRUCTURED}
-    return {k: _barrier(item[k], hidden) if isinstance(item.get(k), str) and item[k].strip() else RULE_NOT_STATED
+    return {k: for_reader(item[k], hidden) if isinstance(item.get(k), str) and item[k].strip() else RULE_NOT_STATED
             for k in BEHAVIOR_SYMPTOMS}
 
 
@@ -273,7 +274,7 @@ def _repro_fields(item: Mapping[str, Any], hidden: Optional[Collection[str]]) ->
     if "repro_detail" not in item:
         return {"repro_detail": REPRO_NOT_RECORDED} if recorded_severity(item) == "blocking" else {}
     detail, problems = item["repro_detail"], repro_detail_failures(item["repro_detail"])
-    out = {f"repro_detail.{k}": _barrier(detail[k], hidden) for k in REPRO_DETAIL_FIELDS
+    out = {f"repro_detail.{k}": for_reader(detail[k], hidden) for k in REPRO_DETAIL_FIELDS
            if isinstance(detail, Mapping) and _nonblank(detail.get(k))}
     return {**out, "repro_detail": f"unavailable: malformed ({'; '.join('repro_detail' + p for p in problems)})"} \
         if problems else out
@@ -285,9 +286,9 @@ def _fields(lane: str, item: Any, hidden: Optional[Collection[str]]) -> dict[str
     if lane == "behavior":
         return _behavior_fields(item, hidden)
     if not isinstance(item, Mapping):
-        return {"finding": _barrier(item, hidden) if isinstance(item, str) else NOT_TEXT}
+        return {"finding": for_reader(item, hidden) if isinstance(item, str) else NOT_TEXT}
     names = ("severity", *CODE_EVIDENCE, *(CAUSE_FIELDS if lane == "code" else ("message",)))
-    out = {k: _barrier(item[k], hidden) if isinstance(item[k], str) else NOT_TEXT for k in names if k in item}
+    out = {k: for_reader(item[k], hidden) if isinstance(item[k], str) else NOT_TEXT for k in names if k in item}
     out.update({"severity": item["severity"] if item["severity"] in SEVERITIES else CLASS_INVALID} if "severity" in item
                else {})
     out.update(_repro_fields(item, hidden) if lane == "code" else {})
@@ -341,7 +342,7 @@ def _status_reports(finding_id: str, source: Mapping[str, Any], verdicts: Sequen
         evidence = (f"unavailable: the report lists this id {len(mine)} times" if len(mine) > 1
                     else "unavailable: no evidence recorded" if not _nonblank(one.get("evidence"))
                     else WITHHELD_BEHAVIOR_STATUS if v["lane"] == "behavior"
-                    else _barrier(one["evidence"], hidden_names(one, restricted_names)))
+                    else for_reader(one["evidence"], hidden_names(one, restricted_names)))
         relation, run = _seen(v, source, finding_id)  # not the selected run: what that run (unknown: nothing) recorded
         out += [{"card_id": v["card_id"], "run_id": v["run_id"], "lane": v["lane"], "round": v["round"],
                  "head_sha": v["head_sha"], "status": status, "evidence": evidence, "relation": relation,
@@ -670,20 +671,36 @@ def is_advisory(lane: str, item: Any) -> bool:
         and recorded_severity(item) == "non-blocking"
 
 
-def prior_findings(ledger: Mapping[str, Any], lane: str, recorded: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The ledger's ``open`` entries of ``lane`` (``code`` or ``behavior``), in ledger order, each with its
-    ``recorded`` finding (`recorded_findings`; an id missing there raises ``KeyError``) and that finding's
-    ``severity`` (`recorded_severity`)."""
-    return [{**e, "recorded": recorded[e["id"]], "severity": recorded_severity(recorded[e["id"]])}
-            for e in ledger.get("entries") or [] if e["lane"] == lane and e["status"] == "open"]
+def prior_findings(ledger: Mapping[str, Any], lane: str, recorded: Mapping[str, Any], *,
+                   restricted_names: Optional[Sequence[str]]) -> list[dict[str, Any]]:
+    """Open entries in ledger order. Severity comes from the original, never from the reader's copy."""
+    out = []
+    for e in ledger.get("entries") or []:
+        if e["lane"] != lane or e["status"] != "open":
+            continue
+        item = recorded[e["id"]]
+        entry = {**e, "severity": recorded_severity(item)}
+        hidden = hidden_names(item, restricted_names)
+        if lane == "behavior":
+            # Even an old report with extra fields may only return this lane's own symptoms.
+            if isinstance(item, str):
+                entry["recorded"] = for_reader(item, names=hidden)
+            elif isinstance(item, Mapping):
+                entry["recorded"] = for_reader({k: v for k, v in item.items()
+                                                if k in ("kind", "severity", "rule", *BEHAVIOR_SYMPTOMS)
+                                                and isinstance(v, str)}, hidden)
+        elif hidden is not None and not contains_holdout_reference(raw := json.dumps(item)) and WITHHELD_BARRIER not in raw:
+            # Keep the structure and every safe field even if today's listing hides a probe.
+            entry["recorded"] = for_reader(item, hidden)
+        # Otherwise use only the already projected rule and details, never the source JSON.
+        out.append(entry)
+    return out
 
 
 def _prior_text(entry: Mapping[str, Any]) -> str:
-    """The finding as recorded, as one line of JSON (ASCII-escaped, so it cannot break the line); a Code Check Card
-    whose recorded finding mentions a holdout gets the ledger's barrier-checked projection instead."""
-    recorded = json.dumps(entry["recorded"], sort_keys=False, default=str)
-    if entry["lane"] == "behavior" or not contains_holdout_reference(recorded):
-        return f"recorded: {recorded}"
+    """One line, only from the copy prepared for this lane."""
+    if "recorded" in entry:
+        return f"recorded: {json.dumps(entry['recorded'], default=str)}"
     details = "".join(f"; {' '.join(k.split())}: {' '.join(v.split())}" for k, v in entry["details"].items())
     return f"rule: {' '.join(entry['rule'].split())}{details}"
 

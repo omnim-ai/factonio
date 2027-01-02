@@ -71,6 +71,7 @@ class TestQuestions(unittest.TestCase):
     def land(self, number: int) -> str:
         terms = dict(kind="land", slug="acme-svc", repo="acme/svc", workstream="repo:acme-svc", surface="cli",
                      change_id=number, head=f"{number:040x}", branch=f"fix-{number}", base="main", host="github.com",
+                     target="github.com/acme/svc", base_sha="b" * 40, fetch=None, card_id=None,
                      source="acme/svc", method="squash", delete_branch=False, allow_stacked_merge=False,
                      allow_patch_continuity=False, initial={"authorization": {"checks": [], "verify_state": "pass"}})
         return decisions.ask("repo:acme-svc", "land", terms, None)["question_id"]

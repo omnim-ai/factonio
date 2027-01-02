@@ -215,7 +215,7 @@ def record_gate_row(
     try:
         written = ledger.append(f"repo:{slug}", changed)
     except ledger.LedgerUnavailable as exc:
-        logger.warning("The merge gate of %s was read but not recorded: %s", slug, exc)
+        logger.warning("The merge gate was read but not recorded: %s", type(exc).__name__)
         return None
     return written[0].data if written else None
 
@@ -415,7 +415,7 @@ def capture_change_gate_snapshot(repo_spec: str, change_id: Any, gate: dict[str,
         entry = get_repo(repo_spec)
         full_repo = str(entry["repo"]) if entry else normalize_repo(repo_spec)[0]
     except (KeyError, ValueError) as exc:
-        logger.debug("factonio gate snapshot: capture skipped: %s", exc)
+        logger.debug("factonio gate snapshot: capture skipped: %s", type(exc).__name__)
         return None
     return capture_gate_result(entry, full_repo, change_id, gate, source=source)
 
@@ -437,7 +437,7 @@ def capture_gate_result(entry: Optional[Mapping[str, Any]], full_repo: str, chan
             entry_has_required_checks=identity.get("has_required_checks"), source=source,
         )
     except (KeyError, TypeError, ValueError, OSError) as exc:
-        logger.debug("factonio gate snapshot: capture skipped: %s", exc)
+        logger.debug("factonio gate snapshot: capture skipped: %s", type(exc).__name__)
         return None
 
 

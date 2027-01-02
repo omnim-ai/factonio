@@ -15,11 +15,12 @@ from ..foundation.confined_fs import observed_absent, read_confined
 from ..foundation.run_files import DOCUMENT_MAX_BYTES
 from ..foundation.store_kanban import WORKSTREAM_SELECT, query_workstream_cards, read_task_row, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, barrier_text, hidden_names
+from ..foundation.private_text import for_reader, for_record
+from ..verification.decision_host import terms_digest
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
 from ..ledger.builds import builds
 from ..ledger.observations import design_assignments, handoff, observations
 from ..ledger.questions import questions
-from ..verification.decision_host import terms_digest
 from ..verification.plan_review import (
     AUTO, CANDIDATE, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, PlanUnavailable, Producer, due_design,
     linked_design, newest_completed,
@@ -60,7 +61,7 @@ def _files(stream: str, design: DesignFacts) -> dict[str, Any]:
                 limit = DOCUMENT_MAX_BYTES if path == directory / "DESIGN.md" else _PICTURE_MAX_BYTES
                 data = read_confined(root, str(path.relative_to(root)), limit + 1)
                 if len(data) > limit:
-                    raise PlanRefused(f"The Design file {barrier_text(name, hidden_names([name], restricted_scenario_names(stream)))} is larger "
+                    raise PlanRefused(f"The Design file {for_reader(name, restricted_scenario_names(stream))} is larger "
                                       f"than {limit >> 20} MB. Make it smaller, then hand over the Design again.")
                 if path == directory / "DESIGN.md" and not data.strip():
                     raise PlanRefused("Write a nonblank DESIGN.md before handing over the Design.")
@@ -71,8 +72,10 @@ def _files(stream: str, design: DesignFacts) -> dict[str, Any]:
         raise PlanRefused("Write the Design files before handing over the Design.") from exc
     if "DESIGN.md" not in files:
         raise PlanRefused(f"Design Card {design.card_id} needs its own readable DESIGN.md.")
-    hidden = hidden_names(list(files), restricted_scenario_names(stream))
-    return dict(files=terms_digest(files), names=[barrier_text(name, hidden) for name in sorted(files)])
+    hidden = restricted_scenario_names(stream)
+    # Public filenames and already-keyed contents retain the existing file-set checksum.
+    mark = terms_digest(files) if for_record(files) == files else private_digest(files)
+    return dict(files=mark, names=[for_reader(name, hidden) for name in sorted(files)])
 
 
 def record_design(card_id: str, run_id: int) -> None:
@@ -86,7 +89,8 @@ def record_design(card_id: str, run_id: int) -> None:
                 repository=asked["repository"], unit=None, version=design.version, key=design.key, role=design.kind, arena=design.arena_id)
     if design.kind != CANDIDATE:
         data.update(_files(stream, design))
-    ledger.append(stream, lambda events: handoff(events, data, closed=row["status"] in INACTIVE_CARD_STATUSES))
+    mark = private_digest({k: v for k, v in data.items() if k != "names"})  # files pins names and bytes
+    ledger.append(stream, lambda events: handoff(events, data, original_mark=mark, closed=row["status"] in INACTIVE_CARD_STATUSES))
 
 
 def _designs(events: list[ledger.Event], version: str = "", pending: list[dict[str, Any]] | None = None) -> list[DesignFacts]:

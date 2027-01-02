@@ -8,9 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional, Union
 
-from ..foundation.run_files import Scenarios
 from ..foundation.store_kanban import task_workstream
-from ..foundation.vocabulary import contains_holdout_reference, hidden_names, names_any
 from .definition import Definition
 from .panel import classify_phase, parse_arena_tag, parse_workstream_mode
 from .panel_parts.stamps import card_header_block, parse_json_list
@@ -49,7 +47,7 @@ class HandoffState:
     definition: Optional[Definition] = None
     problem: str = ""
     report_ok: bool = False
-    scenario_entries: Scenarios = ()
+    scenario_entries: tuple[tuple[str, str], ...] = ()
     promise_approved: bool = False
 
 
@@ -86,15 +84,6 @@ def define_card_from_row(row: Mapping[str, Any], *, requested_mode: str | None =
         unit=unit, isolated=row.get("workspace_kind") == "worktree",
         run_started_at=row.get("run_started_at"), escaped="\nEscaped from:" in card_header_block(body),
     )
-
-
-def references_scenarios(text: str, scenario_dir: Path, entries: Scenarios) -> bool:
-    needles = {str(scenario_dir)}
-    for rel, kind in entries:
-        if kind != "dir":
-            needles.update((rel, rel.rsplit("/", 1)[-1]))
-    names = hidden_names((), needles)
-    return names is None or contains_holdout_reference(text) or names_any(text, names)
 
 
 UNREADABLE, UNFINISHED = "unreadable", "unfinished"

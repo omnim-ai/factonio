@@ -6,14 +6,13 @@ import re
 from typing import Any
 
 from ..foundation.vocabulary import is_utf8_text
-from ..ledger.events import stored_text
 from ..ledger.questions import FIELDS
 
 
 def text(value: Any, field: str) -> str:
     if not is_utf8_text(value) or not value.strip() or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value):
         raise ValueError(f"{field} needs nonempty text without control characters.")
-    return stored_text(value.strip(), "orchestrator")
+    return str(value.strip())
 
 
 def terms(args: dict[str, Any]) -> dict[str, Any]:

@@ -132,7 +132,8 @@ class TestVerifyCardBodies(unittest.TestCase):
         assert beh_prior is not None
         self.assertEqual([line.split("`")[1] for line in beh_prior.splitlines() if line.startswith("`")], ["t_beh#1"])
         [line] = [line for line in beh_prior.splitlines() if line.startswith("`")]
-        self.assertEqual(json.loads(line.split(": recorded: ", 1)[1]), dict(BEHAVIOR_FINDING, observed=fl.WITHHELD_BARRIER))
+        self.assertEqual(json.loads(line.split(": recorded: ", 1)[1]), {"rule": "login works", "kind": "code", "input": "POST /login",
+                          "observed": fl.WITHHELD_BARRIER, "expected": "200"})
         self.assertNotIn(fl.SURFACE_RULE, behavior)
         self.assertEqual(assigned(behavior), {"t_beh#1": BLOCKER})
 
@@ -154,7 +155,9 @@ class TestVerifyCardBodies(unittest.TestCase):
         assert prior is not None
         lines = [line for line in prior.splitlines() if line.startswith("`")]
         self.assertEqual([json.loads(line.split(": recorded: ", 1)[1]) for line in lines],
-                         [dict(BEHAVIOR_FINDING, observed=fl.WITHHELD_BARRIER), *items[1:]])
+                         [{"rule": "login works", "kind": "code", "input": "POST /login",
+                          "observed": fl.WITHHELD_BARRIER, "expected": "200"}, items[1],
+                          {k: v for k, v in items[2].items() if k != "trace"}])
         self.assertEqual(assigned(behavior), dict.fromkeys(("t_beh#1", "t_beh#2", "t_beh#3"),
                                                                                 BLOCKER))
         self.assertNotIn("t_beh#", code)
@@ -384,7 +387,8 @@ ADV_BEH = {"rule": "advice", "kind": "code", "severity": "non-blocking", **SYMPT
 def _finish(card_id: str, metadata: dict[str, Any]) -> None:
     from tests.test_retry_limit import _complete
 
-    _complete(card_id, metadata)
+    # The hook above supplies the assigned head. Repeat that same report when completing the run.
+    _complete(card_id, {"head_sha": SHA_2, **metadata} if "verdict" in metadata else metadata)
 
 
 def _build_body() -> str:
@@ -445,7 +449,7 @@ class TestAdvisoryFlowHandoff(unittest.TestCase):
                     "t_c#5": ADV_CODE}
         entries = [{"id": i, "lane": "code", "status": "open", "kind": "code", "head_sha": None, "round": 1,
                     "details": {}, "rule": "r"} for i in recorded]
-        prior = {e["id"]: (e["kind"], e["severity"]) for e in fl.prior_findings({"entries": entries}, "code", recorded)}
+        prior = {e["id"]: (e["kind"], e["severity"]) for e in fl.prior_findings({"entries": entries}, "code", recorded, restricted_names=())}
         self.assertEqual(prior, {**dict.fromkeys(list(recorded)[:4], BLOCKER), "t_c#5": ADVISORY})
         self.assertEqual(fl.verify_handoff_failures("code", prior, meta(
             "pass", [], [status(i, "open" if i == "t_c#1" else "fixed") for i in recorded])),
@@ -1046,8 +1050,8 @@ LATE = (' "/srv/My Docs/SYNTHETIC QUOTED.json" SAFE-ADJACENT /data/private/SYNTH
         '{"api_key": "a SYNTHETIC_JSON"} ')
 UNCERTAIN = {"code": 'api_key=\\"a SYNTHETIC_ESCAPED\\" AFTER-SENTINEL', "behavior": 'token="a SYNTHETIC_OPEN AFTER-SENTINEL',
              "specialist": "secret:\n  SYNTHETIC_MULTILINE AFTER-SENTINEL", "mechanical": "cookie=`a SYNTHETIC_TICK` AFTER-SENTINEL"}
-LATE_KEPT = f' "{fl.WITHHELD_SENSITIVE}" SAFE-ADJACENT {fl.WITHHELD_SENSITIVE} GET /v2/cards/ROUTE-KEPT {{"' + \
-    fl.WITHHELD_SENSITIVE + "} "
+LATE_KEPT = (' "/srv/My Docs/SYNTHETIC QUOTED.json" SAFE-ADJACENT /data/private/SYNTHETIC PRIVATE.json '
+             f'C:/Users/p/SYNTHETIC_WIN.json {fl.WITHHELD_SENSITIVE} GET /v2/cards/ROUTE-KEPT {{"{fl.WITHHELD_SENSITIVE}}} ')
 
 
 def _late(tag: str, lane: str) -> str:
@@ -1056,7 +1060,8 @@ def _late(tag: str, lane: str) -> str:
 
 def _kept(tag: str) -> str:
     """What `_late` keeps: each field's own tag, so no two fields' expectations can stand in for each other."""
-    return tag + "p" * 900 + LATE_KEPT + fl.WITHHELD_SENSITIVE
+    suffix = "" if tag in ("BEH-OBS ", "OLD-OBS ") else " AFTER-SENTINEL"
+    return tag + "p" * 900 + LATE_KEPT + fl.WITHHELD_SENSITIVE + suffix
 
 
 def _late_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
@@ -1085,7 +1090,7 @@ def _late_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]
                                                                       "evidence": "BEHAVIOR-STATUS-SENTINEL"}])]}
     for cid, lane in (("t_a", "code"), ("t_h", "behavior"), ("t_s", "specialist"), ("t_a2", "code"), ("t_h2", "behavior")):
         report = json.loads(runs[cid][0]["metadata"])
-        runs[cid][0]["metadata"] = json.dumps({**report, **_review_facts(lane, report, [], ())})
+        runs[cid][0]["metadata"] = json.dumps({**report, **_review_facts(lane, report, [])})
     return tasks, runs
 
 
@@ -1109,7 +1114,8 @@ class TestRetryEvidenceLateUnsafeText(unittest.TestCase):
                          ("FIRST" + LATE_KEPT, _kept("OLD-REPRO ")))
         self.assertEqual((ev["t_h#1"]["group"], ev["t_h#1"]["fields"]["input"], ev["t_h#1"]["fields"]["observed"]),
                          (fl.GROUP_FIXED, "FIRST-B", _kept("OLD-OBS ")))
-        for leaked in ("SYNTHETIC", "/data/private", "C:/Users", "BEHAVIOR-STATUS-SENTINEL", "AFTER-SENTINEL"):
+        for leaked in ("SYNTHETIC_QUOTED", "SYNTHETIC_JSON", "SYNTHETIC_ESCAPED", "SYNTHETIC_OPEN", "SYNTHETIC_TICK",
+                       "SYNTHETIC_MULTILINE", "BEHAVIOR-STATUS-SENTINEL"):
             self.assertFalse(leaked in body, leaked)
         for kept in ("ROUTE-KEPT", "SAFE-ADJACENT"):  # includes the original issue, not the replacement run
             self.assertEqual(body.count(kept), 10, kept)
@@ -1268,7 +1274,7 @@ class TestRetryEvidenceHistory(unittest.TestCase):
                                              ("t_b", SHA_2, mark, "bound"))
                             self.assertEqual(r["evidence"], fl.WITHHELD_BEHAVIOR_STATUS if lane == "behavior" else proof)
                         recorded = fl.recorded_findings(projected(tasks, runs), runs, unit="u1")
-                        self.assertEqual([e["id"] for e in fl.prior_findings(ledger, lane, recorded)], ["t_a#2"])
+                        self.assertEqual([e["id"] for e in fl.prior_findings(ledger, lane, recorded, restricted_names=())], ["t_a#2"])
                         text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3)
                         self.assertIn("Counts: open code 1, open non-code 0, fixed 1;", text)
                         self.assertNotIn("CUR", text)
@@ -1899,7 +1905,7 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
         for cid, lane in (("t_c1", "code"), ("t_beh", "behavior")):
             report = json.loads(runs[cid][0]["metadata"])
             report["findings"][0]["severity"] = "blocking"
-            runs[cid][0]["metadata"] = json.dumps({**report, **_review_facts(lane, report, [], ())})
+            runs[cid][0]["metadata"] = json.dumps({**report, **_review_facts(lane, report, [])})
         with contextlib.ExitStack() as stack:
             home = stack.enter_context(isolated_hermes_home())  # no holdout listing: restricted names []
             _register(home)

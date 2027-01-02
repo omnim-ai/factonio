@@ -108,6 +108,18 @@ class TestStatusWatchdogFinding(unittest.TestCase):
         self.assertNotEqual(second["run_id"], first["run_id"])
         self.assertNotEqual(second["key"], first["key"])
 
+    def test_watchdog_does_not_redirect_a_private_session(self):
+        with isolated_hermes_home() as home:
+            now = time.time()
+            db = _seed(home, now)
+            with _kanban_conn(db) as conn:
+                conn.execute("UPDATE tasks SET session_id = '/home/ann/private' WHERE id = 't_stale'")
+            ctx = _FakeCtx()
+            with self.assertLogs('factonio.watchdog', level='WARNING') as logs:
+                self.assertEqual(_tick(ctx, db, home, now)['alerts'], [])
+            self.assertEqual(ctx.events, [])
+            self.assertNotIn('ann/private', str(logs.output))
+
     def test_status_reads_leave_tick_deduplication_untouched(self):
         with isolated_hermes_home() as home:
             now = time.time()

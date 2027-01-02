@@ -31,10 +31,8 @@ from ..foundation.ports import (
     MAX_REPORT_FINDINGS, EventPresence, FileLineCoverage, JourneyContract, ReportConfig, ReportFinding,
     ReportParseError, ReportSummary, ReportThreshold, RequiredEvent,
 )
-# `scrub_public` comes through `registries` (its documented re-export) so this module keeps the Stable Dependencies
-# balance with `runtime` after adding `git_cli` for `changed_lines`.
 from ..foundation.registries import (
-    MAX_QUARANTINE_HORIZON_DAYS, REPORT_PARSER_REGISTRY, scrub_public, validate_report_config,
+    MAX_QUARANTINE_HORIZON_DAYS, REPORT_PARSER_REGISTRY, validate_report_config,
 )
 from .journey_eval import evaluate_journeys
 
@@ -64,8 +62,8 @@ def _num(value: Optional[float]) -> str:
 def report_text(value: Any) -> str:
     """``value`` as single-line, Information-Barrier scrubbed text of at most `MAX_REPORT_TEXT` characters (every
     non-printable character, newlines included, collapses into one space)."""
-    text = str(scrub_public(" ".join("".join(ch if ch.isprintable() else " " for ch in str(value)).split())))
-    return text if len(text) <= MAX_REPORT_TEXT else text[:MAX_REPORT_TEXT - 1].rstrip() + _ELLIPSIS
+    from .diagnostics import report_line
+    return report_line(str(value), MAX_REPORT_TEXT, _ELLIPSIS)
 
 
 def _published(parser_id: str) -> dict[str, ReportThreshold]:

@@ -12,8 +12,22 @@ from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import REASONING_EFFORT_LEVELS
 
 
-def json_ok(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, default=str)
+def json_ok(payload: dict[str, Any], *, workstream: Any) -> str:
+    from ..trail.readers import UnavailableAction, local_reply
+
+    # Include strings from default=str and tuple elements in the structured projection.
+    data = json.loads(json.dumps(payload, default=str))
+    try:
+        shown = local_reply(data, workstream if isinstance(workstream, str) else None, check_actions=True)
+    except UnavailableAction as exc:
+        if data.get("ok") is True and data.get("task_id") and data.get("subscribed") is not None:
+            # Admission has committed. Do not invite a second creation or return an unusable identifier.
+            return json.dumps({"ok": True, "message": "Card created. " + str(exc)})
+        return json.dumps({"ok": False, "error": str(exc)})
+    if "ok" in data and "ok" not in shown:
+        from ..foundation.vocabulary import WITHHELD_BARRIER
+        return json.dumps({"ok": False, "error": WITHHELD_BARRIER})
+    return json.dumps(shown)
 
 
 def refusal_fields(exc: Any) -> dict[str, Any]:
@@ -22,8 +36,13 @@ def refusal_fields(exc: Any) -> dict[str, Any]:
     return {"workstream": getattr(exc, "workstream", None), "blocked_by": blocked_by} if blocked_by else {}
 
 
-def json_err(exc: Exception) -> str:
-    return json.dumps({"ok": False, **refusal_fields(exc), "error": str(exc)})
+def json_err(exc: Exception, *, workstream: Any) -> str:
+    from ..foundation.run_files import AmendmentSourceUnavailable
+
+    if type(exc) is AmendmentSourceUnavailable:
+        # Do not retry an interrupted inventory just to display a fixed refusal.
+        return json.dumps({"ok": False, "error": str(exc)})
+    return json_ok({"ok": False, **refusal_fields(exc), "error": str(exc)}, workstream=workstream)
 
 
 def limit_refusal(exc: Any) -> dict[str, Any]:

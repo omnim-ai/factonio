@@ -24,9 +24,9 @@ from ..foundation.validators import (
     validate_unit_slug,
 )
 from ..foundation.vocabulary import (
-    DEFAULT_HOOK_TIMEOUT as DEFAULT_HOOK_TIMEOUT, DEPRECATED_HOOK_KINDS, GAP_IDS, HOLDOUT_REDACTED,
+    DEFAULT_HOOK_TIMEOUT as DEFAULT_HOOK_TIMEOUT, DEPRECATED_HOOK_KINDS, GAP_IDS,
     HOOK_KINDS as HOOK_KINDS, V4_ONLY_HOOK_KINDS, is_utf8_text,
-    is_v3_plus_manifest as is_v3_plus_manifest, redact_holdout_text, scrub_public,
+    is_v3_plus_manifest as is_v3_plus_manifest,
 )
 from .dep_policy import normalize_dep_cache_receipt, unpruned_trees
 from .schema_parts.constants import (
@@ -86,10 +86,11 @@ from .schema_parts.hook_rules import (
 from .schema_parts.resource_request import ResourceError, parse_request
 from .schema_parts.run_text import (
     BAD_SCENARIO_ENTRIES_ERROR, CONTAINER_CACHE_PREFIX, CONTAINER_CACHE_ROOT_RE, ENV_EXIT_CODES,
-    MAX_SHOWN_MUTATION_PATHS, PUBLIC_EXCERPT_CHARS, SCENARIO_DIR_PLACEHOLDER, SENSITIVITY_PROBE_KEYS,
-    carried_pack_ids, is_ignored_scenario_dir, replace_longest_first, scope, scrub_worktree_paths,
+    MAX_SHOWN_MUTATION_PATHS as MAX_SHOWN_MUTATION_PATHS, PUBLIC_EXCERPT_CHARS as PUBLIC_EXCERPT_CHARS,
+    SENSITIVITY_PROBE_KEYS,
+    carried_pack_ids, is_ignored_scenario_dir, scope,
     FORMAL_STATUS_RANK as FORMAL_STATUS_RANK, GATE_LIST_KEYS as GATE_LIST_KEYS,
-    IGNORED_SCENARIO_SUBDIRS as IGNORED_SCENARIO_SUBDIRS, WORKTREE_PLACEHOLDER as WORKTREE_PLACEHOLDER,
+    IGNORED_SCENARIO_SUBDIRS as IGNORED_SCENARIO_SUBDIRS,
     unchecked_gate as unchecked_gate, watched_file_warnings as watched_file_warnings,
 )
 
@@ -694,52 +695,6 @@ def resolve_unit_scenario_scope(
         return scope(clean, "flat")
     return scope(clean, "missing", error=(f"unit_scenarios_missing: no scenario directory for unit '{clean}' in the "
                                            f"unit-partitioned scenario directory"))
-
-
-# --- Mechanical Verification public diagnostics: temp-path scrubbing and excerpt-only barrier redaction ----------------------------
-
-def sanitize_public_excerpt(text: str, *, worktree_paths: Sequence[str] = (), hidden: Sequence[str] = (),
-                            limit: int = PUBLIC_EXCERPT_CHARS) -> str:
-    """A barrier-safe excerpt of ``text`` of at most ``limit`` chars: hidden scenario paths become ``[scenario-dir]``
-    and temp checkout paths ``[worktree]``, and the WHOLE excerpt is redacted (``[redacted]``) when it references a
-    holdout. Redaction runs on the full text before truncation, so clipping can never split a sensitive token into
-    an undetected partial leak."""
-    text = scrub_worktree_paths(replace_longest_first(str(text), hidden, SCENARIO_DIR_PLACEHOLDER), worktree_paths)
-    folded = redact_holdout_text(text)
-    if folded == HOLDOUT_REDACTED:
-        return HOLDOUT_REDACTED
-    return str(scrub_public(redact_holdout_text(folded[:max(0, limit)])))
-
-
-def format_setup_failure_error(*, exit_code: Optional[int], timed_out: bool, timeout: int | float,
-                               first_output_line: str = "", worktree_paths: Sequence[str] = (),
-                               hidden: Sequence[str] = (), limit: int = PUBLIC_EXCERPT_CHARS,
-                               label: str = "setup_command") -> str:
-    """The public error of a setup ``label`` (``setup_command`` or ``setup_steps[N]``) that exited nonzero or timed
-    out; only the first-output-line excerpt is ever redacted, so the exit-code / timeout diagnostic always survives."""
-    why = f"timed out after {timeout:g}s" if timed_out else f"exited with code {exit_code}"
-    text = f"{label} {why}; Mechanical Verification failed fast before Doctor, hooks and read-only probes"
-    if not str(first_output_line).strip():
-        return text
-    excerpt = sanitize_public_excerpt(str(first_output_line).strip(), worktree_paths=worktree_paths, hidden=hidden,
-                                      limit=limit)
-    return f"{text} (first output line: {excerpt})"
-
-
-def _public_mutation_path(path: Any, worktree_paths: Sequence[str], hidden: Sequence[str]) -> str:
-    if not is_utf8_text(path) or not path.isprintable():
-        return HOLDOUT_REDACTED
-    return sanitize_public_excerpt(path, worktree_paths=worktree_paths, hidden=hidden)
-
-
-def sanitize_mutation_paths(paths: Sequence[str], *, worktree_paths: Sequence[str] = (), hidden: Sequence[str] = (),
-                            max_items: int = MAX_SHOWN_MUTATION_PATHS) -> str:
-    """Up to ``max_items`` sorted unique ``paths`` (then ``(+N more)``), each sanitized on its own: an unprintable,
-    non-UTF-8 or holdout-referencing path becomes ``[redacted]`` without erasing the others or the enclosing error."""
-    unique = sorted({str(p) for p in paths})
-    shown = ", ".join(_public_mutation_path(p, worktree_paths, hidden) for p in unique[:max(0, max_items)])
-    more = len(unique) - max(0, max_items)
-    return shown + (f" (+{more} more)" if more > 0 else "")
 
 
 def cache_env_subpaths(cache_env: Any) -> dict[str, str]:

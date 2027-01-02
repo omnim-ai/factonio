@@ -1122,7 +1122,7 @@ class TestRetryGrouping(unittest.TestCase):
         self.assertEqual(observation_workstream_repos([card], {}, repos), {"w": "acme-svc"})
         split = {**card, "body": "- Repository: `acme/svc`\n- Repository: `demo/app`\n"}
         self.assertIsNone(resolve_workstream_repo("w", [split], None, repos))
-        tainted = {**card, "body": "- Repository: `acme/svc`\n- Repository: `acme/holdout`\n"}
+        tainted = {**card, "body": "- Repository: `acme/svc`\n- Repository: `holdout/svc`\n"}
         self.assertIsNone(resolve_workstream_repo("w", [tainted], "acme-svc", repos))
 
 

@@ -186,6 +186,14 @@ def acceptance_file_path(workstream: str) -> Path:
     return run_data_dir(workstream) / "acceptance.md"
 
 
+def stable_digest(text: str) -> str:
+    """A plain digest, as every earlier version recorded it, so what it pinned still holds after an update. Text that holds something
+    private gets the keyed one: a plain digest of it could be guessed."""
+    import hashlib
+    from ...foundation.private_text import for_record
+    return hashlib.sha256(text.encode()).hexdigest() if for_record(text) == text else private_digest(text)
+
+
 def private_digest(value: Any) -> str:
     """The fingerprint of text that may hold something the ledger withholds, or of a JSON value with such text. Equal texts are
     equal and different ones differ, as with a plain digest. But the record shows everything around what it withholds, so a

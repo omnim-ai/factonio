@@ -628,7 +628,7 @@ class TestAuthorityHttp(unittest.TestCase):
         host = FakeHost()
         with owner_home(host) as home:
             with self.assertRaises(dh.DecisionRefused) as refused:
-                dh.open_probe(owner_cli(), driver_session="agent:main:local:dm:holdout-x")
+                dh.open_probe(owner_cli(), driver_session="agent:main:local:dm:holdout/x")
             self.assertEqual(trail_rows(home), [])
             kept = dh.open_probe(owner_cli(), driver_session="agent:main:local:dm:local-1")
             stored = dh.store.read_probe(kept["id"])["probe"]["evidence"]["driver_session"]

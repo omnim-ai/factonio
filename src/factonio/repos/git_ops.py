@@ -14,12 +14,9 @@ from typing import Any, Iterable, Mapping, Optional
 
 from ..foundation.git_cli import (
     MANAGED_WORKTREES_DIR,
-    clean_git_env,
     dirty_status_entries,
     git_err,
-    run_gh,
     run_git,
-    run_git_lookup,
 )
 from ..foundation.validators import (
     DEFAULT_GITHUB_HOST,
@@ -39,13 +36,6 @@ LOCAL_ONLY_ERROR = (
     "{repo} is a local-only repository (no GitHub remote): {op} is unavailable; verify a local branch with "
     "branch + head_sha instead"
 )
-
-
-def run_gh_default(
-    args: list[str], *, cwd: Optional[Path] = None, timeout: int = 30, host: Optional[str] = None
-) -> subprocess.CompletedProcess[str]:
-    """Default `gh` runner, bound as the facade seam ``factonio.repos._run_gh``."""
-    return run_gh(args, cwd=cwd, timeout=timeout, host=host)
 
 
 # One local-only predicate shared with `config.resolve_publish_policy`, so the two can never diverge.
@@ -85,21 +75,6 @@ def gh_api_args(args: list[str], host: Optional[str]) -> list[str]:
 def gh_call_kwargs(host: Optional[str], **kwargs: Any) -> dict[str, Any]:
     """``_run_gh`` keyword arguments; ``host`` is omitted when ``None`` so fixed-signature seams keep working."""
     return {**kwargs, "host": host} if host is not None else dict(kwargs)
-
-
-def run_git_default(
-    args: list[str],
-    *,
-    cwd: Path,
-    input_text: Optional[str] = None,
-    timeout: int = 30,
-) -> subprocess.CompletedProcess[str]:
-    """Default `git` runner, bound as the facade seam ``factonio.repos._run_git``. Every call targets its explicit
-    ``cwd``, so an inherited ``GIT_DIR`` / ``GIT_WORK_TREE`` (e.g. from a Git hook) never redirects it. A remote lookup
-    (``ls-remote``) runs without a terminal and its timeout also ends the transport helper it started."""
-    if args[:1] == ["ls-remote"]:
-        return run_git_lookup(args, cwd=cwd, timeout=timeout, env=clean_git_env())
-    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, env=clean_git_env())
 
 
 def run_git_ro_default(args: list[str], *, cwd: Path, timeout: int = 30) -> subprocess.CompletedProcess[str]:

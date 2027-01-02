@@ -6,14 +6,12 @@ from typing import Any, Callable
 
 from ..arena.arena.manifests import runs_root
 from ..config.config import live_plan_approval
-from ..foundation.run_files import scan_scenarios
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event
 from ..ledger.events import recorded
 from ..ledger.questions import Conflict, NoteNeeded
 from ..projections.plan_source import plan_excerpt
-from ..verification.define_outputs import references_scenarios
 from ..verification.plan_review import (
     APPROVE, ASK, AWAITING, CHOICE_EFFECTS, HELD, HOLD, REQUEST_CHANGES, Plan, PlanRefused, PlanUnavailable,
     Producer, build_refusal, feedback_failure, plan_state, review_command,
@@ -42,16 +40,23 @@ def review_stamp(stream: str) -> tuple[Any, ...]:
     return tuple(stamp)
 
 
-def check_note(stream: str, note: str, *, exact: bool) -> None:
-    """A worker reads the owner's note, so it never names what that worker is checked against. ``exact``: it is handed on
-    as written, so what the record would replace is refused instead."""
+def check_note(stream: str, note: str, *, exact: bool) -> str:
+    """The worker receives the saved note, never the owner's withheld text."""
+    from ..foundation.private_text import for_reader
     if not note or stream.startswith("repo:"):
-        return
-    if exact and (failure := feedback_failure(note)):
-        raise ValueError(failure)
+        return str(for_reader(note, names=()))
+    from ..foundation.run_files import private_names
     directory = runs_root() / safe_workstream_dirname(stream) / "holdout"
-    if references_scenarios(note, directory, scan_scenarios(directory)):
-        raise ValueError("A note cannot name private verification material.")
+    try:
+        names: list[str] | None = [name.rsplit("/", 1)[-1] for name, kind in private_names(directory) if kind != "dir"]
+    except OSError:
+        if exact:
+            raise StateUnknown("Cannot check the scenario directory. Try again.", stream) from None
+        names = None
+    shown = str(for_reader(note, names))
+    if exact and (failure := feedback_failure(shown, projected=True)):
+        raise NoteNeeded(failure)
+    return shown
 
 
 def plan_terms(f: dict[str, Any]) -> dict[str, Any]:
@@ -98,11 +103,11 @@ def plan_change_effect(plan: Plan, finished: Callable[[str], bool]) -> str | Non
 PLAN_NOTE_NEEDED = '"Change plan" needs a note. A reason why is required. Nothing was recorded.'
 
 
-def check_plan_note(stream: str, note: str) -> None:
+def check_plan_note(stream: str, note: str) -> str:
     if not note.strip():
         raise NoteNeeded(PLAN_NOTE_NEEDED)
     try:
-        check_note(stream, note, exact=True)
+        return check_note(stream, note, exact=True)
     except ValueError as exc:
         raise NoteNeeded(str(exc)) from None
 
@@ -117,7 +122,8 @@ def prepare_plan_change(stream: str, events: list[Event], made: dict[str, Any], 
     version = made["digest"]
     for event in events:
         if event.type == "decision.made" and not event.cause and event.data["option"] == "change_plan" and event.data["digest"] == version:
-            if event.data["note"] != made["note"]:
+            from ..ledger.events import same_note
+            if not same_note(event.data, made):
                 raise Conflict("Already answered. A different note is not recorded.")
             previous.append(event)
             return
@@ -129,7 +135,9 @@ def prepare_plan_change(stream: str, events: list[Event], made: dict[str, Any], 
     if plan.version != version or not plan_change_effect(plan, finished):
         raise Conflict(changed)
     require_known_state(stream)
-    check_plan_note(stream, made["note"])
+    # decide already checked this note against the current scenario list before the append.
+    if not made["note"].strip():
+        raise NoteNeeded(PLAN_NOTE_NEEDED)
     made.update(repo=origin.data["repo"], session=starting_session(stream) or "",
                 facts=dict(repository=plan.target.repository, version=version, period=plan.checkpoint.period or ""))
 

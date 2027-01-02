@@ -365,11 +365,14 @@ def _publishing(policy: str) -> Iterator[tuple[_Delivery, dict[str, Any], list[s
                 pushes.append(args[-2])  # the resolved destination, never a remote name
             elif args[0] != "ls-remote":
                 return real(args, **kw)
+            elif args[:2] == ["ls-remote", "--heads"]:
+                return subprocess.CompletedProcess(args, 0, "", "")  # inspect every local commit as unpublished
             elif args[-1] != "refs/heads/main" and not pushes:
                 return subprocess.CompletedProcess(args, 2, "", "")
             return subprocess.CompletedProcess(args, 0, f"{sha}\t{args[-1]}\n" if args[0] == "ls-remote" else "", "")
 
         with mock.patch("factonio.repos._run_git", run), \
+                mock.patch("factonio.repos.push_messages.run_git_lookup", run), \
                 mock.patch("factonio.repos._run_gh", PublishGh(head=sha, create_rc=1)):
             yield fx, {**DIRECT, "repo": fx.fork.slug, "expected_head_sha": sha}, pushes
 

@@ -505,7 +505,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         cards = [_wire("d", "define", at=1)]
         cases = [
             ({"repo": "acme/web"}, ["acme/api"], "acme/web"),          # resolved pre-PR repo wins
-            ({"repo": "acme/holdout-x"}, ["acme/api"], None),          # tainted resolved value: fail closed
+            ({"repo": "holdout/scenario"}, ["acme/api"], None),          # tainted resolved value: fail closed
             ({"repo": "not a repo"}, ["acme/api"], None),              # malformed resolved value: fail closed
             ({"repo": None}, ["acme/api"], None),                      # served null is authoritative
             ({}, ["Acme/API"], "Acme/API"),                            # legacy meta: case-insensitive prefix
@@ -1099,14 +1099,14 @@ class TestWorkstreamsApi(unittest.TestCase):
             "ws-raw": (("", None), "Acme/Raw", "Acme/Raw"),                          # public unregistered path
             "acme-api-feature": (("", None), None, "acme/api"),                     # registered prefix
             "ws-none": (("", None), "unregistered-slug", None),
-            "ws-taint": ((stamp("acme/holdout-x"), None), "acme-api", None),        # no fallthrough past taint
+            "ws-taint": ((stamp("holdout/scenario"), None), "acme-api", None),        # no fallthrough past taint
             "ws-taint-slug": (("", None), "taint", None),                           # registered tainted repo
             "taint-feature": (("", None), None, None),                              # tainted registered prefix
         }
         with isolated_hermes_home() as home:
             data = self._seed_repo_board(home, {ws: c[0] for ws, c in cards.items()},
                                          {"acme-api": {"repo": "acme/api", "max_retries": 2},
-                                          "taint": {"repo": "acme/holdout-x"}})
+                                          "taint": {"repo": "holdout/scenario"}})
             for ws, (_card, slug, _want) in cards.items():
                 if slug:
                     _origin(ws, slug)
@@ -1133,9 +1133,10 @@ class TestWorkstreamsApi(unittest.TestCase):
     def test_pre_pr_repo_fails_closed_when_the_newest_trail_slug_is_tainted(self):
 
         slugs = {  # workstream: start_workstream slugs oldest-first, expected repo
-            "ws-newer-taint": (("acme-api", "acme/holdout-x"), None),  # no older public row stands in
-            "acme-api-taint": (("acme/holdout-x",), None),             # nor a valid registered prefix
-            "ws-older-taint": (("acme/holdout-x", "acme-api"), "acme/api"),
+            "ws-newer-taint": (("acme-api", "holdout/scenario"), None),  # no older public row stands in
+            "acme-api-taint": (("holdout/scenario",), None),  # nor a valid registered prefix
+            "acme-api-secret": (("acme/[withheld: secret or unsafe reference]",), None),
+            "ws-older-taint": (("holdout/scenario", "acme-api"), "acme/api"),
         }
         with isolated_hermes_home() as home:
             self._seed_repo_board(home, dict.fromkeys(slugs, ("", None)), {"acme-api": {"repo": "acme/api",
@@ -1150,7 +1151,7 @@ class TestWorkstreamsApi(unittest.TestCase):
             self.assertEqual({ws: e["repo"] for ws, e in page["workstreams"].items()}, expected)
             # No earlier acceptance can supply a budget in place of a tainted repository.
             self.assertEqual({ws: e["max_retries"] for ws, e in page["workstreams"].items()},
-                             {"ws-newer-taint": None, "acme-api-taint": 2, "ws-older-taint": 2})
+                             {"ws-newer-taint": None, "acme-api-taint": 2, "acme-api-secret": 2, "ws-older-taint": 2})
             self.assertNotIn("holdout", (json.dumps(summary) + json.dumps(page)).lower())
 
     def test_pre_pr_repo_fails_closed_on_each_unreadable_store(self):
@@ -1627,7 +1628,7 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             "t_ok": {"change_id": 7, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/7"},
         })
 
-    def test_countersign_rows_are_governing_with_supersession_and_a_path_free_projection(self):
+    def test_countersign_rows_keep_supersession_and_local_reason_but_not_worktree_metadata(self):
         ev = {"schema_version": 1, "repo": "omnim-ai/factonio", "forge": "github", "change_id": 7, "head_sha": "a" * 40,
               "base_branch": "main", "verify_card_ids": ["t_v0"], "panel_id": None, "verdicts": {"t_v0": "reject"},
               "panel_consensus": None, "live_state": "open", "worktree": "/srv/private/wt"}
@@ -1642,7 +1643,7 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
         forged = dict(first, card_id="t_v1", actor="worker", why="forged", evidence={**ev, "panel_id": "vp_abc"})
         rows["review_rejected"] = [public_governing_row(r) for r in (first, revoked, forged)]
         text += json.dumps(rows)
-        self.assertNotIn("/srv/private", text)
+        self.assertNotIn("/srv/private/wt", text)
         self.assertNotIn("countersign", rows, "free-form countersign notes are not governing rows")
         by_card = {(r["card_id"], r["result"]): r for r in rows["review_rejected"]}
         self.assertEqual(set(by_card), {("t_v0", "accepted"), ("t_v0", "take_back"), ("t_v1", "accepted")})
@@ -1651,7 +1652,7 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
         self.assertEqual(first["evidence"], {"change_id": 7, "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
                                              "verify_card_ids": ["t_v0"]})
         self.assertEqual((revoked["is_superseded"], revoked["actor"], revoked["why"], revoked["evidence"]["head_sha"]),
-                         (False, "owner", None, "b" * 40))
+                         (False, "owner", "see /srv/private/notes", "b" * 40))
         self.assertEqual((forged["actor"], forged["evidence"]["panel_id"]), (None, "vp_abc"))
 
 

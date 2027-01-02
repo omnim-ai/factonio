@@ -25,6 +25,7 @@ from tests.test_rebase_only import (
 )
 
 from factonio.repos.rebase_core import RebaseRefused  # noqa: E402
+from factonio.orchestrator import merge_admissions as edge  # noqa: E402
 from factonio.verification import merge_only as core  # noqa: E402
 from factonio.verification.decision_host import INTENT_PREFIX_CHARS, Caller, intent_digest  # noqa: E402
 
@@ -296,7 +297,7 @@ class TestMergeOnlyAdmission(_Case):
         from factonio.orchestrator import merge_only
 
         with fixture(CONFLICT) as fx, mock.patch.object(merge_only, "facade") as facade:
-            facade.return_value.get_repo.return_value = {"repo": "acme/holdout-x", "slug": "acme-holdout-x"}
+            facade.return_value.get_repo.return_value = {"repo": "holdout/x", "slug": "holdout-x"}
             self.assert_nothing(fx, ask(fx), "cap cannot be kept")
 
     def test_admission_refuses_malformed_and_mixed_requests_without_falling_back(self):
@@ -1086,7 +1087,7 @@ class TestMergeOnlyCore(unittest.TestCase):
         return {"id": f"d_{n}", "seq": n, "decision": "spawn_build", "workstream": "w-1", "card_id": f"t_{n}", "evidence": {
             "merge_only": True, "change": self.CHANGE, "unit": "u", "source_card_id": "t_b", "head_branch": "h",
             "old_head_sha": "a" * 40, "target_base_sha": "b" * 40, "count_used": n, "rigor_floor": "standard",
-            "key_digest": core.key_digest(f"k{n}"), "binding": core.binding(self.CHANGE, req), "choice_id": None, **over}}
+            "key_digest": edge.key_digest(f"k{n}"), "binding": edge.binding(self.CHANGE, req), "choice_id": None, **over}}
 
     def test_limit_pins_and_the_questions_still_open(self):
         def question(row_id: str, admitted: list[dict[str, Any]], change: Any = None, **over: Any) -> dict[str, Any]:
@@ -1149,12 +1150,12 @@ class TestMergeOnlyCore(unittest.TestCase):
         with self.assertRaises(ValueError):
             core.admissions([{"id": "d", "decision": "spawn_build", "evidence": {"merge_only": True}}])
         again = core.parse_request({**self.call(), "idempotency_key": "k1"})
-        replay = core.replayed(found, again, self.CHANGE)
+        replay = edge.replayed(found, again, self.CHANGE)
         self.assertEqual(replay and replay.decision_id, "d_1")
-        self.assertIsNone(core.replayed(found, core.parse_request(self.call()), self.CHANGE))
+        self.assertIsNone(edge.replayed(found, core.parse_request(self.call()), self.CHANGE))
         for other in ({"reason": "formal_reproof"}, {"card_id": "t_x"}, {"expected_base_sha": "c" * 40}):
             with self.subTest(other), self.assertRaises(core.MergeOnlyRefused):
-                core.replayed(found, core.parse_request({**self.call(**other), "idempotency_key": "k1"}), self.CHANGE)
+                edge.replayed(found, core.parse_request({**self.call(**other), "idempotency_key": "k1"}), self.CHANGE)
 
     def test_limit_grant_problem_accepts_only_the_exact_unused_grant(self):
         prior = core.admissions([self.admitted(1), self.admitted(2)])

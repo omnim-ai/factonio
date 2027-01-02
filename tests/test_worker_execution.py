@@ -71,18 +71,19 @@ class TestFieldEvidence(unittest.TestCase):
 
     def test_restricted_material_anywhere_withholds_the_whole_report(self):
         for label, extra in {
-            "barrier": {"a": ["see holdout/one.md"]}, "folded barrier": {"a": "ho\u200bldout/one.md"}, "barrier key": {"holdout": 1},
+            "barrier": {"a": ["see holdout/one.md"]}, "folded barrier": {"a": "ho\u200bldout/one.md"}, "barrier key": {"holdout/one.md": 1},
             "credential": {"a": {"api_key": "synthetic"}}, "numeric credential": {"password": 12345678},
             "under a credential": {"credentials": {"user": ["synthetic"]}}, "dotted key": {"db.password": "synthetic"},
             "string tokens": {"refresh_tokens": "synthetic"}, "nested tokens": {"a": [{"accessTokens": {"b": ["synthetic"]}}]},
             "credential under tokens": {"tokens": {"password": 12345678}}, "tokens under a credential": {"secret": {"tokens": 5}},
             "token shape": {"a": "ghp_" + "a" * 20}, "folded token": {"a": "g\u200bhp_" + "a" * 20},
-            "host path": {"a": "/home/someone/x"}, "url": {"a": "https://example.invalid/x"}, "path key": {"/etc/passwd": 1},
+            "URL credential": {"a": "https://example.invalid/x?token=synthetic"}, "password key": {"/etc/passwd": 1},
         }.items():
             with self.subTest(label):
                 self.assertEqual(lookup(report({"total": 7, **PAD, **extra})), ("withheld", ""))
                 self.assertEqual(lookup(report({**PAD, **extra}), "missing"), ("withheld", ""))
-        safe = {"max_tokens": 5, "password": None, "token": "", "has_secret": False, "path": "tests/a.py"}
+        safe = {"max_tokens": 5, "password": None, "token": "", "has_secret": False, "path": "tests/a.py",
+                "local": "/home/someone/x", "url": "https://example.invalid/x", "/etc/hosts": 1, "holdout": 1}
         self.assertEqual(lookup(report({"total": 7, **safe})), ("found", "7"))
         counts = {"used_tokens": 0, "tokens": {"input": 5, "output": [0, 1.5]}, "old_tokens": None, "new_tokens": ""}
         self.assertEqual(lookup(report({"total": 7, **counts})), ("found", "7"))
@@ -92,8 +93,8 @@ class TestFieldEvidence(unittest.TestCase):
         raw = report({"a": {"b": 1}, "a.b": 2, "used_tokens": 3})
         self.assertEqual([lookup(raw, key) for key in ("a.b", "$.a", "used_tokens")],
                          [("found", "2"), ("absent", ""), ("found", "3")])
-        for key, status in (("", "unsupported"), (" \t", "unsupported"), ("\udc80", "unsupported"), ("holdout", "withheld"),
-                            ("api_key", "withheld"), ("/etc/passwd", "withheld")):
+        for key, status in (("", "unsupported"), (" \t", "unsupported"), ("\udc80", "unsupported"), ("holdout", "absent"),
+                            ("api_key", "withheld"), ("/etc/passwd", "withheld"), ("/etc/hosts", "absent"), ("holdout/one.md", "withheld")):
             self.assertEqual(lookup(raw, key), (status, ""), key)
 
     def test_limits_and_unsupported_shapes_refuse_instead_of_clipping(self):

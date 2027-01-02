@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request, Response
 
 from . import bootstrap, validation
-from .v2_envelope import as_v2_error, refusal_text, v2_error, v2_public, v2_query
+from .v2_envelope import as_v2_error, refusal_text, v2_error, v2_query
 from .v2_writes import DocumentedBodyRoute, documents_body, json_body
 
 _PKG = bootstrap.PKG_NAME
@@ -105,4 +105,6 @@ def _record(response: Response, caller: Any, stream: str, question: str, option:
         raise v2_error(503, "store_unavailable", UNCONFIRMED) from None
     response.status_code = 200 if result["replayed"] else 201
     receipt = _actions.receipt(stream, result["decision_id"], result["replayed"])
-    return v2_public(_schemas.DecideResponse, {"ok": True, **result, **receipt}, omit_unset=True)
+    # Only the message is prose. A withheld message cannot turn a committed decision into a failed write.
+    receipt["message"] = validation.scrub_public(receipt["message"], workstream=stream)
+    return dict(_schemas.DecideResponse.model_validate({"ok": True, **result, **receipt}).model_dump(mode="json", exclude_unset=True))

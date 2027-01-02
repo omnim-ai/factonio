@@ -9,7 +9,7 @@ from contextlib import closing
 from typing import Any, Optional
 
 from ..foundation.store_kanban import PathLike, RoOpener, open_kanban_ro
-from ..foundation.vocabulary import contains_holdout_reference
+from ..foundation.private_text import for_record
 
 BUILD_TITLE_MAX_LEN = 200
 _TITLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -17,7 +17,7 @@ _TITLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 def valid_build_title(value: Any) -> Optional[str]:
     """``value`` stripped when it is a usable commit subject (1..`BUILD_TITLE_MAX_LEN` characters, valid UTF-8, no
-    control / line-separator character, no Information Barrier reference), else ``None``."""
+    control / line-separator character), with private record text withheld, else ``None``."""
     if not isinstance(value, str):
         return None
     title = value.strip()
@@ -27,7 +27,7 @@ def valid_build_title(value: Any) -> Optional[str]:
         return None
     if not 1 <= len(title) <= BUILD_TITLE_MAX_LEN or _TITLE_CONTROL_RE.search(title):
         return None
-    return None if contains_holdout_reference(title) else title
+    return str(for_record(title))
 
 
 def query_local_build_title(

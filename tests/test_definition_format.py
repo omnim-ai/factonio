@@ -474,7 +474,7 @@ class TestRefusals(unittest.TestCase):
 
     def test_private_verification_material_is_refused_everywhere_and_never_repeated(self):
         for path in (*STRINGS, *TEXTS, (C, 0, "id")):
-            for value in ("see-holdout-late", "hold\u200bout/late"):
+            for value in ("see-holdout/late", "hold\u200bout/late"):
                 with self.subTest(path=path, value=value):
                     reason = self.refused(_edited(_set(*path, value)), "definition_references_private_material")
                     self.assertNotIn("late", reason)

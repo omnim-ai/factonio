@@ -25,6 +25,7 @@ def approve_harness(repo_spec: str, *, caller: Caller, ref: str | None = None, r
     _owner(caller)
     out = ha.approval_target(repo_spec, ref=ref, revoke=revoke, expected_digest=expected_digest,
                              actor="cli" if caller.surface == "cli" else "human", dry_run=dry_run)
+    out = ledger.events.recorded(out)
     if not out["ok"]:
         return out
     stream = ha.approval_stream(out["approval_key"])
@@ -32,7 +33,7 @@ def approve_harness(repo_spec: str, *, caller: Caller, ref: str | None = None, r
     if dry_run:
         return {**out, **ha.grant_change(ha.grants_from(events, initial=ha.initial_grants().get(stream)), None if revoke else {**out, "approved_at": ha.approval_time()})}
     data = {"kind": "commands", "revoked": revoke, "repository": out["repo"], "command_digest": out["approved_digest"],
-            "commands": ha.display_commands(out.get("commands", {})), "commit": out.get("commit"), "ref": ref}
+            "commands": out.get("commands", {}), "commit": out.get("commit"), "ref": ref}
     identity, digest = "", digest_of(data)
     for q in questions(events).values():
         if q.end or q.asked.data["kind"] != "commands":
@@ -63,7 +64,7 @@ def accept_journey_loosening_change(repo: str, *, caller: Caller, ref: str, base
         data = {"kind": "journey_loosened", "evidence": evidence}
         stream, question, digest = ha.resolve_approval_key(full), "", digest_of(data)
         for q in all_questions():
-            if not q.end and q.asked.data.get("check") == evidence:
+            if not q.end and command_questions.same_check(q.asked.data.get("check", {}), evidence):
                 stream, question, digest = q.asked.stream, q.asked.id, q.asked.data["digest"]
                 break
         identity = decisions.decide(stream, question, "accept_loosening", note, digest, caller, command=data)["decision_id"]

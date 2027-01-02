@@ -130,7 +130,7 @@ class TestDelivery(unittest.TestCase):
         self.assertEqual(landings()[0]["result"], "refused")
         for shown in (result["error"], landings()[0]["why"], str(w.api("GET", "/v2/inbox"))):
             self.assertIn(reason, shown)
-            self.assertNotIn("/home/ann", shown)
+            self.assertIn("/home/ann/build", shown)
             self.assertNotIn("a" * 40, shown)
         self.assertTrue(j.land()["merged"])
         self.assertNotIn(reason, str(w.api("GET", "/v2/inbox")))

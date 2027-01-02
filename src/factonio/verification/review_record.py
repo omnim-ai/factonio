@@ -353,13 +353,16 @@ def mechanical_matches(opened: Event, action: Event) -> bool:
         return False
 
 
-def handoff(round_: Round, check: Check, facts: dict[str, Any], *, closed: bool) -> list[New]:
+def handoff(round_: Round, check: Check, facts: dict[str, Any], *, closed: bool, original_mark: str | None = None) -> list[New]:
     if check.lane.startswith("specialist:"):
         if errors := specialist_errors(check.lane, round_.opened.data["head"], facts):
             raise ValueError("Missing or invalid specialist fields: " + ", ".join(errors))
     data = dict(facts, card_id=check.card, lane=check.lane, entry=check.entry, vendor=check.vendor, model=check.model)
-    if check.report and check.report.data == data:
+    from ..ledger.events import same_handoff
+    if check.report and same_handoff(check.report.data, data, original_mark):
         return []
     if closed or check.report:
-        raise ValueError("This check already ended. Its verdict cannot be changed.")
+        raise ValueError("This check already ended. Its verdict cannot be changed. Check the recorded verdict before requesting another review.")
+    if original_mark:
+        data["handoff_mark"] = original_mark
     return [New("check.reported", "worker", data, cause=round_.opened.id)]

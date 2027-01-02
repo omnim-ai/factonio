@@ -1,0 +1,90 @@
+"""Check the exact objects about to leave. Never amend, or trust a stale remote-tracking ref."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from ..foundation.git_cli import clean_git_env, run_gh, run_git, run_git_lookup
+from ..foundation.validators import is_full_sha, is_network_remote_url
+from ..summaries.outside import forge_operands, outgoing, require_public
+
+
+def run_gh_default(args: list[str], *, cwd: Path | None = None, timeout: int = 30,
+                   host: str | None = None) -> subprocess.CompletedProcess[str]:
+    forge_operands(args, host)
+    return run_gh(args, cwd=cwd, timeout=timeout, host=host)
+
+
+def run_git_default(args: list[str], *, cwd: Path, input_text: str | None = None,
+                    timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    """Run against this checkout only; remote lookups have no interactive transport."""
+    if args[:1] in (["ls-remote"], ["fetch"]) and "--" in args:
+        remote, *refs = args[args.index("--") + 1:]
+        require_public(refs=refs)
+        remote_address(cwd, remote, push=False)
+    if args[:1] == ["ls-remote"]:
+        return run_git_lookup(args, cwd=cwd, timeout=timeout, env=clean_git_env())
+    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, env=clean_git_env())
+
+
+def remote_address(cwd: Path, remote: str, *, push: bool) -> str:
+    args = ["remote", "get-url", *(["--push"] if push else []), "--all", "--", remote]
+    proc = run_git(args, cwd=cwd, env=clean_git_env())
+    if proc.returncode == 2:
+        address = remote
+    elif proc.returncode or len(proc.stdout.splitlines()) != 1:
+        raise ValueError("Check the remote. Git must name exactly one destination.")
+    else:
+        address = proc.stdout.splitlines()[0]
+    # A filesystem remote is a local Git argument. Its path never travels in the protocol.
+    if is_network_remote_url(address):
+        require_public(address=address)
+    return address
+
+
+def push_problem(cwd: Path, destination: str, head: str, branch: str) -> str | None:
+    try:
+        require_public(branch=branch, commit=head)
+        address = remote_address(cwd, destination, push=True)
+        return _inspect(cwd, address, head)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "Push stopped. Check the destination, branch and commit history before trying again."
+
+
+def _inspect(cwd: Path, address: str, head: str) -> str | None:
+    env = dict(clean_git_env(), GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+
+    def read(*args: str, data: str = "") -> bytes:
+        proc = run_git(list(args), cwd=cwd, env=env, input_text=data.encode(), text=False)
+        if proc.returncode:
+            raise OSError("Incomplete commit history")
+        return bytes(proc.stdout)
+
+    if not is_full_sha(head) or read("rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise ValueError("Full history required")
+    advertised = run_git_lookup(["ls-remote", "--heads", "--", address], cwd=cwd, timeout=30, env=env)
+    if advertised.returncode:
+        raise OSError("Cannot confirm published commits")
+    tips = {line.partition("\t")[0] for line in advertised.stdout.splitlines()}
+    known = read("cat-file", "--batch-check", data="".join(t + "\n" for t in tips if is_full_sha(t)))
+    exclude = ["^" + row.split()[0] for row in known.decode().splitlines() if row.split()[1] == "commit"]
+    ids = read("rev-list", "--stdin", data="\n".join([head, *exclude]) + "\n").decode().splitlines()
+    for i in range(0, len(ids), 128):
+        batch = ids[i:i + 128]
+        objects = read("cat-file", "--batch", data="\n".join(batch) + "\n")
+        at, messages = 0, []
+        for sha in batch:
+            end = objects.index(b"\n", at)
+            oid, kind, size = objects[at:end].decode().split()
+            at = end + 1 + int(size)
+            _, separator, message = objects[end + 1:at].partition(b"\n\n")
+            if oid != sha or kind != "commit" or not separator or objects[at:at + 1] != b"\n":
+                raise ValueError("Cannot confirm commit bytes")
+            messages.append(message.decode("utf-8"))
+            at += 1
+        for sha, original, shown in zip(batch, messages, outgoing(messages), strict=True):
+            if original != shown:
+                return (f"Push stopped. Unpublished commit {sha[:12]} has private text in its message. "
+                        "Remove it and repeat verification before publishing.")
+    return None

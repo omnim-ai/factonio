@@ -1192,11 +1192,11 @@ class TestSummariesCoreMutants(unittest.TestCase):
 
     def test_prepare_input_cleans_drops_and_scrubs(self):
         fields = {"b": "  two\n lines ", "a": 1, "c": True, "d": None, "e": 1.5, "f": float("nan"), "g": {"x": 1},
-                  "h": ["x", float("inf"), 2, object()], 3: "int key", "holdout": "x", "i": "see holdout/s.md"}
+                  "h": ["x", float("inf"), 2, object()], 3: "int key", "holdout_dir": "x", "i": "see holdout/s.md"}
         got = sc.prepare_summary_input("card_name", fields)
         self.assertEqual(got, {"kind": "card_name", "fields": {
-            "a": 1, "b": "two lines", "c": True, "d": None, "e": 1.5, "h": ["x", 2], "i": "[redacted]"}})
-        self.assertEqual(list(got["fields"]), ["a", "b", "c", "d", "e", "h", "i"])
+            "a": 1, "b": "two lines", "c": True, "d": None, "e": 1.5, "h": ["x", 2], "holdout_dir": "x", "i": "[withheld: barrier]"}})
+        self.assertEqual(list(got["fields"]), ["a", "b", "c", "d", "e", "h", "holdout_dir", "i"])
         long = sc.prepare_summary_input("card_name", {"t": "x" * 5000, "l": list(range(50))})["fields"]
         self.assertEqual(len(long["t"]), sc.MAX_INPUT_FIELD_CHARS)
         self.assertEqual(long["l"], list(range(sc.MAX_INPUT_LIST_ITEMS)))
@@ -1282,27 +1282,28 @@ class TestSummariesCoreMutants(unittest.TestCase):
     def test_prepare_input_barrier_sees_the_full_field_before_truncation(self):
         secret = "private prefix " + "x" * sc.MAX_INPUT_FIELD_CHARS + " see holdout/s1.md"
         tail = ["ok"] * (sc.MAX_INPUT_LIST_ITEMS + 5) + ["holdout/s9.md"]
-        got = sc.prepare_summary_input("card_name", {"body": secret, "late": tail, "near": "y" * 1999 + " holdout"})
-        self.assertEqual(got["fields"], {"body": "[redacted]", "late": ["ok"] * sc.MAX_INPUT_LIST_ITEMS,
-                                         "near": "[redacted]"})
+        got = sc.prepare_summary_input("card_name", {"body": secret, "late": tail, "near": "y" * 1999 + " holdout/x"})
+        self.assertEqual(got["fields"], {"body": "[withheld: barrier]", "late": ["ok"] * sc.MAX_INPUT_LIST_ITEMS,
+                                         "near": "[withheld: barrier]"})
         mixed = sc.prepare_summary_input("card_name", {"l": [float("nan")] * sc.MAX_INPUT_LIST_ITEMS + ["a", "b"]})
         self.assertEqual(mixed["fields"], {"l": ["a", "b"]})
         self.assertEqual(sc.prepare_summary_input("card_name", {"l": ("p", "holdout/x", "q")})["fields"],
-                         {"l": ["p", "[redacted]", "q"]})
+                         {"l": ["p", "[withheld: barrier]", "q"]})
 
     def test_references_holdout_walks_every_key_and_value(self):
         for clean in ({}, [], "", None, 5, {"a": ["b", {"c": 1.5}]}, ("x",)):
             with self.subTest(clean=clean):
                 self.assertFalse(sc.references_holdout(clean))
-        for dirty in ("holdout/x", ["a", "holdout"], ("a", "holdout"), {"holdout": 1}, {"a": "holdout/x"},
-                      {"a": {"b": [{"c": "ho\u200bldout"}]}}, {"a": {"holdout/k": None}}):
+        self.assertFalse(sc.references_holdout({"holdout": ["holdout"]}))
+        for dirty in ("holdout/x", ["a", "holdout/x"], ("a", "holdout/x"), {"holdout/x": 1}, {"a": "holdout/x"},
+                      {"a": {"b": [{"c": "ho\u200bldout/x"}]}}, {"a": {"holdout/k": None}}):
             with self.subTest(dirty=dirty):
                 self.assertTrue(sc.references_holdout(dirty))
 
     def test_parsers_reject_restricted_references_anywhere_in_the_response(self):
         name_ok, attn_ok = {"name": "Accepted label"}, {"headline": "H", "detail": "D."}
-        extras = ({"extra": "holdout/synthetic.md"}, {"holdout/synthetic.md": 1}, {"extra": {"deep": ["holdout"]}},
-                  {"extra": [{"holdout": True}]}, {"extra": "\u0068oldout/x"})
+        extras = ({"extra": "holdout/synthetic.md"}, {"holdout/synthetic.md": 1}, {"extra": {"deep": ["holdout/x"]}},
+                  {"extra": [{"holdout/x": True}]}, {"extra": "\u0068oldout/x"})
         for extra in extras:
             with self.subTest(extra=extra):
                 self.assertIsNone(sc.parse_name_output(json.dumps({**name_ok, **extra})))
@@ -1369,7 +1370,7 @@ class TestSummariesCoreMutants(unittest.TestCase):
 
     def test_sanitize_served_entry_checks_every_stored_key_and_value(self):
         self.assertIsNone(sc.sanitize_served_entry("card_name", {"name": "N", "extra": "holdout/x"}))
-        self.assertIsNone(sc.sanitize_served_entry("card_name", {"name": "N", "holdout": "x"}))
+        self.assertIsNone(sc.sanitize_served_entry("card_name", {"name": "N", "holdout/x": "x"}))
         attn = {"headline": "H", "detail": "D"}
         self.assertIsNone(sc.sanitize_served_entry("gate_hold", {**attn, "x": {"y": ["holdout/z"]}}))
         self.assertEqual(sc.sanitize_served_entry("gate_hold", {**attn, "x": {"y": ["z"]}}), attn)
@@ -1388,7 +1389,7 @@ class TestSummariesCoreMutants(unittest.TestCase):
         self.assertEqual(sc.clip_error("a\n  b"), "a b")
         self.assertEqual(sc.clip_error(None), "")
         self.assertEqual(len(sc.clip_error("x" * 500)), sc.MAX_ERROR_CHARS)
-        self.assertEqual(sc.clip_error("read holdout/x failed"), "[redacted]")
+        self.assertEqual(sc.clip_error("read holdout/x failed"), "[withheld: barrier]")
 
 
 _REC_HEADER = "## Prior Institutional Memory (Recall)\n\n"
@@ -1592,7 +1593,7 @@ class TestTrailRenderRecallLineHardening(unittest.TestCase):
 
     def test_holdout_redacted(self) -> None:
         item = {"category": "keyword", "id": "a", "decision": "see holdout/x.py"}
-        self.assertEqual(tr._recall_line(item), "[redacted]")
+        self.assertEqual(tr._recall_line(item), "[withheld: barrier]")
 
 
 class TestTrailRenderRecallMarkdownHardening(unittest.TestCase):
@@ -1641,14 +1642,14 @@ class TestTrailRenderRecallMarkdownHardening(unittest.TestCase):
 
     def test_holdout_line_redacted(self) -> None:
         recall = {"ok": False, "error": "read holdout/secret.md"}
-        self.assertEqual(tr.render_recall_markdown(recall), _REC_HEADER + "[redacted]\n")
+        self.assertEqual(tr.render_recall_markdown(recall), _REC_HEADER + "[withheld: barrier]\n")
 
 
 class TestTrailRenderRecallTextHardening(unittest.TestCase):
     def test_error(self) -> None:
         self.assertEqual(tr.render_recall_text({"ok": False, "error": "boom"}), "Recall: ERROR - boom")
         self.assertEqual(tr.render_recall_text({"ok": False}), "Recall: ERROR - The Decision Trail could not be read")
-        self.assertEqual(tr.render_recall_text({"ok": False, "error": "holdout/x"}), "[redacted]")
+        self.assertEqual(tr.render_recall_text({"ok": False, "error": "holdout/x"}), "[withheld: barrier]")
 
     def test_empty(self) -> None:
         self.assertEqual(
@@ -1669,7 +1670,7 @@ class TestTrailRenderRecallTextHardening(unittest.TestCase):
         expected = (
             "Recall: 2 item(s) (escapes=1, superseded=0, rejects_and_blocks=0, keyword=1)\n"
             "- escape d1 (acme): x\n"
-            "- [redacted]"
+            "- [withheld: barrier]"
         )
         self.assertEqual(tr.render_recall_text(recall), expected)
 
@@ -3305,24 +3306,13 @@ class TestMechanicalVerifyPublicDiagnosticsHardening(unittest.TestCase):
     PREFIX = "setup_command exited with code 4; Mechanical Verification failed fast before Doctor, hooks and read-only probes"
 
     def test_constants(self):
-        self.assertEqual((hs.WORKTREE_PLACEHOLDER, hs.SCENARIO_DIR_PLACEHOLDER), ("[worktree]", "[scenario-dir]"))
         self.assertEqual((hs.MAX_SHOWN_MUTATION_PATHS, hs.PUBLIC_EXCERPT_CHARS), (5, 200))
 
-    def test_scrub_worktree_paths(self):
-        s = hs.scrub_worktree_paths
-        self.assertEqual(s("cd /t/a/wt; ls /t/a", ["/t/a", "/t/a/wt"]), "cd [worktree]; ls [worktree]")
-        self.assertEqual(s("x /t/ab y", ["/t/a", "/t/ab"]), "x [worktree] y")
-        self.assertEqual(s("x", ["", "y"]), "x")
-        self.assertEqual(s("p p", ["p"]), "[worktree] [worktree]")
-        self.assertEqual(s("ab", ["b", "a"]), "[worktree][worktree]")
-        self.assertEqual(s("abc", ["ab", "bc"]), "[worktree]c")
-        self.assertEqual(s("abc", ["bc", "ab"]), "[worktree]c")
-        self.assertEqual(s("abc", ["bc", "a"]), "[worktree][worktree]")
-        self.assertEqual(s("abc", ["bc", "x"]), "a[worktree]")
-        self.assertEqual(s("a1", [None, 3, "a"]), "[worktree]1")  # type: ignore[list-item]  # non-str entries skipped
-
     def test_sanitize_public_excerpt(self):
-        e = hs.sanitize_public_excerpt
+        from factonio.harness.public_evidence import public_error
+
+        def e(text, hidden=(), limit=200):
+            return public_error(str(text), hidden, limit=limit)
         self.assertEqual(e("plain"), "plain")
         self.assertEqual(e("x" * 250), "x" * 200)
         self.assertEqual(e("abcdef", limit=3), "abc")
@@ -3330,30 +3320,37 @@ class TestMechanicalVerifyPublicDiagnosticsHardening(unittest.TestCase):
         self.assertEqual(e("abcdef", limit=-1), "")
         self.assertEqual(e("abc", limit=3), "abc")
         self.assertEqual(e("in /h/dir/x and /h/dir", hidden=["/h/dir", "/h/dir/x"]),
-                         "in [scenario-dir] and [scenario-dir]")
-        self.assertEqual(e("cd /t/w", worktree_paths=["/t/w"]), "cd [worktree]")
-        self.assertEqual(e("cd /t/w", worktree_paths=["/t/w"], hidden=["/t/w"]), "cd [scenario-dir]")
-        self.assertEqual(e("missing holdout/s1.md"), "[redacted]")
-        self.assertEqual(e("x" * 199 + "holdout", limit=200), "[redacted]")
-        self.assertEqual(e("x" * 300 + "holdout", limit=5), "[redacted]")
+                         "[withheld: barrier]")
+        self.assertEqual(e("cd /t/w"), "cd /t/w")
+        self.assertEqual(e("cd /t/w", hidden=["/t/w"]), "[withheld: barrier]")
+        self.assertEqual(e("missing holdout/s1.md"), "[withheld: barrier]")
+        self.assertEqual(e("x" * 199 + "/holdout/x", limit=200), "[withheld: barrier]")
+        self.assertEqual(e("x" * 300 + "/holdout/x", limit=5), "")
         self.assertEqual(e("a\x1b[31mb"), "ab")
         self.assertEqual(e("a\ud800b"), "ab")
         self.assertEqual(e("hold" + "x" * 5, limit=4), "hold")
-        self.assertEqual(e("x\nholdout"), "[redacted]")
-        self.assertEqual(e(7), "7")  # type: ignore[arg-type]  # str() coerced
+        self.assertEqual(e("x\nholdout"), "x holdout")
+        self.assertEqual(e("x\nholdout/y"), "[withheld: barrier]")
+        self.assertEqual(e(7), "7")
 
     def test_format_setup_failure_error(self):
-        f = hs.format_setup_failure_error
+        from factonio.harness.diagnostics import format_setup_failure_error
+        from factonio.harness.mechanical_checks import reader_output_line
+
+        def f(*, first_output_line="", hidden=(), **kwargs):
+            line = reader_output_line({"stderr": first_output_line}, hidden)
+            return format_setup_failure_error(shown_line=line, **kwargs)
+
         self.assertEqual(f(exit_code=4, timed_out=False, timeout=300), self.PREFIX)
         self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="  \t "), self.PREFIX)
         self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line=" boom "),
                          f"{self.PREFIX} (first output line: boom)")
         self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="see holdout/x"),
-                         f"{self.PREFIX} (first output line: [redacted])")
-        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="/t/w/wt",
-                           worktree_paths=["/t/w", "/t/w/wt"]), f"{self.PREFIX} (first output line: [worktree])")
+                         f"{self.PREFIX} (first output line: [withheld: barrier])")
+        self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="/t/w/wt"),
+                         f"{self.PREFIX} (first output line: /t/w/wt)")
         self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="/h/s", hidden=["/h/s"]),
-                         f"{self.PREFIX} (first output line: [scenario-dir])")
+                         f"{self.PREFIX} (first output line: [withheld: barrier])")
         self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="abcdef", limit=2),
                          f"{self.PREFIX} (first output line: ab)")
         self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="y" * 300),
@@ -3367,7 +3364,9 @@ class TestMechanicalVerifyPublicDiagnosticsHardening(unittest.TestCase):
                          "setup_command exited with code None; Mechanical Verification failed fast before Doctor, hooks and read-only probes")
 
     def test_sanitize_mutation_paths(self):
-        m = hs.sanitize_mutation_paths
+        from functools import partial
+        from factonio.harness.diagnostics import _public_mutation_path, sanitize_mutation_paths
+        m = partial(sanitize_mutation_paths, hidden=())
         self.assertEqual(m([]), "")
         self.assertEqual(m(["b", "a", "b"]), "a, b")
         self.assertEqual(m([f"p{i}" for i in range(5)]), "p0, p1, p2, p3, p4")
@@ -3376,14 +3375,15 @@ class TestMechanicalVerifyPublicDiagnosticsHardening(unittest.TestCase):
         self.assertEqual(m(["a", "b", "c"], max_items=2), "a, b (+1 more)")
         self.assertEqual(m(["a", "b"], max_items=0), " (+2 more)")
         self.assertEqual(m(["a", "b"], max_items=-1), " (+2 more)")
-        self.assertEqual(m([".factonio/holdout-notes.md", ".factonio/x.json"]), "[redacted], .factonio/x.json")
+        self.assertEqual(m([".factonio/holdout-notes.md", ".factonio/x.json"]), ".factonio/holdout-notes.md, .factonio/x.json")
+        self.assertEqual(m([".factonio/holdout/notes.md", ".factonio/x.json"]), "[withheld: barrier], .factonio/x.json")
         self.assertEqual(m(["a\nb", "c"]), "[redacted], c")
         self.assertEqual(m(["a\x7f", "c"]), "[redacted], c")
         self.assertEqual(m(["a\udcffb", "c"]), "[redacted], c")
-        self.assertEqual(m(["/t/w/x"], worktree_paths=["/t/w"]), "[worktree]/x")
-        self.assertEqual(m(["/h/x"], hidden=["/h"]), "[scenario-dir]/x")
+        self.assertEqual(m(["/t/w/x"]), "/t/w/x")
+        self.assertEqual(m(["/h/x"], hidden=["/h"]), "[withheld: barrier]")
         self.assertEqual(m(["q" * 250]), "q" * 200)
-        self.assertEqual(hs._public_mutation_path(3, (), ()), "[redacted]")
+        self.assertEqual(_public_mutation_path(3, ()), "[redacted]")
 
 
 

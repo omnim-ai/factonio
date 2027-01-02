@@ -529,6 +529,13 @@ class TestBoundaries(unittest.TestCase):
                 make(bad)
                 kept = ledger.read(WS)
                 self.assertEqual(d.amend(idempotency_key="k")["task_id"], card)
+                # Even a replay needs a complete inventory, and its Card id must not name an entry.
+                with mock.patch.object(run_files, "private_names", side_effect=PermissionError):
+                    self.assertNotIn("task_id", d.amend(idempotency_key="k"))
+                collision = bad.with_name(card)
+                collision.symlink_to("nowhere")
+                self.assertNotIn(card, str(d.amend(idempotency_key="k")))
+                collision.unlink()
                 d.write(B)
                 refused = d.submit(card, run)["error"]
                 self.assertIn("hidden scenario directory could not be read", refused)
@@ -619,9 +626,9 @@ class TestBoundaries(unittest.TestCase):
             run = d.claim(card)
             d.write(B)
 
-            def replaced(stream: str, data: bytes) -> tuple[str, Path]:
+            def replaced(stream: str, data: bytes, *, name: str = "") -> tuple[str, Path]:
                 d.write(C)
-                return documents.store_contract(stream, data)
+                return documents.store_contract(stream, data, name=name)
             with mock.patch.object(plan_submission, "store_contract", side_effect=replaced):
                 self.assertTrue(d.submit(card, run)["ok"])
             self.assertEqual(json.loads((d.dir / "definition.json").read_bytes()), DRAFTS[C])

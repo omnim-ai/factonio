@@ -95,7 +95,7 @@ def _settle(flight: _RefreshFlight, gate: Mapping[str, Any], repo_slug: str, cha
                 public = _unsaved_snapshot(repo_slug, change_id, source, gate)
                 ok, error = False, error if not ok else _UNSAVED
         except Exception as exc:  # settlement never raises into the route or the worker loop
-            logger.debug("factonio gate refresh: snapshot unavailable: %s", exc)
+            logger.debug("factonio gate refresh: snapshot unavailable: %s", type(exc).__name__)
             ok, public, error = False, None, error if not ok else _UNSAVED
         flight.result = (ok, public, None if ok else (error or _public_error(gate)))
 
@@ -106,7 +106,7 @@ def _run_flight(flight: _RefreshFlight, key: tuple[str, int], repo_slug: str, ch
             gate = _facade().inspect_pr_gate(repo_slug, change_id, check_trunk_drift=False, fetch=False,
                                              record_trail=False, source=None)
         except Exception as exc:  # a refresh never raises into the route or the worker loop
-            logger.debug("factonio gate refresh failed: %s", exc)
+            logger.debug("factonio gate refresh failed: %s", type(exc).__name__)
             gate = {"ok": False, "error": "query failed"}
         finally:
             REFRESH_SLOTS.release()
@@ -200,5 +200,5 @@ def kick_gate_refresh_if_due(targets: Iterable[Any], *, now: Optional[datetime] 
             thread.start()
         return thread
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
-        logger.debug("factonio gate refresh kick skipped: %s", exc)
+        logger.debug("factonio gate refresh kick skipped: %s", type(exc).__name__)
         return None

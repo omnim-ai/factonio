@@ -668,7 +668,7 @@ class TestBuildCorrectionExercise(unittest.TestCase):
 LIMIT, ON_DUTY = 650, "ana"
 R1, R2, R3 = ("1" * 40, "2" * 40, "3" * 40)
 RESTRICTED = ["kiln-cooldown.md"]  # a hidden scenario's basename: text naming it is withheld whole
-ROOTED = "/srv/kiln/plant.json"  # a rooted path: masked inside the text that names it
+ROOTED = "/srv/kiln/plant.json"  # a rooted path stays visible locally
 
 def show_case(title: str, *lines: str) -> None:
     """Safe case evidence for the verbose run (synthetic data only)."""
@@ -870,7 +870,7 @@ def reported_failures(report: dict[str, Any], head: str) -> set[str]:
     texts = ["\n".join(flat(f).values()) for f in report["findings"]] + [p["evidence"] for p in report.get("prior_findings", ())]
     return set().union(*(stated_failures(text, head) for text in texts))
 
-ROUND1_FINDINGS = [kiln_finding("bare", ROUND1, R1, ("fresh",), f"  # plant fixture mirrored from {ROOTED}", routes=("timer",)),
+ROUND1_FINDINGS = [kiln_finding("bare", ROUND1, R1, ("fresh",), f"  # plant fixture mirrored from {ROOTED} password=kiln123", routes=("timer",)),
     kiln_finding("stale", ROUND1, R1, ("fresh",), f"  # replays {RESTRICTED[0]} step 2"), kiln_finding("off-duty", ROUND1, R1, ("handoff",))]
 ROUND1_REPORT = {"verdict": "reject", "findings": ROUND1_FINDINGS,
     "coverage": {"checked": ["panel and timer restarts both decide through ready(): one probe plus both call sites "
@@ -1216,7 +1216,8 @@ class TestContrastRepairHandoff(unittest.TestCase):
         self.assertEqual(rc.parse_mandatory_findings(body), owed)
         self.assertEqual(seen["t_c1#1"]["shared cause with"], "`t_c1#2`")  # one mechanism, two triggers
         self.assertNotIn("shared cause with", seen["t_c1#3"])  # the independent cause stays apart
-        for absent in (ROOTED, RESTRICTED[0], "read:700", "live kiln hardware", "1100 F"):
+        self.assertIn(ROOTED, body)
+        for absent in ("kiln123", RESTRICTED[0], "read:700", "live kiln hardware", "1100 F"):
             self.assertNotIn(absent, body)  # masked text, coverage and dropped never reach Build
         recorded = dict(zip(owed, ROUND1_FINDINGS, strict=True))
         masks = {fid: (mask_state(f.get("repro_detail.source"), recorded[fid]["repro_detail"]["source"]),
@@ -1432,7 +1433,7 @@ class TestContrastRepairRecheck(unittest.TestCase):
         """Round 2's status of a fixed id states timer failing, is silent on it or is withheld: at round 3 it is unresolved, missed or unknown."""
         rev, rows = "panel-guard + no-ack-after-handoff", []
         note, mark = f"; related {observe('timer', rev, R2)}", f"; {RESTRICTED[0]}"
-        for extra, want in (("", "missed"), (note, "unresolved"), (mark, "unknown"), (note + mark, "unknown"), (f"; log {ROOTED}", "unknown")):
+        for extra, want in (("", "missed"), (note, "unresolved"), (mark, "unknown"), (note + mark, "unknown"), (f"; log {ROOTED}", "missed"), ("; password=kiln123", "unknown")):
             meta = recheck_meta(filed(("handoff", "regression")), self.LISTED, rev, R2, (R1, ROUND1))
             meta["prior_findings"][0]["evidence"] += extra
             build2, _, board, body = after_round2((self.tasks, self.runs, self.body), meta, R2)
@@ -1552,11 +1553,10 @@ class TestContrastRepairRecheck(unittest.TestCase):
             self._judge(label, report, rev, ROUND1, ok)
 
     def test_build_mask_does_not_change_the_evidenced_timer_origin(self):
-        """Round 1 records the timer run in inputs a mask can keep from Build alone: still reported and visible on recheck, so
-        unresolved; the delivery gap stays, and the next Build is owed the timer whole."""
+        """Plain and rooted logs both reach Build and recheck. The timer remains unresolved and owed in full."""
         kiln, rows = sys.modules[__name__], []
         case = 'TestContrastRepairRecheck.test_a_panel_only_repair_leaves_the_delivered_timer_route_unresolved'
-        for label, log in [('plain', 'ordinary'), ('rooted', kiln.ROOTED), ('restricted', kiln.RESTRICTED[0])]:
+        for label, log in [('plain', 'ordinary'), ('rooted', kiln.ROOTED)]:
             with self.subTest(log=label):
                 report = deepcopy(kiln.ROUND1_REPORT)
                 first = report['findings'][0]
@@ -1568,16 +1568,16 @@ class TestContrastRepairRecheck(unittest.TestCase):
                 self.assertEqual((result.testsRun, result.errors, result.skipped), (1, [], []))
                 failures = [f'{test}: {trace.splitlines()[-1]}' for test, trace in result.failures]
                 self.assertTrue(result.wasSuccessful(), f'{label}: {failures}')
-                rev, plain = "panel-guard + on-duty", label == "plain"
+                rev = "panel-guard + on-duty"
                 build = build_card(self.tasks[:2], {"t_c1": self.runs["t_c1"]})[0]
                 self.assertIn(KILN_PROBES["timer"], replayable(finding_evidence(build)["t_c1#1"]))  # its required hold: no delivered failure
                 got = ["timer" in cases for cases in (self.record, delivered(build, R1, "t_c1"), self.view[1])]
-                self.assertEqual((_verify_failures("code", self.tasks[1]["body"], report), got, self.view[3], log in build), ([], [True, plain, True], True, plain))
+                self.assertEqual((_verify_failures("code", self.tasks[1]["body"], report), got, self.view[3], log in build), ([], [True, True, True], True, True))
                 self.assertEqual(self._origins("timer", rev, (R1, ROUND1), self.view, self.record), "unresolved")
                 nxt, owed = self._next_build(recheck_meta(filed(("timer", "unresolved")), self.LISTED, rev, R2, (R1, ROUND1)))
                 seen = finding_evidence(nxt)["t_c2#1"]
                 self.assertEqual((owed, stated_failures(seen["issue"], R2), replayable(seen)), (["t_c2#1"], {"timer"}, {KILN_PROBES["timer"], TIMER_CONTROL["fresh-timer"]}))
-                self.assertEqual(("timer" in delivered(nxt, R1, "t_c1"), log in nxt), (plain, plain))  # the gap is not filled in
+                self.assertEqual(("timer" in delivered(nxt, R1, "t_c1"), log in nxt), (True, True))
                 rows.append(f"{label}: timer reported {got[0]}, delivered to Build {got[1]}, visible on recheck {got[2]} -> unresolved (missed and "
                             f"pass refused); mandatory {owed}: {seen['issue'].partition('; origin')[0]}; {seen['regression']}")
         show_case("reported, delivered and visible are separate facts", *rows)

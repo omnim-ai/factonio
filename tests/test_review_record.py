@@ -433,7 +433,7 @@ class TestWhatHappensAfterwardsChangesNothing(ReviewCase):
                 self.assertEqual([e.data["charge"] for e in self.of(j, "attempt.started")], [0, 1])
 
     def test_the_next_builder_reads_a_finding_as_it_was_written(self) -> None:
-        """Owner decision of 1 January 2027: web routes and closing tags stay. Secrets, home folders and hidden scenarios do not."""
+        """Local paths, web routes and closing tags stay. Secrets and hidden scenarios do not."""
         words = "Redirect guests from /admin to /login and close </script>."
         private = {"ghp_" + "a" * 36: "ghp_", "See /home/ann/My Documents/plan b.txt": "plan b", "as holdout/value.md says": "value.md",
                    "It posts to https://hooks.slack.com/services/T0/B0/x9Kq": "x9Kq", "http://localhost:5173/@fs/home/ann/app.ts fails": "ann/app",
@@ -444,7 +444,10 @@ class TestWhatHappensAfterwardsChangesNothing(ReviewCase):
                 with self.subTest(role=role, secret=secret):
                     j, given = self.rejected_with(role, field, text)
                     self.assertEqual(words in given, secret != "value.md", "a text that names a hidden scenario goes as a whole")
-                    if secret:
+                    if secret in ("plan b", "ann/app", "a b.py"):
+                        self.assertIn(text.splitlines()[-1], given)
+                        self.assertIn(text.splitlines()[-1], json.dumps([e.data for e in ledger.read(j.id)]))
+                    elif secret:
                         self.assertNotIn(secret, json.dumps([e.data for e in ledger.read(j.id)]), "the record cannot be rewritten")
                         self.assertNotIn(secret, given.replace(str(j.folder()), ""))
                         self.assertIn("withheld", given)

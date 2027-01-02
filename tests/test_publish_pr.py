@@ -626,18 +626,18 @@ class TestPublishPr(unittest.TestCase):
                     self.assertIn("review covered base 'develop', not 'main'", res["error"])
             self.assertEqual({r["evidence"]["gate"]["check"] for r in _publish_rows()}, {"local_verification"})
 
-    def test_barrier_tainted_title_or_body_is_refused_before_push(self):
-        with isolated_hermes_home(stores=True) as home, _git_env():
-            fx = PublishFixture(home)
-            (fx.local / "leak.md").write_text("Covers hold-out scenario 02\n", encoding="utf-8")
-            for name, kw in (("title", {"title": "Fix holdout/s1.md"}), ("body", {"body": "see HOLDOUT notes"}),
-                             ("body_file", {"body": None, "body_file": "leak.md"})):
-                with self.subTest(name):
-                    gh = PublishGh(head=fx.sha)
-                    res, git_calls = self._publish(fx, gh, **kw)
-                    self._assert_refused_before_push(fx, res, gh, git_calls)
-                    self.assertEqual(res["check"], "information_barrier")
-            self.assertNotIn("hold", json.dumps(_publish_rows()).lower())
+    def test_publish_withholds_private_parts_and_locates_them_for_the_owner(self):
+        for field, kw in (("title", {"title": "Fix holdout/s1.md"}), ("body", {"body": "See password=hunter2"}),
+                          ("body", {"body": None, "body_file": "leak.md"})):
+            with self.subTest(field), isolated_hermes_home(stores=True) as home, _git_env():
+                fx = PublishFixture(home)
+                (fx.local / "leak.md").write_text("See /home/ann/private\n", encoding="utf-8")
+                gh = PublishGh(head=fx.sha)
+                res, _ = self._publish(fx, gh, **kw)
+                self.assertTrue(res["ok"], res)
+                self.assertIn(f"{field}, starting at line 1", str(res.get("withheld")), kw)
+                self.assertNotRegex(str(gh.calls) + gh.body_text, r"s1\.md|hunter2|ann/private")
+                self.assertNotRegex(json.dumps(_publish_rows()), r"s1\.md|hunter2")
 
     def test_body_file_is_confined_to_regular_files_inside_the_checkout(self):
         with isolated_hermes_home(stores=True) as home, _git_env():

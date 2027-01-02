@@ -24,15 +24,14 @@ from factonio.verification.panel_parts import refs, stamps
 
 class TestColdReadFastPathHardening(unittest.TestCase):
     def test_host_path_markers_without_separators_are_host_paths(self):
-        for marker in ("HERMES_HOME", "plugin-data", "x.hermes", "Plugin-Data"):
-            self.assertTrue(vocabulary.is_host_path_value(marker), marker)
-        for plain in ("hermes", "plugin", "data", "factonio:build", ""):
-            self.assertFalse(vocabulary.is_host_path_value(plain), plain)
+        from factonio.foundation.private_text import for_record
+        for plain in ("HERMES_HOME", "plugin-data", "x.hermes", "Plugin-Data", "hermes", "plugin", "data", "factonio:build", ""):
+            self.assertEqual(for_record(plain), plain)
 
     def test_scrub_public_redacts_inside_tuples_and_lists(self):
         for container in (tuple, list):
             self.assertEqual(vocabulary.scrub_public(container(["holdout/s1.md", "ok", 1])),
-                             [vocabulary.HOLDOUT_REDACTED, "ok", 1])
+                             [vocabulary.WITHHELD_BARRIER, "ok", 1])
 
     def test_scrub_public_every_type_branch(self):
         class Text(str):
@@ -41,13 +40,13 @@ class TestColdReadFastPathHardening(unittest.TestCase):
         class Items(list):  # a list subclass that is not exactly `list`
             pass
 
-        red, ok_text = vocabulary.HOLDOUT_REDACTED, Text("ok")
+        red, ok_text = vocabulary.WITHHELD_BARRIER, Text("ok")
         cases = [
-            ("ok", "ok"), ("holdout/a", red), ("é ok", "é ok"), ("tab\tok", "tab\tok"), ("ho\x1b[31mldout", red),
-            ("bad\ud800", "bad?"), (ok_text, ok_text), (Text("holdout/a"), red), (7, 7), (True, True), (None, None),
+            ("ok", "ok"), ("holdout/a", red), ("é ok", "é ok"), ("tab\tok", "tab\tok"), ("ho\x1b[31mldout/a", red),
+            ("bad\ud800", "bad?"), (ok_text, "ok"), (Text("holdout/a"), red), (7, 7), (True, True), (None, None),
             (1.5, 1.5), (math.inf, None), (-math.inf, None), (math.nan, None), (b"holdout", b"holdout"),
-            (MappingProxyType({"holdout_path": 1, "k": "holdout/x", "\ud800": 2, "n": 3}), {"k": red, "n": 3}),
-            ({"holdout": 1, 2: ["holdout/b", "ok"]}, {2: [red, "ok"]}), (Items(["holdout/c", 1]), [red, 1]),
+            (MappingProxyType({"holdout_path": 1, "k": "holdout/x", "\ud800": 2, "n": 3}), {"holdout_path": 1, "k": red, "n": 3}),
+            ({"holdout": 1, 2: ["holdout/b", "ok"]}, {"holdout": 1, 2: [red, "ok"]}), (Items(["holdout/c", 1]), [red, 1]),
             (("ok", "holdout/d"), ["ok", red]), ((), []), ({}, {}),
         ]
         for value, want in cases:

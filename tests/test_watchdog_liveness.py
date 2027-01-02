@@ -538,11 +538,14 @@ class TestWatchdogLiveness(unittest.TestCase):
         alerts = {a["task_id"]: a for a in out["alerts"]}
         self.assertEqual((set(alerts), sent), ({"t_a", "t_b", "t_c"}, out["alerts"]))
         self.assertNotIn("hold-out", json.dumps([out, triage.calls]))
-        self.assertEqual(triage.calls[0]["recent_comments"], [{"author": "[redacted]", "body": "ok"},
-                                                               {"author": "human", "body": "[redacted]"}])
-        self.assertEqual((triage.calls[0]["title"], alerts["t_a"]["title"], alerts["t_a"]["reason"], alerts["t_c"]["reason"]),
-                         ("[redacted]", "[redacted]", "[redacted]", "[redacted]"))
-        self.assertRegex(alerts["t_b"]["reason"], r"^Blocked after 9 consecutive failures \(cap \d+\): \[redacted\]$")
+        from factonio.foundation.private_text import for_outside
+        hidden = for_outside(leak, (), ())
+        self.assertEqual(triage.calls[0]["recent_comments"], [{"author": hidden, "body": "ok"},
+                                                               {"author": "human", "body": hidden}])
+        self.assertEqual((triage.calls[0]["title"], alerts["t_a"]["title"], alerts["t_c"]["reason"]), (hidden,) * 3)
+        self.assertTrue(alerts["t_a"]["reason"].endswith("Triage: stalled — " + hidden))
+        self.assertTrue(alerts["t_b"]["reason"].endswith(": " + hidden))
+        self.assertRegex(alerts["t_b"]["reason"], r"^Blocked after 9 consecutive failures \(cap \d+\): ")
 
     def test_dedup_is_kind_aware_so_escalation_alerts_once(self):
         from factonio.runtime.watchdog import run_watchdog_tick

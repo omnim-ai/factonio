@@ -295,7 +295,7 @@ class TestJourneyLooseningGate(unittest.TestCase):
         hidden = ("/secret/holdout",)
         raw = {"checked": True, "loosened": True, "findings": ["Gate loosening: x"], "loosened_journeys": [
             {"hook": "journeys", "journey": "app.cold-open", "reason": "changes /secret/holdout/a.json"}, "junk"]}
-        scrubbed = {"hook": "journeys", "journey": "app.cold-open", "reason": "changes [scenario-dir]/a.json"}
+        scrubbed = {"hook": "journeys", "journey": "app.cold-open", "reason": "[withheld: barrier]"}
         self.assertEqual(public_gate(raw, ["removed"], hidden), {
             "checked": True, "loosened": True, "findings": ["removed", "Gate loosening: x"],
             "loosened_journeys": [scrubbed]})
@@ -315,7 +315,7 @@ class TestJourneyLooseningGate(unittest.TestCase):
                   "gate_loosening": {"findings": [], "loosened_journeys": [
                       {"hook": "h", "journey": "j", "reason": "changes /tmp/clone-1/x.json"}]}}
         out = mv._scrub_worktree_paths(result, ("/tmp/clone-1",), ())
-        self.assertNotIn("/tmp/clone-1", json.dumps(out["gate_loosening"]))
+        self.assertIn("changes /tmp/clone-1/x.json", json.dumps(out["gate_loosening"]))
 
 if __name__ == "__main__":
     unittest.main()

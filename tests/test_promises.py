@@ -616,17 +616,17 @@ class TestTheRecord(PromiseCase):
         self.assertEqual([text for who, text in w.history(j.id) if who == "owner"], [])
         self.stays_out(j, "rejected")
 
-    def test_r39_private_paths_stay_out_of_what_is_shown(self) -> None:
-        w = self.world()
+    def test_r39_private_paths_are_shown_here_and_never_leave(self) -> None:
+        w = self.world(hosted=True)
         j = w.start()
         w.note(j.id, f"Read {w.home}/notes with a harmless marker.")
-        self.ok(j.build())
-        j.review(code="reject")
-        self.assertEqual(w.waiting(), [(j.id, "rejection")], "the Inbox has something to show")
-        shown = w.screens(j.id)
-        self.assertIn("harmless marker", shown)
-        self.assertIn("VALUE is wrong", shown)
-        self.assertNotIn(str(w.home), shown)
+        self.ok(j.build(pr_body=f"Sets VALUE as {w.home}/notes says. The rest stays."))
+        j.review()
+        self.assertIn(f"{w.home}/notes with a harmless marker", w.screens(j.id))
+        self.assertTrue(j.publish(None, "--body", f"Sets VALUE as {w.home}/notes says. The rest stays.")["published"])
+        sent = w.forge.pr(j.change)["body"]
+        self.assertIn("The rest stays.", sent)
+        self.assertNotIn(str(w.home), sent)
 
 
 # Where the rest of a promise is tested today, because this driver has no GitLab, panel, stack or past work.

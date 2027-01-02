@@ -134,9 +134,10 @@ def _silent_arena(params: ArenaParams) -> str:
     from ..arena.arena import evaluate_arena
 
     try:
-        return json_ok(evaluate_arena(**params.model_dump(exclude_unset=True), notify=False))
+        args = params.model_dump(exclude_unset=True)
+        return json_ok(evaluate_arena(**args, notify=False), workstream=args.get("workstream"))
     except Exception as exc:
-        return json_err(exc)
+        return json_err(exc, workstream=params.model_dump().get("workstream"))
 
 
 def factonio_evaluate_arena(call: ToolCall, params: ArenaParams) -> dict[str, Any] | ToolError:

@@ -72,9 +72,13 @@ def acceptance_candidate(event: ledger.Event, *, repo: str, head_sha: str | None
     if not isinstance(ev, dict) or type(ev.get("schema_version")) is not int:
         return None
     try:
-        if build_acceptance_evidence(**{k: v for k, v in ev.items() if k not in ("schema_version", "findings_digest")}) != ev:
-            return None
-    except (TypeError, ValueError):
+        canonical = build_acceptance_evidence(**{k: v for k, v in ev.items() if k not in ("schema_version", "findings_digest")})
+        if canonical != ev:
+            # Withheld fields cannot prove their own identity. Re-read the pinned commits instead.
+            if canonical["repo"].lower() != repo.lower() or journey_evidence(
+                    repo, ref=canonical["head_sha"], base_ref=canonical["base_sha"], proposal=True) != ev:
+                return None
+    except (TypeError, ValueError, OSError):
         return None
     if ev["repo"].lower() != repo.lower() or head_sha is not None and ev["head_sha"] != head_sha.lower():
         return None

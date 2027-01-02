@@ -7,12 +7,10 @@ import math
 import os
 import re
 import stat
-import sys
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.ports import EnvSession
-from ..foundation.vocabulary import redact_holdout_text
 from .approval import resolve_approval_key
 from .check import check_harness, formal_in_sync
 from .failure_log import collect_hook_runs, failed_hook_runs, with_full_streams
@@ -29,7 +27,6 @@ from .schema import (
     is_ignored_scenario_dir,
     optional_unit_slug,
     resolve_unit_scenario_scope,
-    sanitize_public_excerpt,
     validate_timeout,
 )
 
@@ -198,7 +195,7 @@ def harness_flags(chk: dict[str, Any]) -> dict[str, bool]:
 
 
 def hook_evidence(chk: dict[str, Any], *, timings: bool = False, worktree_paths: Sequence[str] = (),
-                  hidden: Sequence[str] = ()) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                  hidden: Optional[Sequence[str]] = ()) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """``(required_hooks, hook_results)`` fast-path evidence from a `check_harness` result; with ``timings`` (the
     Mechanical Verification receipt) results also keep each hook's public ``kind`` and ``duration_s`` / ``timeout_s`` when known.
     A failing result also carries its barrier-safe `failing_hook_diagnostics` (sanitized with ``worktree_paths`` and
@@ -253,19 +250,25 @@ def first_output_line(res: Mapping[str, Any]) -> str:
     return ""
 
 
+def reader_output_line(result: Mapping[str, Any], hidden: Optional[Sequence[str]]) -> str:
+    from .public_evidence import projected_streams
+    return first_output_line(projected_streams(result, hidden))
+
+
 def failing_hook_diagnostics(result: Mapping[str, Any], worktree_paths: Sequence[str] = (),
-                             hidden: Sequence[str] = (), names: Optional[re.Pattern[str]] = None) -> dict[str, Any]:
+                             hidden: Optional[Sequence[str]] = (), names: Optional[re.Pattern[str]] = None) -> dict[str, Any]:
     """Barrier-safe diagnostics of one failing hook ``result``: ``exit_code`` (int or ``None``), ``timed_out``, the
     `sanitize_public_excerpt` of its `first_output_line` (``output_excerpt``, at most 200 chars) and, when it has a
     ``report``, its ``report_error_code`` and first `MAX_REPORT_VIOLATIONS` ``report_violations`` (each sanitized).
     ``names``: the `withheld_names` never shown in them."""
     def clean(text: Any) -> str:
-        whole = sanitize_public_excerpt(str(text), worktree_paths=worktree_paths, hidden=hidden, limit=sys.maxsize)
-        return redact_holdout_text(public_error(whole, (), names)[:PUBLIC_EXCERPT_CHARS])
+        return public_error(str(text), hidden, names, limit=PUBLIC_EXCERPT_CHARS)
+
+    from .public_evidence import format_error
 
     code = result.get("exit_code")
     out: dict[str, Any] = {"exit_code": code if type(code) is int else None, "timed_out": result.get("timed_out") is True,
-                           "output_excerpt": clean(first_output_line(result))}
+                           "output_excerpt": format_error(reader_output_line(result, hidden), names, PUBLIC_EXCERPT_CHARS)}
     report = result.get("report")
     if isinstance(report, Mapping):
         error_code = report.get("error_code")
@@ -329,7 +332,7 @@ def optional_hook_evidence(chk: dict[str, Any]) -> list[dict[str, Any]]:
             if isinstance(r, dict) and r.get("optional") is True and r.get("name")]
 
 
-def optional_not_run(chk: Mapping[str, Any], worktree_paths: Sequence[str], hidden: Sequence[str]) -> list[str]:
+def optional_not_run(chk: Mapping[str, Any], worktree_paths: Sequence[str], hidden: Optional[Sequence[str]]) -> list[str]:
     """One public warning per optional hook that did not run, e.g. because its host resource was denied."""
     names = withheld_names(declared_names(chk.get("hooks")))
     lines = [failing_hook_error({"name": r["name"], "ok": False,
@@ -344,7 +347,7 @@ def _path_spellings(path: Path) -> tuple[str, ...]:
     return tuple(dict.fromkeys([str(path), os.path.realpath(path)]))
 
 
-def public_gate(gate: Mapping[str, Any], removed: Sequence[str], hidden: tuple[str, ...]) -> dict[str, Any]:
+def public_gate(gate: Mapping[str, Any], removed: Sequence[str], hidden: Optional[tuple[str, ...]]) -> dict[str, Any]:
     """``gate`` (a `detect_harness_gate_loosening` result) as public ``{checked, loosened, findings}`` (fail closed:
     ``removed`` harness files or a non-``False`` ``loosened`` count as loosened), plus its scrubbed structured
     ``loosened_journeys`` only when there are some, so a journey-free result keeps its legacy bytes, and its owner
@@ -359,20 +362,26 @@ def public_gate(gate: Mapping[str, Any], removed: Sequence[str], hidden: tuple[s
     return {**out, "loosened_journeys": journeys} if journeys else out
 
 
-def _inventory(holdout_dir: Optional[str | Path], unit: Optional[str]
-               ) -> tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]:
+def reader_inventory(holdout_dir: Optional[str | Path], unit: Optional[str]
+                     ) -> tuple[Optional[list[dict[str, Any]]], Optional[tuple[str, ...]]]:
     """``(holdout_scenarios, hidden)``: the read-only prose inventory, or ``None`` (unclassified, so Exploratory Checks are
     required) without a directory or when the unit scope or the walk fails. ``ValueError`` on an invalid directory."""
     if holdout_dir is None:
         return None, ()
     scope = resolve_holdout_scope(holdout_dir, unit=unit)
     top: Optional[Path] = scope["scoped_dir"]
+    from ..trail.readers import directory_names
+    names = directory_names(scope["root"])
+    if names is None:
+        return None, None
     hidden = tuple(dict.fromkeys([str(scope["root"]), *([str(top)] if top else []),
-                                  str(Path(holdout_dir).expanduser()), str(holdout_dir)]))
+                                  str(Path(holdout_dir).expanduser()), str(holdout_dir), *names]))
     if top is None:
         return None, hidden
     scenarios, errors = classify_scenarios(top)
-    return (None if errors else scenarios), hidden
+    if errors or directory_names(scope["root"]) != names:
+        return None, None
+    return scenarios, hidden
 
 
 def run_mechanical_checks(
@@ -401,7 +410,7 @@ def run_mechanical_checks(
     validate_timeout(timeout)
     clean_unit = optional_unit_slug(unit)
     target = resolve_repo(repo_spec)
-    scenarios, hidden = _inventory(holdout_dir, clean_unit)
+    scenarios, hidden = reader_inventory(holdout_dir, clean_unit)
     with collect_hook_runs() as runs:  # each excerpt is selected from the complete output, never persisted here
         chk = check_harness(repo_spec, run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
                             **supported_kwargs(check_harness, parallel_hooks=True,

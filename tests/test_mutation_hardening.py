@@ -191,7 +191,8 @@ class TestValidatorsHardening(unittest.TestCase):
         from factonio.foundation.validators import validate_workstream_slug
 
         self.assertEqual(validate_workstream_slug("acme.svc_1-x"), "acme.svc_1-x")
-        for bad in (None, "", "-x", "a/b", "a..b", "x" * 129, "my-holdout-run", 5):
+        self.assertEqual(validate_workstream_slug("my-holdout-run"), "my-holdout-run")
+        for bad in (None, "", "-x", "a/b", "a..b", "x" * 129, "holdout/run", 5):
             with self.assertRaises(ValueError, msg=bad):
                 validate_workstream_slug(bad)
         self.assertEqual(validate_workstream_slug("a" * 128), "a" * 128)
@@ -255,7 +256,7 @@ class TestIdempotencyValidatorsHardening(unittest.TestCase):
             ("k\x7f", "idempotency_key must not contain whitespace or control characters"),
             ("a b", "idempotency_key must not contain whitespace or control characters"),
             ("\u00a0", "idempotency_key must not contain whitespace or control characters"),
-            ("HOLDOUT", "idempotency_key must not contain Information Barrier references"),
+            ("HOLDOUT/x", "idempotency_key must not contain Information Barrier references"),
         )
         for value, message in cases:
             with self.subTest(value=value), self.assertRaises(ValueError) as caught:
@@ -300,7 +301,8 @@ class TestForgeIdentityHardening(unittest.TestCase):
         self.assertEqual(validate_github_host(limit), limit)
         self.assertEqual(validate_github_host("a.b"), "a.b")
         self.assertEqual(validate_github_host("a" * 63 + ".io"), "a" * 63 + ".io")
-        for bad in (limit + "f", "ab", "a" * 64 + ".io", "holdout.corp.io", 5):
+        self.assertEqual(validate_github_host("holdout.corp.io"), "holdout.corp.io")
+        for bad in (limit + "f", "ab", "a" * 64 + ".io", 5):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^host must be a lowercase hostname"):
                 validate_github_host(bad)
 
@@ -335,7 +337,8 @@ class TestForgeIdentityHardening(unittest.TestCase):
         self.assertTrue(is_local_repo_name("local/.9"))
         self.assertEqual(derive_local_repo_name("x"), ("local/x", "local-x"))
         self.assertEqual(derive_local_repo_name("-a b-"), ("local/a-b", "local-a-b"))
-        for bad in ("", "-", "_", "my-holdout"):
+        self.assertEqual(derive_local_repo_name("my-holdout"), ("local/my-holdout", "local-my-holdout"))
+        for bad in ("", "-", "_"):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "cannot derive a local repository name"):
                 derive_local_repo_name(bad)
 
@@ -372,8 +375,9 @@ class TestForgePortHardening(unittest.TestCase):
         exact = ("a" * 61 + ".") * 4 + "b" + ".cde"  # 253 chars
         for good in (exact, exact + ":65535", "a.b:1", "a.b:9", "a.b:10000", "a" * 63 + ".io"):
             self.assertEqual(validate_forge_host(good), good)
+        self.assertEqual(validate_forge_host("holdout.corp.io:1"), "holdout.corp.io:1")
         for bad in (exact + "f", exact + "f:1", "ab", "ab:1", "a.b:65536", "a.b:99999", "a.b:0", "a.b:123456",
-                    "a.b:", "a.b:x", ":1", "a" * 64 + ".io", "holdout.corp.io:1", 5, None):
+                    "a.b:", "a.b:x", ":1", "a" * 64 + ".io", 5, None):
             with self.subTest(bad=bad), self.assertRaisesRegex(
                 ValueError, r"^host must be a lowercase hostname with an optional :port such as "
                             r"'gitlab.example.com:8443'; got "):
@@ -396,7 +400,7 @@ class TestForgePortHardening(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "are not repository names$"):
                 validate_repo_path(bad)
         with self.assertRaisesRegex(ValueError, "^slug must not contain Information Barrier references$"):
-            validate_repo_path("a/my-holdout", field="slug")
+            validate_repo_path("a/holdout/x", field="slug")
         self.assertEqual(validate_repo_path("a/x-.y_"), "a/x-.y_")
 
     def test_parse_forge_repo_spec_branches(self):
@@ -440,8 +444,9 @@ class TestForgePortHardening(unittest.TestCase):
         for bad in ("HEAD", "@", "/main", "main/", "a//b", "/", "main~1", "@{-1}", "a.lock", ".a"):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, f"^branch '{bad}' is not a valid local"):
                 validate_change_id(bad, forge="local", field="branch")
-        with self.assertRaisesRegex(ValueError, "^change_id 'x-holdout' is not a valid local branch name$"):
-            validate_change_id("x-holdout", forge="local")
+        self.assertEqual(validate_change_id("x-holdout", forge="local"), "x-holdout")
+        with self.assertRaises(ValueError):
+            validate_change_id("holdout/x", forge="local")
         with self.assertRaisesRegex(ValueError, "^branch must not contain"):
             validate_change_id("a b", forge="local", field="branch")
         with self.assertRaisesRegex(ValueError, "^unknown forge 'GitHub'$"):
@@ -572,7 +577,7 @@ class TestForgePortHardening(unittest.TestCase):
 
 class TestVocabularyHardening(unittest.TestCase):
     def test_fold_and_holdout_detection(self):
-        from factonio.foundation.vocabulary import contains_holdout_reference, fold_text, fold_text_plain, has_holdout_reference
+        from factonio.foundation.vocabulary import contains_holdout_reference, fold_text, fold_text_plain
 
         self.assertEqual(fold_text("a\tb\nc\rd"), "a b c d")
         self.assertEqual(fold_text("a\u2028b\u2029c"), "a b c")
@@ -580,12 +585,12 @@ class TestVocabularyHardening(unittest.TestCase):
         self.assertEqual(fold_text("ho\x1b[31mldout"), "holdout")
         self.assertEqual(fold_text_plain("a\tb"), "a b")
         self.assertEqual(fold_text("ＡＢ"), "AB")
-        for text in ("holdout/x", "Hold-Out", "hol\tdout/x", "ho\x1b[31mldout", "x/holdouts"):
+        for text in ("holdout/x", "Hold-Out/x", "hol\tdout/x", "ho\x1b[31mldout/x", "x/holdouts/y"):
             self.assertTrue(contains_holdout_reference(text), text)
-        for text in ("hold out for review", "", None, "household"):
+        for text in ("hold out for review", "", None, "household", "Hold-Out", "ho\x1b[31mldout"):
             self.assertFalse(contains_holdout_reference(text), text)
-        self.assertTrue(has_holdout_reference("x", folded="holdout"))
-        self.assertFalse(has_holdout_reference("plain", folded=None))
+        self.assertTrue(contains_holdout_reference("%68oldout%2Fx"))
+        self.assertFalse(contains_holdout_reference("plain"))
 
     def test_drop_controls_branches_and_tables(self):
         from types import MappingProxyType
@@ -619,17 +624,17 @@ class TestVocabularyHardening(unittest.TestCase):
             self.assertEqual(_drop_controls(text, keep), want, (text, keep))
 
     def test_redact_and_scrub_public(self):
-        from factonio.foundation.vocabulary import HOLDOUT_REDACTED, redact_holdout_text, scrub_public
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER, scrub_public
 
-        self.assertEqual(redact_holdout_text("see holdout/a b"), HOLDOUT_REDACTED)
-        self.assertEqual(redact_holdout_text("fine\ttext"), "fine text")
-        self.assertEqual(scrub_public("holdout/x"), HOLDOUT_REDACTED)
+        self.assertEqual(scrub_public("see holdout/a b"), WITHHELD_BARRIER)
+        self.assertEqual(scrub_public("fine\ttext"), "fine\ttext")
+        self.assertEqual(scrub_public("holdout/x"), WITHHELD_BARRIER)
         self.assertEqual(scrub_public("ok"), "ok")
         self.assertIsNone(scrub_public(float("nan")))
         self.assertIsNone(scrub_public(float("inf")))
         self.assertEqual(scrub_public(1.5), 1.5)
         self.assertEqual(scrub_public({"holdout": 1, "k": ["holdout/y", 2, (3,)]}),
-                         {"k": [HOLDOUT_REDACTED, 2, [3]]})
+                         {"holdout": 1, "k": [WITHHELD_BARRIER, 2, [3]]})
         self.assertEqual(scrub_public(7), 7)
         self.assertIsNone(scrub_public(None))
 
@@ -647,25 +652,25 @@ class TestVocabularyHardening(unittest.TestCase):
             self.assertFalse(is_public_hook_name(bad), repr(bad))
 
     def test_scrub_public_never_emits_unencodable_text(self):
-        from factonio.foundation.vocabulary import HOLDOUT_REDACTED, scrub_public
+        from factonio.foundation.vocabulary import WITHHELD_BARRIER, scrub_public
 
         self.assertEqual(scrub_public("a\ud800b"), "a?b")
-        self.assertEqual(scrub_public("holdout/\ud800"), HOLDOUT_REDACTED)
+        self.assertEqual(scrub_public("holdout/\ud800"), WITHHELD_BARRIER)
         self.assertEqual(scrub_public("é\U0001f600"), "é\U0001f600")
-        self.assertEqual(scrub_public({"a\ud800": 1, "b": ["\udfff"], 3: "x", "holdout": 2}), {"b": ["?"], 3: "x"})
+        self.assertEqual(scrub_public({"a\ud800": 1, "b": ["\udfff"], 3: "x", "holdout": 2}), {"b": ["?"], 3: "x", "holdout": 2})
         json.dumps(scrub_public({"k": "x\ud800"}), ensure_ascii=False).encode("utf-8")
 
     def test_host_path_values_are_detected_and_omitted(self):
-        from factonio.foundation.vocabulary import is_host_path_value, scrub_host_paths
+        from factonio.foundation.private_text import for_record, for_outside, MARK
 
-        for host in ("/x", "~/a", "C:/x", "a/.hermes/b", "see /home/u/x", "x (/tmp/y)"):
-            self.assertIs(is_host_path_value(host), True, host)
+        for host in ("~/a", "C:/x", "see /home/u/x", "x (/tmp/y)"):
+            self.assertIn(MARK, for_outside(host, (), ()))
+            self.assertEqual(for_record(host), host)
         for safe in ("feat/x", "a...b", "GET /status", "", None, 3, ["/x"], {"k": "/x"}):
-            self.assertIs(is_host_path_value(safe), False, repr(safe))
-        self.assertEqual(scrub_host_paths({"a": "/x", "b": "ok", "c": ["/y", "z", {"d": "~/e", "f": 1}]}),
-                         {"b": "ok", "c": ["z", {"f": 1}]})
-        self.assertEqual(scrub_host_paths(("/x", "y")), ["y"])
-        self.assertEqual(scrub_host_paths("/x"), "/x")
+            self.assertEqual(for_outside(safe, (), ()), safe)
+        self.assertEqual(for_outside({"a": "/x", "b": "ok", "c": ["/y", "z", {"d": "~/e", "f": 1}]}, (), ("/x", "/y")),
+                         {"a": MARK, "b": "ok", "c": [MARK, "z", {"d": MARK, "f": 1}]})
+        self.assertEqual(for_outside("/x", (), ("/x",)), MARK)
 
     def test_duration_and_timeout_normalization(self):
         from factonio.foundation.vocabulary import duration_or_none, timeout_or_none
@@ -1280,7 +1285,7 @@ class TestMechanicalChecksReceiptHardening(unittest.TestCase):
         for bad in (None, [], "ok", {"ok": True}, {"ran": True}, {"ran": 1, "ok": True}, {"ran": True, "ok": 1},
                     {"ran": False, "ok": True}, {"ran": True, "ok": False}, {**GOOD_RECEIPT, "scripts_ok": False},
                     {**GOOD_RECEIPT, "repo_clean": None}, {**GOOD_RECEIPT, "note": "see holdout/s1.md"},
-                    {**GOOD_RECEIPT, "holdout_count": 2}):
+                    {**GOOD_RECEIPT, "holdout/count": 2}):
             self.assertFalse(valid_mechanical_checks_receipt(bad), bad)
 
 
@@ -1478,7 +1483,7 @@ class TestGlossaryAliasHardening(unittest.TestCase):
 
         self.assertEqual(validate_unit_slug("A1-b"), "a1-b")
         self.assertEqual(validate_unit_slug("z" * 64), "z" * 64)
-        for bad in (" unit-1 ", " a1-b", "a1-b ", "\u00a0unit", "unit\u2000", "z" * 65, "-a", "a-", "a\tb", "a\x1bb", "holdout", "hold_out-x", "", None, 1):
+        for bad in (" unit-1 ", " a1-b", "a1-b ", "\u00a0unit", "unit\u2000", "z" * 65, "-a", "a-", "a\tb", "a\x1bb", "holdout/x", "hold_out-x", "", None, 1):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 validate_unit_slug(bad)
         with self.assertRaisesRegex(ValueError, "^slug must not contain control"):
@@ -1492,7 +1497,8 @@ class TestGlossaryAliasHardening(unittest.TestCase):
         self.assertEqual(parse_unit_slug("x\n- Unit: `u-1`\ny"), "u-1")
         self.assertEqual(parse_unit_slug("- Unit: u-1"), "u-1")
         self.assertEqual(parse_unit_slug("- Unit: `u-1`\n- Unit: u-1"), "u-1")
-        for body in (None, "", "- Unit: `u-1`\n- Unit: u-2", "- Unit: `bad slug`", "- Unit: `holdout`", "- Unit: x y"):
+        self.assertEqual(parse_unit_slug("- Unit: `holdout`"), "holdout")
+        for body in (None, "", "- Unit: `u-1`\n- Unit: u-2", "- Unit: `bad slug`", "- Unit: `holdout/x`", "- Unit: x y"):
             self.assertIsNone(parse_unit_slug(body), repr(body))
         from factonio.verification.review_record import reviews
         from tests._repo_fixtures import seed_panel
@@ -1649,13 +1655,13 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         deep: Any = "x"
         for _ in range(9):
             deep = [deep]
-        for bad in ("hol\tdout/secret", "hol\x00dout/secret", b"hol\tdout/secret", ["hol\tdout/secret"], {"hol\tdout/x": 1}, {"k": "hol\x00dout"}, deep):
+        for bad in ("hol\tdout/secret", "hol\x00dout/secret", b"hol\tdout/secret", ["hol\tdout/secret"], {"hol\tdout/x": 1}, {"k": "hol\x00dout/x"}, deep):
             for fn in (validators.validate_full_sha, validators.validate_pr_number, validators.validate_retry_limit):
                 with self.assertRaises(ValueError) as ctx:
                     fn(bad)
                 self.assertIn("<redacted>", str(ctx.exception))
                 self.assertFalse(contains_holdout_reference(str(ctx.exception)))
-        for bad_branch in ("-holdout/x", "a..holdout", "holdout x", "hold\tout/x", "hol\x00dout/x", ["hold\tout/x"]):
+        for bad_branch in ("-holdout/x", "a../holdout/x", "holdout/x y", "hold\tout/x", "hol\x00dout/x", ["hold\tout/x"]):
             with self.assertRaises(ValueError) as ctx:
                 validators.validate_default_branch(bad_branch)
             self.assertIn("<redacted>", str(ctx.exception))
@@ -1674,15 +1680,14 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
             self.assertEqual(v.validate_cache_env_key(ok), ok)
         bad = (None, 1, "", "a", "1A", "A" * 65, "A-B", "PATH", "CC", "HOME", "LD_PRELOAD", "AWS_REGION", "GIT_DIR",
                "JAVA_OPTS", "X_FLAGS", "MY_KEY", "TOKEN_FILE", "PASSWORDLESS_DIR", "MY_SECRETS_DIR", "CREDENTIALS_PATH",
-               "HOLDOUT_CACHE", "RUSTC", "RUSTDOC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTDOC", "RUSTC_WRAPPER",
+               "RUSTC", "RUSTDOC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTDOC", "RUSTC_WRAPPER",
                "RUSTC_WORKSPACE_WRAPPER", "X_LINKER", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER")
         for value in bad:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 v.validate_cache_env_key(value)
         with self.assertRaisesRegex(ValueError, "^cache_env key 'PATH' is a blocked environment variable$"):
             v.validate_cache_env_key("PATH")
-        with self.assertRaisesRegex(ValueError, "^cache_env key must not contain Information Barrier references$"):
-            v.validate_cache_env_key("HOLDOUT_CACHE")
+        self.assertEqual(v.validate_cache_env_key("HOLDOUT_CACHE"), "HOLDOUT_CACHE")
 
     def test_cache_env_templates_are_cache_dir_relative(self):
         from factonio.foundation import validators as v
@@ -1692,7 +1697,7 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
             self.assertEqual(v.validate_cache_env_template(ok), ok)
         bad = (None, 1, "", "{cache}/x", "{cache_dir}x", "{cache_dir}/", "{cache_dir}//x", "{cache_dir}/./x",
                "{cache_dir}/../x", "{cache_dir}/x/..", "{cache_dir}/a b", "{cache_dir}/a\\b", "{cache_dir}/{x}",
-               "{cache_dir}/$HOME", "{cache_dir}/holdout", "/tmp/x", f"{{cache_dir}}/{seg}/{'b' * 128}", f"{{cache_dir}}/{'a' * 129}")
+               "{cache_dir}/$HOME", "{cache_dir}/holdout/x", "/tmp/x", f"{{cache_dir}}/{seg}/{'b' * 128}", f"{{cache_dir}}/{'a' * 129}")
         for value in bad:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 v.validate_cache_env_template(value)
@@ -1718,7 +1723,7 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
         for ok in ("build", "vendor/bundle", ".gradle", ".github", "a" * 128 + "/" + "b" * 127):
             self.assertEqual(v.validate_regenerable_dir(ok), ok)
         bad = (None, "", ".", "..", "/abs", "a/", "a//b", "a/./b", "a/../b", "a\\b", "a b", "*.egg", ".git", ".factonio",
-               "a/.git", "x/.factonio/y", "holdout/cases", "a/Holdout", "a" * 128 + "/" + "b" * 128)
+               "a/.git", "x/.factonio/y", "holdout/cases", "a/Holdout/x", "a" * 128 + "/" + "b" * 128)
         for value in bad:
             with self.subTest(value=value), self.assertRaises(ValueError) as ctx:
                 v.validate_regenerable_dir(value)
@@ -1860,12 +1865,13 @@ class TestEnvRunnerFoundationHardening(unittest.TestCase):
             v.validate_runner_rel_path("a.txt", "p", allowed_suffixes=(".json", ".yml"))
         for ok in ("python@3.12", "npm:prettier@3.3.3", "a@b", "A" * 64 + "@" + "1" * 64):
             self.assertEqual(v.validate_mise_tool_spec(ok), ok)
-        for bad in (None, 1, "a", "a@", "@1", "-a@1", "a@-1", "a@1 b", "a" * 65 + "@1", "a@" + "1" * 65, "holdout@1"):
+        self.assertEqual(v.validate_mise_tool_spec("holdout@1"), "holdout@1")
+        for bad in (None, 1, "a", "a@", "@1", "-a@1", "a@-1", "a@1 b", "a" * 65 + "@1", "a@" + "1" * 65):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^t entry must be a 'name@version'"):
                 v.validate_mise_tool_spec(bad, "t")
         for ok in ("/w", "/workspaces/a.b"):
             self.assertEqual(v.validate_container_abs_path(ok), ok)
-        for bad in (None, "", "/", "w", "/w/", "//w", "/w/../x", "/w x", "/holdout", "/" + "a" * 300):
+        for bad in (None, "", "/", "w", "/w/", "//w", "/w/../x", "/w x", "/holdout/x", "/" + "a" * 300):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^c must be a normalized absolute"):
                 v.validate_container_abs_path(bad, "c")
 

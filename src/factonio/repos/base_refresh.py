@@ -39,7 +39,7 @@ def _drain() -> None:
         try:
             recheck_base(target)
         except Exception as exc:  # one target never stops the drain
-            logger.debug("factonio base refresh failed: %s", exc)
+            logger.debug("factonio base refresh failed: %s", type(exc).__name__)
         finally:
             with _LOCK:
                 _ACTIVE.discard(key)

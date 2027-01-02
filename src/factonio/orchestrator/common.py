@@ -309,10 +309,10 @@ def mapping_or_empty(value: Any) -> dict[str, Any]:
 
 
 def digest_of(data: dict[str, Any]) -> str:
-    """The fingerprint of ``data`` as the ledger will hold it (`ledger.events.recorded`)."""
-    from ..verification.decision_host import terms_digest
+    """Direct commands are compared with the submitted facts, never their display."""
+    from ..config.config.settings import private_digest
 
-    return terms_digest(ledger.events.recorded(data))
+    return private_digest(data)
 
 
 def pinned(question: dict[str, Any], original: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -321,5 +321,8 @@ def pinned(question: dict[str, Any], original: dict[str, Any] | None = None) -> 
     from ..config.config.settings import private_digest
     from ..ledger.questions import bound_terms
 
+    from ..verification.decision_host import terms_digest
+
     data = ledger.events.recorded(question if original is None else {**question, "original": private_digest(original)})
-    return {**data, "digest": digest_of(bound_terms(data))}
+    # This checksum must remain verifiable from an old event alone, even after key rotation.
+    return {**data, "digest": terms_digest(bound_terms(data))}

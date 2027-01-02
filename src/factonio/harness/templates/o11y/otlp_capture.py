@@ -170,7 +170,7 @@ def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "--out" and argv[1]:
         demo_capture().write(argv[1])
         return 0
-    sys.stderr.write("usage: otlp_capture.py [--out <path>]\n")
+    sys.stderr.write("usage: otlp_capture.py [--out FILE]\n")
     return 2
 
 

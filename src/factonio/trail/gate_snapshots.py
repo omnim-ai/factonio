@@ -29,13 +29,14 @@ from typing import Any, Iterable, Optional
 
 from ..config.config import gate_snapshots_dir as gate_snapshots_dir
 from ..foundation.validators import is_full_sha
+from ..foundation.private_text import for_outside, for_record
 from ..foundation.vocabulary import (
-    HOST_PATH_RE,
+    PENDING_TTL_S as PENDING_TTL_S,
+    TERMINAL_TTL_S as TERMINAL_TTL_S,
     contains_holdout_reference,
     duration_or_none,
     forge_display_name,
     format_change_ref,
-    is_host_path_value,
     is_utf8_text,
     scrub_public,
 )
@@ -54,8 +55,6 @@ logger = logging.getLogger(__name__)
 GATE_SNAPSHOT_SCHEMA_VERSION = 1
 MAX_GATE_CHECKS = 200
 MAX_APPROVAL_GATES = 50
-PENDING_TTL_S = 25
-TERMINAL_TTL_S = 180
 WITHHELD_CHECK_NAME = "Check name withheld"
 GATE_FORGES: tuple[str, ...] = ("github", "gitlab")
 GATE_ERROR_KINDS: tuple[str, ...] = ("unreachable", "auth", "not_found", "query_error")
@@ -115,7 +114,7 @@ def public_check_name(name: Any) -> str:
     `WITHHELD_CHECK_NAME` (the check stays listed, so counts and rows stay paired)."""
     if not is_utf8_text(name) or not name.strip() or len(name) > _MAX_NAME_CHARS or not name.isprintable():
         return WITHHELD_CHECK_NAME
-    if contains_holdout_reference(name) or HOST_PATH_RE.search(name):
+    if for_record(name) != name:
         return WITHHELD_CHECK_NAME
     return name.strip()
 
@@ -173,7 +172,7 @@ def public_check_url(value: Any) -> Optional[str]:
     """A forge check run link when it is a clean ``https://`` URL without whitespace or an embedded host path, else
     ``None`` (the check row stays; only the link is dropped)."""
     ok = (_clean_text(value) and value.startswith("https://") and len(value) > len("https://")
-          and not any(c.isspace() for c in value) and not is_host_path_value(value))
+          and not any(c.isspace() for c in value) and for_outside(value, (), ()) == value)
     return value if ok else None
 
 

@@ -15,7 +15,7 @@ from . import bootstrap
 
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 _store_kanban = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.store_kanban")
-_trail = importlib.import_module(f"{bootstrap.PKG_NAME}.trail")
+_readers = importlib.import_module(f"{bootstrap.PKG_NAME}.trail.readers")
 _validators = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.validators")
 _vocabulary = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.vocabulary")
 
@@ -167,18 +167,12 @@ def registered_repo(slug: str) -> Optional[dict[str, Any]]:
         raise HTTPException(status_code=503, detail=REGISTRY_UNAVAILABLE) from exc
 
 
-def scrub_public(value: Any) -> Any:
-    """Public serializer (`trail.scrub_public`): drop holdout-named keys, redact holdout strings, and null
-    non-finite floats so every payload stays JSON-safe. Other strings pass through byte-for-byte.
-    """
-    return _trail.scrub_public(value)
-
-
-def scrub_host_paths(row: Any) -> Any:
-    """A trail row with every host filesystem path omitted from its ``evidence`` (`vocabulary.scrub_host_paths`)."""
-    if not isinstance(row, dict) or "evidence" not in row:
-        return row
-    return {**row, "evidence": _vocabulary.scrub_host_paths(row["evidence"])}
+def scrub_public(value: Any, *, workstream: str | None = None) -> Any:
+    """Keep responses JSON-safe, including legacy non-finite numbers and invalid Unicode."""
+    try:
+        return _readers.local_reply(_vocabulary.json_value(value), workstream, check_actions=True)
+    except _readers.UnavailableAction as exc:
+        raise HTTPException(status_code=503, detail={"code": "store_unavailable", "message": str(exc)}) from None
 
 
 HUMAN_DECISION_PHASES = _vocabulary.TRAIL_PHASES

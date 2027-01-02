@@ -489,11 +489,12 @@ class TestPlanGate(_Case):
             self.assertEqual(fx.status()["state"], "not_ready")
 
     def test_feedback_that_cannot_be_checked_is_unavailable_and_unsafe_feedback_invalid(self) -> None:
-        from factonio.orchestrator import plan_questions, plan_revision
+        from factonio.foundation import run_files
+        from factonio.orchestrator import plan_revision
 
         with self.ready() as fx:
             sent = dict(body(self.offers()["change_plan"]), note="Add a rollback step.")
-            with mock.patch.object(plan_questions, "scan_scenarios", side_effect=OSError("/home/x")):
+            with mock.patch.object(run_files, "private_names", side_effect=OSError("/home/x")):
                 self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
             with mock.patch.object(plan_revision, "original_brief", side_effect=OSError("/home/x/ledger.db")):
                 self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")

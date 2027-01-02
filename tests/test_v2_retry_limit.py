@@ -609,7 +609,9 @@ class TestNoTypedReasonAndWake(_Case):
                 actions.run(notice)
                 actions.run(notice)
             wake.assert_called_once()
-            self.assertIn(did, wake.call_args.args[1]())
+            prefix, fields = wake.call_args.args[1]()
+            self.assertIn(did, prefix)
+            self.assertEqual(set(fields), {"question", "answer", "note"})
 
     def test_host_acceptance_alone_counts_as_notified(self):
         with self.home(), mock.patch("factonio.orchestrator.handoffs.starting_session", return_value="sess-9"):

@@ -43,7 +43,7 @@ from ..foundation.store_kanban import resolve_board, tasks_table
 from .pause_history import board_stamp, check_board_claim, decision_row, pauses, pause_row
 from ..ledger.moves import moves
 from ..verification.pause import forge_operations, forge_window_start
-from ..foundation.vocabulary import RESUME_WORKSTREAM_DECISION, parse_iso
+from ..foundation.vocabulary import RESUME_WORKSTREAM_DECISION, fold_text, parse_iso
 from ..foundation.store_kanban import sqlite_problem
 from ..trail.common import WorkstreamUnrecorded, store_errors
 from ..verification.panel import card_targets, parse_json_dict
@@ -331,7 +331,7 @@ def ensure_hold(conn: sqlite3.Connection, workstream: str, decision_id: str) -> 
     if existing:
         return existing[0]
     return str(create_workstream_task(
-        conn, workstream=workstream, title=f"[pause] {workstream}"[:120], created_by=PLUGIN_ID, initial_status="blocked",
+        conn, workstream=workstream, title=f"[pause] {workstream}", created_by=PLUGIN_ID, initial_status="blocked",
         idempotency_key=_hold_key(conn, decision_id), workspace_kind="scratch", pause_hold=True,
         body=(f"Factonio holds the queued Cards of Workstream `{workstream}` while it is paused (decision "
               f"`{decision_id}`). Do not complete or archive this Card: run `hermes factonio resume {workstream}`."),
@@ -417,7 +417,10 @@ def running_cards(conn: sqlite3.Connection, tasks: list[dict[str, Any]]) -> list
     out = []
     for t in running:
         stamped = recorded_target(t, list(runs.get(str(t["id"])) or []))
-        out.append({"card_id": t["id"], "phase": card_phase(t), "title": t["title"],
+        title = t["title"]
+        if isinstance(title, str) and not title.isprintable():
+            title = fold_text(title)
+        out.append({"card_id": t["id"], "phase": card_phase(t), "title": title,
                     "branch": t.get("branch_name") or stamped["branch"],
                     "head_sha": _local_head(t.get("workspace_path")) or stamped["head_sha"]})
     return out

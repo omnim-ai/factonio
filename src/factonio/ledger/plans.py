@@ -165,12 +165,25 @@ def adopt_waiting(submission_id: str) -> Callable[[list[Event]], list[New]]:
     return build
 
 
+def before_marks(submission: Event) -> bool:
+    """The original sealed definition predates both kinds of marks."""
+    return "promise_mark" not in submission.data and all("outcome_mark" not in c for c in submission.data["criteria"])
+
+
+def _same_request(saved: Event, incoming: Event) -> bool:
+    from . import same_mark, valid_mark
+    mark = incoming.data.get("request_mark")
+    if "request_mark" not in saved.data:
+        return valid_mark(mark) and saved.data["request"] == incoming.data["request"]
+    return same_mark(saved.data["request_mark"], mark)
+
+
 def _comes_back(events: Sequence[Event], request: Event, data: dict[str, Any]) -> bool:
     """The drafts of the replaced plan are still there. It may stay as it is only for a fix of the hidden scenarios, for the
     same request made again, or once the owner said to keep what was promised."""
     before = [e for e in events if e.seq < request.seq]
     if request.type == "request.accepted":
-        if any(e.type == "request.accepted" and e.data["request"] == request.data["request"] for e in before):
+        if any(e.type == "request.accepted" and _same_request(e, request) for e in before):
             return False
     elif request.data.get("reason") == "scenario_fix" or any(
             e.seq > request.seq and e.type == "decision.made" and e.data["option"] == "keep_promise" for e in events):

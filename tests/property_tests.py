@@ -97,7 +97,7 @@ REL_PATH = st.lists(SEGMENT, min_size=1, max_size=4).map("/".join)
 SAFE_TEXT = st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc", "Cf"), blacklist_characters="\\`|"),
                     max_size=40)
 LINE_BREAKING_TEXT = st.lists(st.sampled_from(["a", " ", "\r", "\n", "\r\n", "|"]), max_size=12).map("".join)
-HOLDOUT_SPELLINGS = st.sampled_from(["holdout/s1.md", "HOLDOUT", "ho\x1b[31mldout/x", "h\u200bo\u200bldout", "ｈｏｌｄｏｕｔ"])
+HOLDOUT_SPELLINGS = st.sampled_from(["holdout/s1.md", "HOLDOUT/x", "ho\x1b[31mldout/x", "h\u200bo\u200bldout/x", "ｈｏｌｄｏｕｔ/x"])
 GAP_WAIVER_STACKS = ("python", "go", "rust")
 _WAIVER_PATHS = st.one_of(st.none(), st.lists(st.sampled_from(["src/**", "lib/*.py", "a/b/**", "docs/**"]), min_size=1,
                                               max_size=4, unique=True))
@@ -212,7 +212,7 @@ class TestVocabularyProperties(unittest.TestCase):
     @BOUNDED
     @given(prefix=SAFE_TEXT, marker=HOLDOUT_SPELLINGS, suffix=SAFE_TEXT)
     def test_redaction_withholds_the_whole_field(self, prefix: str, marker: str, suffix: str) -> None:
-        self.assertEqual(vocabulary.redact_holdout_text(prefix + marker + suffix), vocabulary.HOLDOUT_REDACTED)
+        self.assertEqual(vocabulary.scrub_public(prefix + "/" + marker + suffix), vocabulary.WITHHELD_BARRIER)
 
     @BOUNDED
     @given(value=JSON_VALUES)
@@ -230,10 +230,10 @@ class TestVocabularyProperties(unittest.TestCase):
 
 
 HOST_PATHS = st.sampled_from([
-    "/home/u/x.md", "/", "~/a", "~\\a", "C:\\x", "d:/x", "/tmp/y", "see /Users/a/b", "x (/var/z)", "a=~/q",
-    "plugin-data/factonio", "x/.hermes/y", "HERMES_HOME", "Hermes-Home", " /opt/a",
+    "/home/u/x.md", "~/a", "~\\a", "C:\\x", "d:/x", "/tmp/y", "see /Users/a/b", "x (/var/z)", "a=~/q", " /opt/a",
 ])
-PROSE = st.sampled_from(["a...b", "3f80d2a..a0d89dd", "GET /status", "feat/x", "acme/api", "panel (a/b)", ".."])
+PROSE = st.sampled_from(["a...b", "3f80d2a..a0d89dd", "GET /status", "feat/x", "acme/api", "panel (a/b)", "..",
+                         "/", "plugin-data/factonio", "x/.hermes/y", "HERMES_HOME", "Hermes-Home"])
 HOST_JSON = st.recursive(st.one_of(st.none(), st.integers(), SAFE_TEXT, HOST_PATHS, PROSE),
                          lambda kids: st.lists(kids, max_size=4) | st.dictionaries(SAFE_TEXT, kids, max_size=4),
                          max_leaves=12)
@@ -242,19 +242,21 @@ HOST_JSON = st.recursive(st.one_of(st.none(), st.integers(), SAFE_TEXT, HOST_PAT
 class TestHostPathScrubProperties(unittest.TestCase):
     @BOUNDED
     @given(value=HOST_JSON)
-    def test_scrub_host_paths_leaves_no_host_path_value_and_is_idempotent(self, value: Any) -> None:
-        scrubbed = vocabulary.scrub_host_paths(value)
-        if not vocabulary.is_host_path_value(value):
-            self.assertFalse(any(vocabulary.is_host_path_value(x) for x in _leaves(scrubbed)))
-        self.assertEqual(vocabulary.scrub_host_paths(scrubbed), scrubbed)
-        kept = [x for x in _leaves(value) if not vocabulary.is_host_path_value(x)]
-        self.assertTrue(all(x in kept for x in _leaves(scrubbed)))
+    def test_outside_is_idempotent_and_preserves_shape(self, value: Any) -> None:
+        from factonio.foundation.private_text import for_outside
+        scrubbed = for_outside(value, (), ())
+        self.assertEqual(for_outside(scrubbed, (), ()), scrubbed)
+        self.assertEqual(len(_leaves(value)), len(_leaves(scrubbed)))
 
     @BOUNDED
     @given(path=HOST_PATHS, prose=PROSE)
     def test_host_paths_are_caught_and_prose_survives(self, path: str, prose: str) -> None:
-        self.assertTrue(vocabulary.is_host_path_value(path))
-        self.assertEqual(vocabulary.scrub_host_paths({"p": path, "q": [prose, path]}), {"q": [prose]})
+        from factonio.foundation.private_text import for_outside, for_record
+        item = {"p": path, "q": [prose, path]}
+        self.assertEqual(for_record(item), item)
+        shown = for_outside(item, (), ())
+        self.assertNotEqual(shown["p"], path)
+        self.assertEqual(shown["q"], [prose, shown["p"]])
 
 
 SHAS = st.sampled_from(["a" * 40, "A" * 40, "b" * 40])
@@ -1742,7 +1744,7 @@ class TestUnitScopedScenarioProperties(unittest.TestCase):
         self.assertTrue(all(self.schema.is_ignored_scenario_dir(d) for d in dirs))
 
     @BOUNDED
-    @given(bad=st.one_of(st.sampled_from(["../x", "a/b", "", " ", "x\x00", "Holdout", "a_b", ".hidden"]),
+    @given(bad=st.one_of(st.sampled_from(["../x", "a/b", "", " ", "x\x00", "holdout/x", "a_b", ".hidden"]),
                          st.integers(), st.booleans()))
     def test_invalid_unit_slugs_raise(self, bad: Any) -> None:
         with self.assertRaises(ValueError):
@@ -1798,9 +1800,9 @@ class TestSummariesCoreProperties(unittest.TestCase):
     def test_restricted_reference_anywhere_redacts_the_whole_field(self, prefix: str, pad: int, ref: str,
                                                                     at: int) -> None:
         items = ["ok"] * (summaries_core.MAX_INPUT_LIST_ITEMS + 11)
-        items[at] = prefix + ref
-        prepared = self.sc.prepare_summary_input("card_name", {"body": prefix + "x" * pad + ref, "list": items})
-        redacted = vocabulary.HOLDOUT_REDACTED
+        items[at] = prefix + "/" + ref
+        prepared = self.sc.prepare_summary_input("card_name", {"body": prefix + "x" * pad + "/" + ref, "list": items})
+        redacted = vocabulary.WITHHELD_BARRIER
         expected = ["ok"] * summaries_core.MAX_INPUT_LIST_ITEMS
         if at < summaries_core.MAX_INPUT_LIST_ITEMS:
             expected[at] = redacted
@@ -1976,34 +1978,23 @@ EXCERPT_TEXT = st.one_of(SAFE_TEXT, st.text(max_size=300), HOLDOUT_SPELLINGS,
 
 
 class TestMechanicalVerifyPublicDiagnosticsProperties(unittest.TestCase):
-    """`harness.schema` temp-path scrubbing and excerpt-only barrier redaction of Mechanical Verification public errors."""
+    """Local diagnostics preserve paths and never serve a cut marker."""
 
-    schema = _load("harness.schema")
+    schema = _load("harness.diagnostics")
 
     def _assert_public(self, out: str) -> None:
         self.assertTrue(vocabulary.is_utf8_text(out), repr(out))
         self.assertFalse(vocabulary.contains_holdout_reference(out), repr(out))
-        self.assertNotIn("factonio-mechanical-verify-wt-", out)
 
     @BOUNDED
-    @given(paths=st.lists(WT_PATH, min_size=1, max_size=4), parts=st.lists(SAFE_TEXT, min_size=1, max_size=4))
-    def test_scrub_removes_every_worktree_path(self, paths: list[str], parts: list[str]) -> None:
-        nested = [*paths, *(f"{p}/wt" for p in paths)]
-        text = "".join(f"{part}{nested[i % len(nested)]}" for i, part in enumerate(parts))
-        out = self.schema.scrub_worktree_paths(text, nested)
-        self.assertNotIn("factonio-mechanical-verify-wt-", out)
-        self.assertEqual(self.schema.scrub_worktree_paths(out, nested), out)
-
-    @BOUNDED
-    @given(text=SAFE_TEXT)
-    def test_scrub_without_paths_is_identity(self, text: str) -> None:
-        self.assertEqual(self.schema.scrub_worktree_paths(text, []), text)
-        self.assertEqual(self.schema.scrub_worktree_paths(text, [""]), text)
+    @given(path=WT_PATH)
+    def test_local_worktree_path_survives(self, path: str) -> None:
+        self.assertEqual(self.schema.diagnostic(path, ()), path)
 
     @BOUNDED
     @given(text=EXCERPT_TEXT, paths=st.lists(WT_PATH, max_size=3), limit=st.integers(min_value=0, max_value=250))
     def test_excerpt_is_barrier_safe_and_bounded(self, text: str, paths: list[str], limit: int) -> None:
-        out = self.schema.sanitize_public_excerpt(f"{text}{''.join(paths)}", worktree_paths=paths, limit=limit)
+        out = self.schema.diagnostic(f"{text}{''.join(paths)}", (), limit)
         self._assert_public(out)
         self.assertTrue(out == "[redacted]" or len(out) <= limit, (out, limit))
 
@@ -2011,7 +2002,8 @@ class TestMechanicalVerifyPublicDiagnosticsProperties(unittest.TestCase):
     @given(prefix=st.text(alphabet="abc ", max_size=250), token=HOLDOUT_SPELLINGS,
            limit=st.integers(min_value=1, max_value=260))
     def test_truncation_never_hides_a_barrier_token(self, prefix: str, token: str, limit: int) -> None:
-        self.assertEqual(self.schema.sanitize_public_excerpt(prefix + token, limit=limit), "[redacted]")
+        marker = "[withheld: barrier]"
+        self.assertEqual(self.schema.diagnostic(prefix + "/" + token, (), limit), marker if len(marker) <= limit else "")
 
     @BOUNDED
     @given(code=st.integers(min_value=-255, max_value=255), timed_out=st.booleans(),
@@ -2020,8 +2012,10 @@ class TestMechanicalVerifyPublicDiagnosticsProperties(unittest.TestCase):
            line=EXCERPT_TEXT, paths=st.lists(WT_PATH, max_size=2))
     def test_setup_failure_error_keeps_its_diagnostic(self, code: int, timed_out: bool, timeout: float, line: str,
                                                       paths: list[str]) -> None:
+        from factonio.harness.mechanical_checks import reader_output_line
+        shown = reader_output_line({"stderr": line + "".join(paths)}, ())
         out = self.schema.format_setup_failure_error(exit_code=code, timed_out=timed_out, timeout=timeout,
-                                                     first_output_line=line + "".join(paths), worktree_paths=paths)
+                                                     shown_line=shown)
         why = f"timed out after {timeout:g}s" if timed_out else f"exited with code {code}"
         self.assertTrue(out.startswith(f"setup_command {why}; Mechanical Verification failed fast before Doctor, hooks and read-only probes"))
         self._assert_public(out)
@@ -2031,13 +2025,13 @@ class TestMechanicalVerifyPublicDiagnosticsProperties(unittest.TestCase):
     @given(paths=st.lists(st.one_of(REL_PATH, st.text(max_size=12), HOLDOUT_SPELLINGS), max_size=9),
            max_items=st.integers(min_value=0, max_value=7))
     def test_mutation_paths_are_sanitized_one_by_one(self, paths: list[str], max_items: int) -> None:
-        out = self.schema.sanitize_mutation_paths(paths, max_items=max_items)
+        out = self.schema.sanitize_mutation_paths(paths, hidden=(), max_items=max_items)
         self._assert_public(out)
         unique = sorted(set(paths))
         more = len(unique) - max_items
         self.assertEqual(out.endswith(f" (+{more} more)"), more > 0)
         safe = [p for p in unique[:max_items] if p.isprintable() and vocabulary.is_utf8_text(p)
-                and not vocabulary.contains_holdout_reference(p) and p == vocabulary.redact_holdout_text(p)
+                and not vocabulary.contains_holdout_reference(p) and p == vocabulary.fold_text(p) and p == vocabulary.scrub_public(p)
                 and len(p) <= 200 and ", " not in p]
         for path in safe:
             self.assertIn(path, out)
@@ -3260,12 +3254,12 @@ def _base_metadata_verdict(runs: list[dict[str, Any]]) -> Optional[str]:
 
 
 def _base_has_holdout_reference(text: str) -> bool:
-    return bool(vocabulary.HOLDOUT_RE.search(vocabulary.fold_text(text))
-                or vocabulary.HOLDOUT_RE.search(vocabulary.fold_text_plain(text)))
+    from factonio.foundation.private_text import for_record
+    return text != vocabulary.WITHHELD_BARRIER and for_record(text) == vocabulary.WITHHELD_BARRIER
 
 
 def _base_public_key(key: Any) -> bool:
-    return not _base_has_holdout_reference(str(key)) and (not isinstance(key, str) or _base_is_utf8_text(key))
+    return not isinstance(key, str) or _base_is_utf8_text(key)
 
 
 def _base_is_utf8_text(value: Any) -> bool:
@@ -3280,8 +3274,6 @@ def _base_is_utf8_text(value: Any) -> bool:
 
 def _base_scrub_public(value: Any) -> Any:
     if isinstance(value, str):
-        if _base_has_holdout_reference(str(value or "")):
-            return vocabulary.HOLDOUT_REDACTED
         return value if _base_is_utf8_text(value) else value.encode("utf-8", "replace").decode("utf-8")
     if isinstance(value, float) and not math.isfinite(value):
         return None
@@ -3290,14 +3282,6 @@ def _base_scrub_public(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_base_scrub_public(v) for v in value]
     return value
-
-
-def _base_is_host_path_value(value: Any) -> bool:
-    if not isinstance(value, str):
-        return False
-    text = value.strip()
-    return bool(vocabulary._HOST_PATH_START_RE.match(text) or vocabulary._HOST_PATH_MARKER_RE.search(text)
-                or vocabulary._FILE_URI_RE.search(text) or vocabulary._HOST_PATH_TOKEN_RE.search(text))
 
 
 def _base_clip_line(value: Any, limit: int) -> Optional[str]:
@@ -3391,19 +3375,17 @@ class TestColdReadFastPathProperties(unittest.TestCase):
     @given(text=COLD_TEXT, limit=st.integers(1, 12), value=JSON_VALUES)
     def test_barrier_and_text_helpers_match_base(self, text: str, limit: int, value: Any) -> None:
         self.assertEqual(vocabulary.contains_holdout_reference(text), _base_has_holdout_reference(text))
-        self.assertEqual(vocabulary.has_holdout_reference(text), _base_has_holdout_reference(text))
         self.assertEqual(vocabulary.is_utf8_text(text), _base_is_utf8_text(text))
-        self.assertEqual(vocabulary._public_key(text), _base_public_key(text))
-        self.assertEqual(vocabulary.is_host_path_value(text), _base_is_host_path_value(text))
         self.assertEqual(vocabulary.norm_token_text(text), _base_norm_token_text(text))
         self.assertEqual(vocabulary.clip_line(text, limit), _base_clip_line(text, limit))
         self.assertEqual(summaries_core._clean_token(text), _base_clean_token(text))
         for phase in (text, text.strip().lower(), *vocabulary.CARD_PHASES, *vocabulary.CARD_PHASE_ALIASES):
             self.assertEqual(_either(vocabulary.normalize_card_phase, phase), _either(_base_normalize_card_phase, phase))
         self.assertEqual(audit.phase_family(text), re.split(r"[-:_./ ]", text.strip().lower(), maxsplit=1)[0])
+        from factonio.foundation.private_text import for_record
         for item in (value, {text: [value, text]}, [text, {"k": text}]):
             self.assertEqual(json.dumps(vocabulary.scrub_public(item), sort_keys=True),
-                             json.dumps(_base_scrub_public(item), sort_keys=True))
+                             json.dumps(for_record(_base_scrub_public(item)), sort_keys=True))
 
     @BOUNDED
     @given(decision=COLD_DECISIONS, why=COLD_TEXT, result=COLD_RESULTS, evidence=COLD_EVIDENCE)

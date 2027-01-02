@@ -84,7 +84,8 @@ def safe_pr_gate(pr_gate_fn: Any, full_repo: str, pr: int) -> dict[str, Any]:
         else:
             gate = pr_gate_fn(full_repo, pr, fetch=True, record_trail=False)
     except Exception as exc:
-        return {"ok": False, "error": scrub_public(str(exc))}
+        from ..foundation.private_text import for_reader
+        return {"ok": False, "error": for_reader(str(exc), names=())}
     return gate if isinstance(gate, dict) else {"ok": False, "error": "malformed PR gate result"}
 
 
@@ -321,8 +322,10 @@ def mv_local(t: dict[str, Any], *, run_mechanical_checks_fn: Any, timeout: int, 
         fields = runner(t["path"] or t["slug"], head_sha=t["head_sha"], base_ref=mv_base_ref(t),
                         holdout_dir=holdout_dir_path(t["workstream"]), timeout=timeout, **unit_field(t["unit"]), **extra)
     except Exception as exc:  # any runner crash fails the gate closed, with a barrier-scrubbed reason
+        from ..trail.readers import local_reply
+        error = local_reply(str(exc), t["workstream"])
         return {"mechanical_checks": {**MV_SKIPPED_LOCAL, "status": "fail", "ok": False},
-                "public_errors": [f"Mechanical Verification local checks could not run: {scrub_public(str(exc))}"]}
+                "public_errors": [f"Mechanical Verification local checks could not run: {error}"]}
     return with_local_duration(fields, time.monotonic() - started)
 
 

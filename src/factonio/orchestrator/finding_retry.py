@@ -66,7 +66,9 @@ def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any]
         raise StoreUnreadable(str(selection_refusal("the ledger is unreadable, so no review round can be confirmed"))) from None
     # The round's current Cards: a replaced attempt's findings cannot be selected (`linked_cards` drops its Card).
     rounds = [{**r, "evidence": with_controlling_cards(r["evidence"], reviewers[str(r["id"])])} for r in rounds]
-    ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit, restricted_names=hidden)
+    # This ledger is part of the decision's fingerprint, not a document to show.
+    # A change in the directory must not change the facts the owner decided on.
+    ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit, restricted_names=())
     return FindingFacts(repo=repo, workstream=workstream, unit=unit, tasks=linked, runs=runs, rounds=rounds,
                         reviewers=reviewers, ledger=ledger, restricted_names=hidden)
 

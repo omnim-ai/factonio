@@ -9,7 +9,7 @@ from typing import Any, NoReturn, Optional, TypeVar
 
 from ...foundation.run_files import document_text
 from ...foundation.validators import UNIT_SLUG_RE, no_duplicate_keys
-from ...foundation.vocabulary import contains_holdout_reference, fold_text, is_utf8_text
+from ...foundation.vocabulary import WITHHELD_BARRIER, fold_text, for_record, is_utf8_text
 from .model import (
     FORGE_OUTCOMES, LOCAL, SCHEMA_VERSION, Criterion, Definition, DefinitionRefused, Scope, Unit, UnitScope, UseCase,
     WorkstreamScope,
@@ -70,7 +70,7 @@ def _string(value: Any, at: str, allowed: frozenset[str] = frozenset()) -> str:
     if any(unicodedata.category(ch) in _BREAKING and ch not in allowed for ch in value):
         _refuse(at, "must not hold NUL or another control character" if allowed
                 else "must be a single line without control characters")
-    if contains_holdout_reference(value):
+    if for_record(value) == WITHHELD_BARRIER:
         raise DefinitionRefused(f"definition_references_private_material: {at} refers to private verification material; "
                                 "describe the behaviour instead.")
     return value

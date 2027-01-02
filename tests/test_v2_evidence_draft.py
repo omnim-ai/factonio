@@ -119,7 +119,7 @@ class _Llm:
 PROOF = "python3 tools/run_tests.py"
 SESSION = {"results": [
     {"session_id": "s_1", "snippet": f"ran {PROOF} and merged {URL}; token {SECRET}"},
-    {"session_id": "s_2", "snippet": f"see the {BARRIER} scenario for d_weak"},
+    {"session_id": "s_2", "snippet": f"see the {BARRIER}/d_weak.md scenario"},
 ]}
 
 
@@ -216,8 +216,8 @@ class TestPureCore(unittest.TestCase):
         messages, context = evidence.model_input({"label": "L", "flag_kinds": ["weak_evidence"]}, big)
         self.assertLess(len(context), 40)
         self.assertLessEqual(sum(len(m["content"]) for m in messages), evidence.MAX_CONTEXT_CHARS)
-        kept, dropped = evidence.scrub_excerpts([evidence.Excerpt("Trail", "a", f"the {BARRIER} set"),
-                                                 evidence.Excerpt("Trail", f"{BARRIER}_x", "fine"),
+        kept, dropped = evidence.scrub_excerpts([evidence.Excerpt("Trail", "a", f"the {BARRIER}/a.md set"),
+                                                 evidence.Excerpt("Trail", f"{BARRIER}/x", "fine"),
                                                  evidence.Excerpt("Trail", "b", "a [redacted] word"),
                                                  evidence.Excerpt("Trail", "c", f"key {SECRET}")],
                                                 lambda t: t.replace(SECRET, "«redacted»"))
@@ -424,14 +424,16 @@ class TestDraftApi(unittest.TestCase):
         self.assertNotIn(SECRET, prompt)
         self.assertNotIn(BARRIER, prompt.lower())
         self.assertNotIn(str(home), prompt)
-        self.assertIn("«redacted»", prompt)
+        from factonio.foundation.private_text import for_outside
+        self.assertIn(for_outside(SECRET, (), ()), prompt)
         self.assertLessEqual(sum(len(m["content"]) for m in llm.messages[0]), evidence.MAX_CONTEXT_CHARS)
         self.assertEqual((llm.kwargs[0]["task"], llm.kwargs[0]["max_tokens"]), ("factonio_evidence", 800))
         self.assertLessEqual(llm.kwargs[0]["timeout"], 20.0)
-        self.assertTrue(host.forced and all(host.forced))
+        self.assertFalse(host.forced, "The host is not a second privacy policy")
         self.assertEqual(host.calls, [("session_search", {"query": "t_card", "limit": 3})])
-        self.assertEqual(body["sources"][2], {"kind": "session", "available": True,
-                                              "reason": "1 excerpt(s) withheld by the Information Barrier."})
+        self.assertNotIn("d_weak", prompt)
+        self.assertIn(for_outside(SESSION["results"][1]["snippet"], (), ()), prompt)
+        self.assertEqual(body["sources"][2], {"kind": "session", "available": True, "reason": None})
 
     def test_model_failures_are_partial_with_deterministic_rows(self):
         for llm, reason in ((_Llm("not json"), "The evidence model returned an invalid draft."),

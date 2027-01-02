@@ -15,7 +15,8 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import resolve_publish_policy
 from ..foundation.validators import validate_default_branch
-from ..foundation.vocabulary import barrier_text, hidden_names
+from ..trail.reader_text import excerpt
+from ..foundation.vocabulary import hidden_names
 from ..repos import inspect_pr_gate
 from ..repos.gate_rules import REPAIR_EVIDENCE, RepairEvidence, repair_state
 from ..repos.git_ops import is_local_only_repo
@@ -110,8 +111,9 @@ def _listed(label: str, values: list[str]) -> list[str]:
 def _section(where: str, head_sha: str, evidence: RepairEvidence, restricted: Any) -> str:
     """The Card's reason for this Build: check names and thread references only, never a thread's text."""
     hidden = hidden_names(list(evidence.failed), restricted)
-    checks = [json.dumps(barrier_text(name, hidden)[:_MAX_NAME]) for name in evidence.failed]
-    threads = [json.dumps(i) + (f" (comment `{comment}`)" if comment is not None else "") for i, comment in evidence.threads]
+    checks = [json.dumps(excerpt(name, hidden, _MAX_NAME)) for name in evidence.failed]
+    threads = [json.dumps(excerpt(i, hidden, None)) + (f" (comment `{comment}`)" if comment is not None else "")
+               for i, comment in evidence.threads]
     lines = [*_listed("failed check", checks), *_listed("unresolved review thread", threads)]
     return ("\n## Merge Gate Repair\n"
             f"The Merge Gate, read for this request, confirmed what is listed below on this Unit's open Change `{where}` at "

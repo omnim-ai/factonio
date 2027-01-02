@@ -81,8 +81,38 @@ class TestAsking(QuestionCase):
                 self.assertEqual(self.ask_state(one), "open")
                 self.assertEqual(self.ask_state(two), "answered")
         record = json.dumps([e.data for e in ledger.read(self.j.id)])
-        for private in ("/home/ann", "alpha1234secret", "beta9876secret"):
+        for path in ("/home/ann/old", "/home/ann/photos"):
+            self.assertIn(path, record)
+        for private in ("alpha1234secret", "beta9876secret"):
             self.assertNotIn(private, record)
+
+    def test_owner_can_tell_the_two_paths_apart_before_answering(self):
+        paths = ("/home/ann/photos", "/home/ann/old")
+        ids = [self.ask(question=f"May I delete {path}?")["question_id"] for path in paths]
+        items = self.items()
+        self.assertEqual(len(items), 2)
+        for identity, path in zip(ids, paths, strict=True):
+            [item] = [i for i in items if identity in json.dumps(i)]
+            self.assertIn(f"May I delete {path}?", json.dumps(item))
+
+    def test_an_existing_question_survives_key_loss_without_authorizing_the_next_one(self):
+        from factonio.config.config.settings import get_root_hermes_home_path
+        from factonio.ledger.questions import bound_terms
+        from factonio.verification.decision_host import terms_digest
+
+        # Pre-change layout: visible fields, original mark, checksum of the saved terms.
+        fields = dict(kind="question", question="Delete <path>?", why="An old draft.", options=OPTIONS,
+                      recommended="allow", blocks="", original="a" * 64, session=SESSION, repo=self.w.slug)
+        fields["digest"] = terms_digest(bound_terms(fields))
+        [old] = ledger.append(self.j.id, lambda _: [ledger.New("decision.asked", "orchestrator", fields)])
+        option = self.option("allow")
+        first = self.ask(why="password=bluebird1")
+        (get_root_hermes_home_path() / "plugin-data" / "factonio" / "digest-key" / "key").unlink()
+        self.assertNotEqual(first["question_id"], self.ask(why="password=bluebird1")["question_id"])
+        self.assertEqual(self.w.press(option)[0], 201)
+        self.assertEqual(self.ask_state({"question_id": old.id}), "answered")
+        self.assertEqual(self.made()[0].cause, old.id)
+        self.assertEqual(self.ask_state(first), "open")
 
     def ask_state(self, asked: dict[str, Any]) -> str:
         return str(self.w.tool("factonio_ask_owner", workstream=self.j.id, status=asked["question_id"])["state"])
@@ -106,6 +136,14 @@ class TestAsking(QuestionCase):
 
 
 class TestAnswering(QuestionCase):
+    def test_hidden_note_replays_only_for_the_identical_original(self):
+        self.ask()
+        option = self.option("allow")
+        statuses = [self.w.press(option, note="password=" + s)[0] for s in ("bluebird1", "bluebird1", "bluebird2")]
+        self.assertEqual(statuses, [201, 200, 409])
+        self.assertEqual(len(self.made()), 1)
+        self.assertNotIn("bluebird", str(self.made()))
+
     def test_any_option_can_be_chosen_with_a_note_and_the_question_is_gone(self) -> None:
         self.ask()
         code, body = self.w.press(self.option("refuse"), note="Drop the helper instead.")

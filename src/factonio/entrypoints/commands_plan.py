@@ -53,11 +53,10 @@ def _show(text: str, display: TextIO, as_json: bool) -> None:
 
 
 def _confirmed(terms: Terms, effect: str, submit: Callable[[str], Any], check: str, display: TextIO,
-               as_json: bool) -> Any:
+               as_json: bool, *, why: str | None = None) -> Any:
     """``submit(typed)`` after showing any feedback, ``effect`` and the prefix bound to ``terms`` it asks for. An
     interrupt before submitting changes nothing; one after it points to ``check``."""
     prefix = intent_digest(terms)[:INTENT_PREFIX_CHARS]
-    why = terms.inputs.get("note") if terms.choice in ("change_plan", "change_design", "approve_design", "approve_plan", "hold_plan") else None
     feedback = "" if why is None else "Feedback:\n" + "".join(f"| {line}\n" for line in why.split("\n"))
     _show(f"\nChoice: {terms.choice}\n{feedback}Effect: {effect}\n"
           f"Type {prefix} to confirm exactly this (anything else cancels): ", display, as_json)
@@ -155,27 +154,27 @@ def handle_questions(args: Any, as_json: bool, plugin_dir: Path) -> None:
         _show("\n".join(map(_render_question, rows)) or "No open questions.\n", sys.stdout, as_json)
 
 
-def _present_answer(q: Any, args: Any, display: TextIO, as_json: bool) -> str:
+def _present_answer(q: Any, args: Any, display: TextIO, as_json: bool) -> tuple[str, str | None]:
     from ..orchestrator import check_note, current_plan
     from ..verification.plan_review import CHOICE_NOTES, render_review
 
     chosen = q.checked_option(args.option, args.note)
-    review = q.asked.data["kind"] in ("plan", "design")
+    kind = q.asked.data["kind"]
     try:
-        check_note(q.asked.stream, args.note, exact=review)
+        shown = check_note(q.asked.stream, args.note, exact=kind in ("plan", "design", "retry_limit"))
     except ValueError as exc:
         emit_error_and_exit(f"{exc} Nothing was recorded.", as_json)
-    if q.asked.data["kind"] == "plan" and not q.end:
+    if kind == "plan" and not q.end:
         plan = current_plan(q.asked.data["facts"]["repository"], q.asked.stream)
         if plan.version != q.asked.data["facts"]["version"]:
             emit_error_and_exit("The plan changed. Review it again. Nothing was recorded.", as_json)
         _show(render_review(plan, chosen["label"]), display, as_json)
     _show(_render_question(q.view()), display, as_json)
-    if review:
-        return str(chosen["consequence"]) + CHOICE_NOTES.get(args.option, "")
-    if q.asked.data["kind"] == "worker_question":
-        return f"Send {chosen['label']!r} with note {args.note!r} and resume only this Card."
-    return f"Record {chosen['label']!r} with note {args.note!r} and tell the session that asked."
+    if kind in ("plan", "design"):
+        return str(chosen["consequence"]) + CHOICE_NOTES.get(args.option, ""), shown
+    if kind == "worker_question":
+        return f"Send {chosen['label']!r} with note {shown!r} and resume only this Card.", None
+    return f"Record {chosen['label']!r} with note {shown!r} and tell the session that asked.", None
 
 
 def handle_decide(args: Any, as_json: bool, plugin_dir: Path) -> None:
@@ -194,9 +193,9 @@ def handle_decide(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..verification.plan_review import PlanUnavailable
     try:
         fields = (q.asked.stream, q.asked.id, args.option, args.note, q.asked.data["digest"])
-        effect = _present_answer(q, args, display, as_json)
+        effect, why = _present_answer(q, args, display, as_json)
         result = _confirmed(confirmation(*fields), effect, lambda typed: decide(*fields, caller, typed=typed),
-                            "hermes factonio questions", display, as_json)
+                            "hermes factonio questions", display, as_json, why=why)
     except ledger.LedgerUnavailable:
         emit_error_and_exit("Your answer could not be confirmed as recorded. Check `hermes factonio questions` or plan status.", as_json)
     except PermissionError:
@@ -272,11 +271,11 @@ def _change(args: Any, as_json: bool, display: TextIO) -> None:
         if not effect or not plan.version:
             from ..verification.plan_review import build_refusal
             emit_error_and_exit(build_refusal(plan) or "This plan cannot be changed here. Check `hermes factonio plan status`.", as_json)
-        check_plan_note(stream, note)
+        why = check_plan_note(stream, note)
         _show(render_review(plan, "Change plan"), display, as_json)
         fields = (stream, "", "change_plan", note, plan.version)
         result = _confirmed(confirmation(*fields), effect, lambda typed: decide(*fields, caller, typed=typed),
-                            f"hermes factonio plan status {args.repo} {stream}", display, as_json)
+                            f"hermes factonio plan status {args.repo} {stream}", display, as_json, why=why)
     except PermissionError:
         emit_error_and_exit("The code does not match or this is not an owner terminal. Nothing was recorded.", as_json)
     except (StateUnknown, OSError):

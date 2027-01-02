@@ -260,9 +260,30 @@ def _rejected(response: http.client.HTTPResponse) -> int:
     return 0
 
 
+def _wire(body: bytes) -> bytes:
+    """Project the complete request, including resource and event attributes, before compression."""
+    from ..metrics.otlp import encode_line
+    from ..summaries.outside import outgoing
+
+    request = json.loads(body)
+    public = outgoing(request)
+    if public == request:
+        return body
+    if "resourceSpans" not in public:
+        raise ValueError("Cannot export traces. Check the scenario directories.")
+    return encode_line(public).encode()
+
+
+def public_export(line: str) -> str:
+    return _wire(line.encode()).decode()
+
+
 def post_request(url: str, body: bytes, *, timeout: float, key: str | None = None) -> _Reply:
     """Never follow redirects or repeat accepted spans after a partial refusal."""
     try:
+        from ..summaries.outside import require_public
+        require_public(collector=url, receipt=key)
+        body = _wire(body)
         conn, target = _connection(url, timeout)
         headers, warnings = _env_headers()
         for warning in warnings:
@@ -499,7 +520,7 @@ def _deliver(path: str, items: Callable[[set[str]], Iterator[tuple[str, bytes]]]
                     retry.delay = retry.until = 0
             receipt = key
             if trace is not None:
-                _write_all(trace, body + b"\n")
+                _write_all(trace, _wire(body) + b"\n")
                 os.fsync(trace)
                 receipt += f" {os.fstat(trace).st_size}"
             _write_all(ack, receipt.encode() + b"\n")
@@ -595,13 +616,8 @@ def _live_delivery(path: str, url: str | None, settings: OtlpSettings, retry: _R
 
 
 def _warn_damaged(damaged: set[str]) -> None:
-    from ..ledger.events import check_stream
-    for name in damaged:
-        try:
-            check_stream(name)
-        except ValueError:
-            name = "an unknown Workstream"
-        _warn(f"damaged:{name}", f"Cannot export events for {name}. Check your ledger backups before restoring one.")
+    if damaged:
+        _warn("damaged", "Cannot export events from a damaged ledger. Check your ledger backups before restoring one.")
 
 
 def _live_items(events: list[Event], seen: set[str], settings: OtlpSettings, after: int | None,
@@ -684,7 +700,10 @@ def write_export_file(raw: Any, text: str) -> str:
     fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=parent)
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(text.encode("utf-8"))
+            for line in text.splitlines(keepends=True):
+                fh.write(_wire(line.removesuffix("\n").encode("utf-8")))
+                if line.endswith("\n"):
+                    fh.write(b"\n")
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)

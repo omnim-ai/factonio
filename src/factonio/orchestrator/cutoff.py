@@ -17,7 +17,8 @@ from ..config import config
 from ..config.config import specialists
 from ..config.config.settings import private_digest
 from ..foundation import store_kanban as board
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, scrub_public
+from ..foundation.private_text import for_record
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
 from ..harness import approval
 from ..ledger import closures, cutoff, landings, store
 from ..ledger.events import check_stream, recorded
@@ -417,7 +418,7 @@ def _reclaim(card: str, prefix: str = "") -> str:
 
 def _active(state: store.Cutoff) -> list[Row]:
     names = {board.board_id(slug): slug for slug in board.board_slugs()}
-    return [dict(workstream=stream, card=card, title=scrub_public(title), status=status,
+    return [dict(workstream=stream, card=card, title=for_record(title), status=status,
                  board="" if key == state.primary else names[key])
             for key, conn in state.boards.items() for title, card, status, stream in store.cards(conn)
             if status not in INACTIVE_CARD_STATUSES]

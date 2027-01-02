@@ -105,15 +105,19 @@ def admit(events: list[Event], *, unit: str | None, board: str, facts: dict[str,
             New("action.requested", "system", action, cause=PREVIOUS)]
 
 
-def report(events: list[Event], card_id: str, data: dict[str, Any], *, closed: bool) -> list[New]:
+def report(events: list[Event], card_id: str, data: dict[str, Any], *, closed: bool, original_mark: str | None = None) -> list[New]:
+    from . import same_handoff
+
     for unit, history in builds(events).items():
         for attempt in history.attempts:
             if attempt.card_id != card_id:
                 continue
             handoff = dict(data, unit=unit)
-            if attempt.report and attempt.report.data == handoff:
+            if attempt.report and same_handoff(attempt.report.data, handoff, original_mark):
                 return []
             if closed:
-                raise ValueError("This Build already ended. Its handoff cannot be changed.")
+                raise ValueError("This Build already ended. Its handoff cannot be changed. Check the recorded commit on the Build Card.")
+            if original_mark:
+                handoff["handoff_mark"] = original_mark
             return [New("attempt.reported", "worker", handoff, cause=attempt.start.id)]
     raise ValueError("No recorded Build delivered this Card.")

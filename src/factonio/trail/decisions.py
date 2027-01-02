@@ -13,11 +13,13 @@ from typing import Any
 
 from .. import ledger
 from ..config.config import resolve_repo_slug
+from ..config.config.settings import stable_digest, private_digest
+from ..foundation.private_text import for_record
 from ..foundation.validators import decision_request_fingerprint, normalize_repo, validate_idempotency_key
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     MECHANICAL_VERIFY_DECISIONS, MERGE_ONLY_REQUEST, TRAIL_SIGNALS, WORKSTREAM_BOARD_DECISION,
-    contains_holdout_reference, scrub_public, trail_phase_filter_values,
+    contains_holdout_reference, json_value, trail_phase_filter_values,
 )
 from ..ledger.plans import origin_of
 from .audit import (event_flags, merged_prs_from_trail as merged_prs_from_trail,
@@ -163,10 +165,11 @@ def log_decision_once(decision: str, *, workstream: str | None = None, repo_slug
     who = "owner" if actor in ("cli", "human", "owner") else actor if actor in ("system", "orchestrator") else "worker"
     key = request_hash = None
     if idempotency_key is not None:
-        key = "note:" + hashlib.sha256(validate_idempotency_key(idempotency_key).encode()).hexdigest()
-        request_hash = decision_request_fingerprint(decision=decision, actor=str(actor or who), phase=phase, why=why,
-            workstream=workstream, repo_slug=repo, card_id=card_id, result=result, supersedes_id=supersedes_id,
-            evidence=dict(evidence or {}) if request_evidence is None else dict(request_evidence))
+        key = "note:" + stable_digest(validate_idempotency_key(idempotency_key))
+        asked: dict[str, Any] = dict(decision=decision, actor=str(actor or who), phase=phase, why=why, workstream=workstream, repo_slug=repo,
+                                     card_id=card_id, result=result, supersedes_id=supersedes_id,
+                                     evidence=dict(evidence or {}) if request_evidence is None else dict(request_evidence))
+        request_hash = decision_request_fingerprint(**asked) if for_record(json_value(asked)) == json_value(asked) else private_digest(asked)
     status = "written"
     found: Row = {}
 
@@ -185,12 +188,14 @@ def log_decision_once(decision: str, *, workstream: str | None = None, repo_slug
         fields = late() if late else {}
         data: Row = dict(code=decision, repo=fields.get("repo_slug", repo), phase=phase, card_id=card_id, text=why or "",
                     result=result, evidence=fields.get("evidence", dict(evidence or {})), correction=bool(sup))
-        data["evidence"] = _recorded_evidence(decision, data["evidence"])
+        data["evidence"] = json_value(_recorded_evidence(decision, data["evidence"]))
         if observation:
             data["kind"] = decision if decision in SAID else "transition"
         if request_hash:
             data["request_hash"] = request_hash
-        return [ledger.New(kind, str(who), scrub_public(data), cause=sup, key=key, identity=row_id)]
+        if decision == "intervention_request":
+            data["request_mark"] = private_digest(data["evidence"])
+        return [ledger.New(kind, str(who), data, cause=sup, key=key, identity=row_id)]
 
     written = _append_note(stream, workstream, build)
     if written:
@@ -261,7 +266,7 @@ def _rows(*, workstream: str | None = None, repo: str | None = None, phase: str 
     scope = dict(card_id=card_id, actor="owner" if actor == "human" else actor)
     names = {k: v for k, v in extra_workstream_names.items() if isinstance(k, str) and isinstance(v, str)
              and not contains_holdout_reference(v)} if isinstance(extra_workstream_names, dict) else {}
-    names.update({stream: scrub_public(origin.data["title"]) for stream, events in histories.items()
+    names.update({stream: for_record(origin.data["title"]) for stream, events in histories.items()
                   if (origin := origin_of(events))})
     repos = {repo, resolve_repo_slug(repo)} if repo else set()
     out = []
@@ -331,7 +336,7 @@ def trail_payload(*, limit: int = DEFAULT_LIMIT, **filters: Any) -> Row:
     scope = {k: filters.get(k) for k in ("workstream", "repo", "phase", "card_id")}
     scope.update({k: filters[k] for k in ("actor", "q", "signal", "include_superseded") if filters.get(k) is not None})
     scope["limit"] = clamp_limit(limit)
-    return dict(decisions=rows[:scope["limit"]], summary=_summary(rows), filters=scrub_public(scope))
+    return dict(decisions=rows[:scope["limit"]], summary=_summary(rows), filters=for_record(scope))
 
 
 def _origins(workstreams: Iterable[str]) -> dict[str, Row]:
@@ -346,7 +351,7 @@ def workstream_modes_from_trail(workstreams: Iterable[str]) -> dict[str, Row]:
 
 
 def workstream_repos_from_trail(workstreams: Iterable[str]) -> dict[str, str]:
-    return {n: scrub_public(d["repo"]) for n, d in _origins(workstreams).items() if d.get("repo")}
+    return {n: for_record(d["repo"]) for n, d in _origins(workstreams).items() if d.get("repo")}
 
 
 def governing_decisions_from_trail(workstreams: Iterable[str]) -> dict[str, list[Row] | None]:
@@ -361,7 +366,7 @@ def governing_decisions_from_trail(workstreams: Iterable[str]) -> dict[str, list
     out: dict[str, list[Row]] = {t: [] for t in wanted}
     for row in sorted(rows, key=lambda r: r["ts"], reverse=True):
         if row["workstream"] in out:
-            out[row["workstream"]].append(scrub_public(row))
+            out[row["workstream"]].append(for_record(row))
     return dict(out)
 
 

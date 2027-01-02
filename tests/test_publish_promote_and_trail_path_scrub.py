@@ -172,7 +172,7 @@ class TestPublishPromoteAndTrailPathScrub(unittest.TestCase):
             self.assertTrue(published, "publish_change rows missing from governing_trail")
             self.assertIn(CHANGE_ID, [d["evidence"].get("change_id") for d in published])
 
-    def test_public_trail_reads_never_serve_host_paths(self):
+    def test_local_trail_reads_preserve_the_acceptance_path(self):
         from factonio import trail
 
         with isolated_hermes_home() as home:
@@ -194,8 +194,7 @@ class TestPublishPromoteAndTrailPathScrub(unittest.TestCase):
             single = client.get(f"/api/plugins/factonio/trail/{row['id']}")
             self.assertEqual(single.status_code, 200, single.text)
             for payload in (listing.json(), single.json()):
-                leaked = [s for s in _strings(payload) if str(home) in s or "plugin-data" in s or "/.hermes" in s]
-                self.assertEqual(leaked, [], "host filesystem paths leaked over the public trail API")
+                self.assertEqual([s for s in _strings(payload) if str(home) in s], [host_path])
             ev = single.json()["decision"]["evidence"]
             self.assertEqual((ev["branch"], ev["head_sha"], ev["target_mode"]), (BRANCH, SHA, "local"))
 

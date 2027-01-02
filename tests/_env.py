@@ -128,7 +128,7 @@ def _adapter_gh(args: list[str], **kwargs: Any) -> Any:
     serves it too, so a landing under that double never reaches the live tool through the adapter."""
     from factonio.foundation.git_cli import run_gh
     from factonio.repos import _run_gh
-    from factonio.repos.git_ops import run_gh_default
+    from factonio.repos.push_messages import run_gh_default
 
     if _run_gh is run_gh_default:
         return run_gh(args, **kwargs)
@@ -252,6 +252,8 @@ def record_start(stream: str, repository: str | None = None, *, define: str | No
         entry = found
     request = dict(repo=entry["slug"], repository=entry["repo"], board=board_id(), mode="feature" if define else "quick",
                    request="The fixture's change behaves.", title=stream, skip_define=not define, card_id=define)
+    from factonio.config.config.settings import private_digest
+    request["request_mark"] = private_digest(request["request"])
     ledger.append(stream, lambda _: [ledger.New("request.accepted", "orchestrator", request)])
 
 

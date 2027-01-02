@@ -36,9 +36,9 @@ class _GitSpy:
     """Wraps the real `_run_git` seam and records every git argv."""
 
     def __init__(self) -> None:
-        from factonio.repos import git_ops
+        from factonio.repos import push_messages
 
-        self.real = git_ops.run_git_default
+        self.real = push_messages.run_git_default
         self.calls: list[list[str]] = []
 
     def __call__(self, args: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
@@ -278,7 +278,8 @@ class TestHousekeepBranch(unittest.TestCase):
 
         def nested(_fx: _Fixture, path: Path) -> str:
             _git(path, "init", "-q", "__pycache__/inner")
-            return f"contains nested repository {WT}/__pycache__/inner"
+            from factonio.foundation.private_text import for_outside
+            return for_outside(f"contains nested repository {path}/__pycache__/inner", (), (str(_fx.repo),))
 
         def locked(fx: _Fixture, path: Path) -> str:
             _git(fx.repo, "worktree", "lock", "--reason", "busy", str(path))
@@ -850,8 +851,9 @@ class TestRetry2SafetyRegressions(unittest.TestCase):
             with mock.patch.object(worktree_ownership, "_admin_entries", side_effect=boom):
                 prune_owned_worktree_metadata(fx.repo, out=sink)
             for result in (out, sink):
+                from factonio.foundation.private_text import for_outside
                 self.assertEqual(result["errors"], [{"worktree": None, "branch": None, "error":
-                                 "OSError: boom at .worktrees/t_0a1b2c and <hermes-home>/kanban.db and ~/x"}])
+                                 for_outside(f"OSError: {boom}", (), (str(fx.home.parent),))}])
                 self.assertNotIn(str(fx.home.parent), json.dumps(result))
 
     def test_an_open_or_fork_change_never_counts_as_finished(self) -> None:
@@ -1035,8 +1037,9 @@ class TestRetry3ExceptionSafeReconciliation(unittest.TestCase):
                                  "delete did not commit)"}])
                 (err,) = out["errors"]
                 self.assertEqual((err["worktree"], err["branch"]), (None, BRANCH))
+                from factonio.foundation.private_text import for_outside
                 self.assertTrue(err["error"].startswith("TimeoutExpired: " if name == "timeout" else
-                                                        "OSError: spawn failed in <checkout>"), err)
+                                                        for_outside(f"OSError: {exc}", (), (str(fx.repo),))), err)
                 self.assertNotIn(str(fx.home), json.dumps(out))
                 self.assertEqual((_git(path, "symbolic-ref", "HEAD"), fx.branch_sha()), (f"refs/heads/{BRANCH}", sha))
 
@@ -1354,7 +1357,8 @@ class TestCardExitHooks(unittest.TestCase):
                                  [".worktrees/t_0e", "kanban-workspaces/t_0f/review"])
                 self.assertEqual((path.exists(), fx.branch_sha()), (False, sha))
                 self.assertEqual(len(logs.output), 1)
-                self.assertIn(f"kanban_task_completed {tid}: removed=1 pruned_metadata=2", logs.output[0])
+                self.assertIn("kanban_task_completed: removed=1 pruned_metadata=2", logs.output[0])
+                self.assertNotIn(tid, logs.output[0])
                 again = _fire("on_worker_exited", tid)
                 self.assertEqual((again["removed"], again["pruned_metadata"], again["errors"]), ([], [], []))
                 self.assertEqual(_trail_bytes(), trail)

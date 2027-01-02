@@ -213,7 +213,7 @@ class SpecialistTerms(unittest.TestCase):
             why = "Look in /home/me/log"
             self.assertTrue(fx.tool(why=why, idempotency_key="again")["ok"])
             [saved] = [r.data for r, _ in ledger.attempts(ledger.read(rr.WS), "specialist_card")]
-            terms = rr.sr.parse_request(fx.request(why=why)).terms(fx.unit, "acme-svc")
-            self.assertNotIn(why, str(saved))
+            terms = rr.sr.parse_request(fx.request(why=why), why_mark=private_digest(why)).terms(fx.unit, "acme-svc")
+            self.assertIn(why, str(saved))
             self.assertNotEqual(saved["terms"], terms_digest(dict(terms, why_sha256=hashlib.sha256(why.encode()).hexdigest())))
             self.assertEqual(saved["terms"], terms_digest(dict(terms, why_sha256=private_digest(why))))

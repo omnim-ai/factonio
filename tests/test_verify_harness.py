@@ -1567,8 +1567,10 @@ class TestImplementationVerificationContract(unittest.TestCase):
         self.assertIn("## Repo Verification Contract", out)
         self.assertIn("`ok` (static_check, required)", out)
         self.assertIn("- Formal spec `f1` covers `src/*.py`\n", out)
-        self.assertIn("- Formal models: `.factonio/formal/m.qnt`", out)
-        self.assertNotIn("holdout", out.lower())
+        self.assertIn("- Formal models: `.factonio/formal/holdout.qnt`, `.factonio/formal/m.qnt`", out)
+        self.assertIn("`holdout-runner`", out)
+        self.assertIn("`holdout-formal`", out)
+        self.assertNotIn("holdout/", out.lower())
         self.assertNotIn("x`y", out)
         self.assertNotIn("multi", out)
         self.assertNotIn("f2", out)
@@ -1884,7 +1886,7 @@ class TestBlackboxHarnessHookSanitization(unittest.TestCase):
         self.assertEqual(_safe_inline_token("o" * 1024), "o" * 1024)
         self.assertEqual(_safe_inline_token("holdout/x"), "holdout/x")
         hooks: list[Any] = ["str", 1, None, {"name": "holdout-a"}, {"name": "b", "kind": None}]
-        self.assertEqual(_contract_hooks_line(hooks), "- Declared hooks: `b` (custom, required)")
+        self.assertEqual(_contract_hooks_line(hooks), "- Declared hooks: `holdout-a` (custom, required), `b` (custom, required)")
         self.assertEqual(_contract_hooks_line(hooks, forbid_holdout=False),
                          "- Declared hooks: `holdout-a` (custom, required), `b` (custom, required)")
         self.assertIsNone(_contract_hooks_line(_bad_hooks(), forbid_holdout=False))
@@ -1945,7 +1947,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 
 SUBMODULES = ("schema", "markdown", "runtime", "detect", "read_only_probes", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
               "audit", "approval", "reports", "work_root", "dep_policy", "dep_snapshot", "storage", "journey_receipt", "journey_acceptance",
-              "stateful_core", "formal_starter", "gaps", "flags", "o11y_starter", "arch_starter", "structure_starter", "journey_eval", "failure_log", "checked_directory", "resource_queue", "public_evidence", "resource_policy")
+              "stateful_core", "formal_starter", "gaps", "flags", "o11y_starter", "arch_starter", "structure_starter", "journey_eval", "diagnostics", "failure_log", "checked_directory", "resource_queue", "public_evidence", "resource_policy")
 
 
 PUBLIC = (

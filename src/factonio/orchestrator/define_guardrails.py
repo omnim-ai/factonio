@@ -24,7 +24,8 @@ from ..foundation.git_cli import clean_git_env, parse_status_z, run_git_ro
 from ..foundation.run_files import private_names, read_public_document
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.vocabulary import SPEC_MODES, contains_holdout_reference
-from ..verification.define_outputs import INVESTIGATE_MODE, DefineCard, HandoffState, define_card_from_row, references_scenarios
+from ..trail.reader_text import references_scenario
+from ..verification.define_outputs import INVESTIGATE_MODE, DefineCard, HandoffState, define_card_from_row
 from ..verification.definition import Definition, DefinitionRefused, decode_definition, specification_view
 from ..verification.retry_assessment import promise_changed_failures, promise_digest
 from .guards import PRIVATE_PROMISE, promise_change_allowed, public_promise
@@ -198,8 +199,16 @@ def read_definition(folder: Path) -> tuple[str, Definition]:
         raise DefinitionRefused(f"definition.json {why or 'is missing or empty'}.")
     definition = decode_definition(text.encode())
     root = folder / "holdout"
-    if references_scenarios(specification_view(definition), root, private_names(root)):
-        raise DefinitionRefused("definition.json refers to private verification material.")
+    specification = specification_view(definition)
+    names = {str(root)}
+    for rel, kind in private_names(root):
+        if kind != "dir":
+            names.update((rel, rel.rsplit("/", 1)[-1]))
+    if references_scenario(specification, names):
+        reason = "definition.json refers to private verification material."
+        if str(root) in specification:
+            reason = f"definition_references_private_material: {reason}"
+        raise DefinitionRefused(reason)
     return text, definition
 
 

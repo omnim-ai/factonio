@@ -6,7 +6,9 @@ import json
 import re
 from typing import Any, Mapping
 
-from ..foundation.vocabulary import AUDIT_FINDING_KINDS, RECALL_CATEGORIES, redact_holdout_text
+from ..foundation.vocabulary import AUDIT_FINDING_KINDS, RECALL_CATEGORIES
+from ..foundation.private_text import for_reader
+from .reader_text import clip
 
 
 def _evidence_inline(evidence: Mapping[str, Any]) -> str:
@@ -184,14 +186,15 @@ def _recall_line(item: Mapping[str, Any]) -> str:
             text += f" — {corr['why']}"
     if item.get("correction_out_of_scope"):
         text += "; corrected outside this recall scope"
-    return redact_holdout_text(text)
+    return str(for_reader(text, names=()))
 
 
 def render_recall_markdown(recall: Mapping[str, Any], *, max_chars: int = 2500) -> str:
     """Compact Markdown recall block for card bodies, bounded to ``max_chars`` characters."""
     header = "## Prior Institutional Memory (Recall)\n\n"
     if not recall.get("ok", True):
-        out = header + f"**Recall unavailable:** {_md_cell(recall.get('error') or 'The Decision Trail could not be read')}\n"
+        error = _md_cell(recall.get('error') or 'The Decision Trail could not be read')
+        out = header + for_reader(f"**Recall unavailable:** {error}", names=()) + "\n"
     else:
         items = list(recall.get("items") or [])
         if not items:
@@ -211,18 +214,16 @@ def render_recall_markdown(recall: Mapping[str, Any], *, max_chars: int = 2500) 
                     out += f"- _{len(items) - n} more omitted; run `hermes factonio trail --recall`._\n"
                     break
                 out += line
-    # Final barrier: whatever reached the renderer, no holdout reference leaves it.
-    out = "\n".join(redact_holdout_text(line) for line in out.split("\n"))
     limit = max(0, int(max_chars))
     if len(out) > limit:
-        out = out[: max(0, limit - 2)].rstrip() + "…\n" if limit >= 2 else out[:limit]
+        out = clip(out, limit - 2).rstrip() + "…\n" if limit >= 2 else clip(out, limit)
     return out
 
 
 def render_recall_text(recall: Mapping[str, Any]) -> str:
     """Plain-text recall report for terminals."""
     if not recall.get("ok", True):
-        return redact_holdout_text(f"Recall: ERROR - {recall.get('error') or 'The Decision Trail could not be read'}")
+        return str(for_reader(f"Recall: ERROR - {recall.get('error') or 'The Decision Trail could not be read'}", names=()))
     items = list(recall.get("items") or [])
     counts = recall.get("counts") or {}
     head = f"Recall: {len(items)} item(s) (" + ", ".join(f"{c}={counts.get(c, 0)}" for c in RECALL_CATEGORIES) + ")"
@@ -231,4 +232,4 @@ def render_recall_text(recall: Mapping[str, Any]) -> str:
     lines = [head]
     for item in items:
         lines.append("- " + _recall_line(item).replace("**", "").replace("`", ""))
-    return "\n".join(redact_holdout_text(line) for line in lines)
+    return "\n".join(lines)

@@ -51,7 +51,11 @@ def v2_public(model: Any, payload: Any, *, omit_unset: bool = False) -> dict[str
     """``payload`` validated through ``model``, barrier-scrubbed, then re-validated (a redaction never breaks shape);
     with ``omit_unset``, optional fields the payload omits stay absent."""
     scrubbed = validation.scrub_public(model.model_validate(payload).model_dump(mode="json", exclude_unset=omit_unset))
-    return dict(model.model_validate(scrubbed).model_dump(mode="json", exclude_unset=omit_unset))
+    try:
+        return dict(model.model_validate(scrubbed).model_dump(mode="json", exclude_unset=omit_unset))
+    except ValueError:
+        # An unreadable listing withholds even dictionary keys. Do not send broken actions or echo input.
+        raise v2_error(503, "store_unavailable", "This page cannot be shown safely. Check the scenario directory.") from None
 
 
 @contextlib.contextmanager

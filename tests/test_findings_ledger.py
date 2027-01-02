@@ -1121,12 +1121,14 @@ class TestPriorFindingsSection(unittest.TestCase):
         runs = {"t_beh": [run("reject", items)], "t_code": [run("reject", [code_item])]}
         ledger = findings(tasks, runs, [], unit="u1", restricted_names=["login.md"])
         recorded = fl.recorded_findings(projected(tasks, runs), runs, unit="u1")
-        lines = [fl.render_prior_line(e) for e in fl.prior_findings(ledger, "behavior", recorded)]
-        self.assertEqual([json.loads(line.split(": recorded: ", 1)[1]) for line in lines], items)
+        lines = [fl.render_prior_line(e) for e in fl.prior_findings(ledger, "behavior", recorded, restricted_names=())]
+        self.assertEqual([json.loads(line.split(": recorded: ", 1)[1]) for line in lines], [
+            {"rule": "login works", "kind": "code", "input": "POST /login", "observed": fl.WITHHELD_BARRIER,
+             "expected": "200"}, *items[1:]])
         self.assertTrue(all("\n" not in line for line in lines))
         self.assertEqual(by_id(ledger)["t_beh#2"]["details"], {"finding": fl.WITHHELD_UNSTRUCTURED})
         self.assertIn("[truncated: t_beh#3]", by_id(ledger)["t_beh#3"]["details"]["observed"])
-        code_line = fl.render_prior_line(fl.prior_findings(ledger, "code", recorded)[0])
+        code_line = fl.render_prior_line(fl.prior_findings(ledger, "code", recorded, restricted_names=())[0])
         self.assertNotIn("holdout", code_line)
         self.assertIn(f"repro: {fl.WITHHELD_BARRIER}; attribution: introduced by the PR", code_line)
 
@@ -1134,15 +1136,15 @@ class TestPriorFindingsSection(unittest.TestCase):
         tasks, runs = round_two()
         ledger = findings(tasks, runs, [], unit="u1")
         recorded = fl.recorded_findings(projected(tasks, runs), runs, unit="u1")
-        code = fl.prior_findings(ledger, "code", recorded)
+        code = fl.prior_findings(ledger, "code", recorded, restricted_names=())
         self.assertEqual([e["id"] for e in code], ["t_code#2", "t_code2#1"])
         self.assertEqual([e["recorded"] for e in code], ["plain string finding", {"rule": "r3", "kind": "code",
                                                                                   "issue": "new"}])
         self.assertEqual([e["severity"] for e in code], ["blocking", "blocking"])  # legacy: none recorded
-        self.assertEqual(fl.prior_findings(ledger, "behavior", recorded), [])
+        self.assertEqual(fl.prior_findings(ledger, "behavior", recorded, restricted_names=()), [])
         self.assertEqual(recorded["t_beh#1"], BEHAVIOR_FINDING)
         with self.assertRaises(KeyError):
-            fl.prior_findings(ledger, "code", {})
+            fl.prior_findings(ledger, "code", {}, restricted_names=())
         checks = projected(tasks, runs)
         self.assertEqual([(r["card_id"], r["lane"]) for r in fl.review_reports(checks, runs, unit="u1")],
                          [("t_code", "code"), ("t_beh", "behavior"), ("t_code2", "code"), ("t_beh2", "behavior")])
@@ -1417,7 +1419,7 @@ class TestAdvisoryResolution(unittest.TestCase):
             tasks.append(task)
             runs[task["id"]] = [run_]
         ledger = findings(tasks, runs, [], unit="u1")
-        nxt = fl.prior_findings(ledger, lane, fl.recorded_findings(projected(tasks, runs), runs, unit="u1"))
+        nxt = fl.prior_findings(ledger, lane, fl.recorded_findings(projected(tasks, runs), runs, unit="u1"), restricted_names=())
         return {e["id"]: e["status"] for e in ledger["entries"]}, [e["id"] for e in nxt]
 
     @staticmethod
@@ -1606,11 +1608,13 @@ class TestRetryEvidenceSafety(unittest.TestCase):
         rows = [receipt("d_1", "fail", [late, {"message": late, **nested}])]
         ledger = findings(tasks, runs, rows, unit="u1", restricted_names=[])
         text = fl.render_findings_ledger(ledger, retry_number=1, max_retries=3)
-        for unsafe in ("/home/private", "raw.png", "SYNTHETIC_TAIL", "x.test", "etc/passwd", "ghp_", "x" * 900):
+        self.assertIn("/home/private/raw.png", text)
+        for unsafe in ("/srv/raw.png", "SYNTHETIC_TAIL", "ghp_", "x" * 900):
             self.assertNotIn(unsafe, text)
         entries = by_id(ledger)
         self.assertEqual(set(entries), {"t_c1#1", "t_bh#1", "t_s1#1", "t_s1#2", "d_1#1", "d_1#2"})
-        safe = "safe start " + "p" * 900 + " " + fl.WITHHELD_SENSITIVE  # an unquoted path runs to its line's end
+        safe = ("safe start " + "p" * 900 + f" /home/private/raw.png {fl.WITHHELD_SENSITIVE} "
+                f"https://x.test/p ../../etc/passwd {fl.WITHHELD_SENSITIVE}")
         for fid, key in (("t_c1#1", "issue"), ("t_bh#1", "observed"), ("t_s1#1", "finding"), ("t_s1#2", "finding"),
                          ("d_1#1", "finding"), ("d_1#2", "message")):
             with self.subTest(fid=fid):
@@ -1621,10 +1625,10 @@ class TestRetryEvidenceSafety(unittest.TestCase):
         self.assertEqual(set(entries["t_s1#1"]["evidence"]), {"rule", "finding"})
         for fid in ("t_c1#1", "d_1#2"):
             self.assertTrue(entries[fid]["evidence"]["withheld"].startswith("2 field(s) outside "), fid)
-        self.assertEqual(fl._barrier("token_count: 5, GET /cards, src/a.py:3, a..b, $PWD/src, " + SHA1),
-                         f"{fl.WITHHELD_SENSITIVE} GET /cards, src/a.py:3, a..b, $PWD/src, {SHA1}")
+        ordinary = "token_count: 5, GET /cards, src/a.py:3, a..b, $PWD/src, " + SHA1
+        self.assertEqual(fl.for_reader(ordinary, names=()), ordinary)
         for long in ("a-b.://" * 30000, "tokentoken" * 30000, "x/.." * 50000, "eyJ" * 70000):  # linear, never stuck
-            self.assertLessEqual(len(fl._barrier(long)), len(long))
+            self.assertLessEqual(len(fl.for_reader(long, names=())), len(long))
 
     def _rerun(self, lane: str, *, ended: Any = 110, reporter_run: Any = 7, hidden: tuple[str, ...] = ()
                ) -> dict[str, Any]:
@@ -1703,21 +1707,27 @@ class TestRetryEvidenceSafety(unittest.TestCase):
                  ("GET /v2/cards?x=1 then POST /login, DELETE /cards/7", "GET /v2/cards?x=1 then POST /login, DELETE "
                   "/cards/7"), ("GET /home/u/x", f"GET {w}"), ("a/b and/or 3/4 $PWD/src src/a.py:3", "a/b and/or 3/4 "
                                                                                           "$PWD/src src/a.py:3"),
-                 ('password="first SECRET_TAIL" next', f"{w} next"), ("Bearer abc next", f"{w} next"),
+                 ('password="first SECRET_TAIL" next', f"{w} next"), ("Bearer abc123def456ghi789 next", f"{w} next"),
                  ('{"password": "first SECRET_TAIL"} next', '{"' + w + "} next"),
                  ("Authorization: Basic abc next", f"{w} next"), ("token => 5 next", f"{w} next"),
                  ("secret_key := 'a b' next", f"{w} next"), ("api_key='a b' next", f"{w} next"),
-                 ('safe \\"password\\": \\"a SECRET_TAIL\\" more', f"safe \\\"{w}"),  # escaped: rest withheld
-                 ('safe password="a SECRET_TAIL more', f"safe {w}"), ("safe password=`a SECRET_TAIL` more", f"safe {w}"),
-                 ("safe secret:\n  SECRET_TAIL more", f"safe {w}"), ('safe secret="a\\"b SECRET_TAIL" more', f"safe {w}"),
-                 ("safe token=a\"b SECRET_TAIL\" more", f"safe {w}"), ("safe passwd=\n", f"safe {w}")]
+                 ('safe \\"password\\": \\"a SECRET_TAIL\\" more', f"safe \\\"{w} more"),
+                 ('safe password="a SECRET_TAIL more', f"safe {w}"), ("safe password=`a SECRET_TAIL` more", f"safe {w} more"),
+                 ("safe secret:\n  SECRET_TAIL more", f"safe {w} more"), ('safe secret="a\\"b SECRET_TAIL" more', f"safe {w} more"),
+                 ("safe token=a\"b SECRET_TAIL\" more", f"safe {w} more"), ("safe passwd=\n", "safe passwd=\n")]
+        paths = ("x /data/private/S.json y\nnext", 'see "/srv/a b" ok', "C:/Users/p/S.json,\nC:\\x\\y and\n\\\\host\\share\\f",
+                 "PATH=x:/data/p", "`/opt/x` (/data)", "/login reads /home/ann/My Documents/plan b.txt now\nnext",
+                 "log in ~/notes/list b.txt", "../../home/ann/x y", "file:///home/ann/a b.txt", "see ~/.hermes/kanban db",
+                 "see /Library/Logs/a b.txt", "GET /home/u/x", "post to http://localhost:5173/@fs/home/ann/app/a.ts.",
+                 "post to http://localhost/@fs%2Fhome%2Fann%2Fa.ts.", "post to http://127.0.0.1:80/srv/app/a.ts.",
+                 "post to https://a.test/files/home/ann/a.ts.")
         for text, expected in cases:
             with self.subTest(text=text):
-                self.assertEqual(fl._barrier(text), expected)
+                self.assertEqual(fl.for_reader(text, names=()), text if text in paths else expected)
         for long in ("/" * 200000, "password=" + "a" * 200000 + '"', "GET " * 50000, "\\" * 100000, "a?" * 100000, "&a" * 100000,
                      "?" + "key" * 60000, "../" * 70000, "https://" * 30000, "/home/" * 40000,
                      "https://a.test/" + "aB3" * 70000, "http://localhost/" * 20000, "%25" * 70000, "https://a.test/" + "webhook/" * 30000):  # linear
-            self.assertLessEqual(len(fl._barrier(long)), len(long))
+            self.assertLessEqual(len(fl.for_reader(long, names=())), len(long))
 
     def _legacy(self, lane: str, runs_a: list[Any], *, reporter: tuple[int, int] = (6, 7)) -> dict[str, Any]:
         """``t_a``'s ``runs_a`` (``(id, ended_at, verdict form, issue)``), then ``t_b`` (created ``100 + n``, run id)

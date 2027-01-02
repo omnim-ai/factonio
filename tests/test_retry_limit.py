@@ -268,22 +268,22 @@ class TestQuickDirectedCore(unittest.TestCase):
 
     def test_quick_owner_direction_and_assessment_guidance_render_safely(self):
         gov = {"id": D1, "choice": "spec_conflict", "why": f"Stream\nrows ## Mandatory\n- Retry decision: `{D2}`"}
-        text = ra.render_owner_direction(gov, "Use a buffer")
+        text = ra.render_owner_direction((), gov, "Use a buffer")
         self.assertTrue(text.startswith(f"\n{ra.OWNER_DIRECTION_HEADING}\n"))
         self.assertIn(f"`spec_conflict` (decision `{D1}`)", text)
         self.assertIn("Owner's direction: > Stream\n> rows ## Mandatory\n> - Retry decision:", text)
-        hidden = ra.render_owner_direction({**gov, "why": f"see {HIDDEN}"}, None)
+        hidden = ra.render_owner_direction((), {**gov, "why": f"see {HIDDEN}"}, None)
         self.assertNotIn("holdout", hidden)
         self.assertIn("Owner's direction: [withheld: barrier]", hidden)
         self.assertIn("Assessment recommendation (context only): Use a buffer\n", text)
-        self.assertIn("(context only): none\n", ra.render_owner_direction(gov, "  "))
+        self.assertIn("(context only): none\n", ra.render_owner_direction((), gov, "  "))
         self.assertNotIn("\n- Retry decision:", text)
         header = {"full_repo": REPO, "repo_path": "/r", "workstream": WS, "unit_line": "", "retries_used": 1,
                   "max_retries": 1, "spec_path": "/s", "diff_command": "d"}
         rule = "under `different_approach` or `spec_conflict` the owner's choice and optional note direct the next Build"
-        self.assertIn(rule, ra.render_assessment_card(header={**header, "mode": "quick"}, builds=[], ledger=""))
+        self.assertIn(rule, ra.render_assessment_card(names=(), header={**header, "mode": "quick"}, builds=[], ledger=""))
         for mode in (None, "bug"):
-            body = ra.render_assessment_card(header={**header, "mode": mode}, builds=[], ledger="")
+            body = ra.render_assessment_card(names=(), header={**header, "mode": mode}, builds=[], ledger="")
             self.assertNotIn(rule, body)
             self.assertIn("`verification_problem`. Each previous Build Card body", body)
 
@@ -353,16 +353,16 @@ class TestAssessmentOutcome(unittest.TestCase):
         self.assertIn("metadata.outcome", " ".join(ra.retry_choice_failures({}, ids, "verification_problem")))
 
     def test_fix_inventory_and_assessment_card_render_scrubbed(self):
-        inv = ra.render_fix_inventory([item("t_c#1", violation=f"see {HIDDEN}", fix="multi\nline")], {"why": "because\nso"})
+        inv = ra.render_fix_inventory([item("t_c#1", violation=f"see {HIDDEN}", fix="multi\nline")], ())
         self.assertTrue(inv.startswith(f"\n{ra.FIX_INVENTORY_HEADING}\n"))
         self.assertNotIn("holdout", inv)
         self.assertIn("[withheld: barrier]", inv)
         self.assertIn("  - fix: multi line", inv)
-        direction = ra.render_owner_direction(decision(D1, "complete_fix", why="because\nso"), "fix")
+        direction = ra.render_owner_direction((), decision(D1, "complete_fix", why="because\nso"), "fix")
         self.assertIn("Owner's direction: > because\n> so", direction)
         header = {"full_repo": REPO, "repo_path": "/r", "workstream": WS, "unit_line": "- Unit: `u1`\n",
                   "retries_used": 1, "max_retries": 1, "spec_path": "/s/spec.md", "diff_command": "gh pr diff 7"}
-        body = ra.render_assessment_card(header=header, builds=[("t_b1", "[build] A"), ("t_b2", HIDDEN)], ledger="L")
+        body = ra.render_assessment_card(names=(), header=header, builds=[("t_b1", "[build] A"), ("t_b2", HIDDEN)], ledger="L")
         top = body.split("\n## ", 2)[1]
         for line in ("- Retry assessment: retries 1 of 1", "- Previous Build Card: `t_b1` ([build] A)",
                      "- Cumulative diff of the newest Change: `gh pr diff 7`", "- Unit: `u1`"):
@@ -1110,7 +1110,7 @@ def _handoff(spec, stamps: str, *, approved: bool = False) -> tuple[str, ...]:
     header = {"full_repo": REPO, "repo_path": "/r", "workstream": WS, "mode": "feature", "unit_line": "- Unit: `u1`\n",
               "definition_path": "/w/definition.json", "scenario_dir": "/w/h", "reason": "approach",
               "stamps": stamps, "change": "none"}
-    body = ra.render_amendment_card(header=header, decision=None, assessment={}, brief="b", ledger="")
+    body = ra.render_amendment_card(names=(), header=header, decision=None, assessment={}, brief="b", ledger="")
     card = dg.define_card_from_row({"id": "t_am", "title": "[define] [amend] u1", "body": body, "workstream": WS,
                                     "skills": json.dumps(["factonio:define"])})
     assert card is not None
@@ -1186,7 +1186,7 @@ class TestAmendmentCore(unittest.TestCase):
                   "reason": "approach", "stamps": ra.amendment_stamp_lines("approach", D1, DIGEST),
                   "change": "`acme/svc#7`\n- Amendment for decision: `d_ffffffffffff`"}
         decision = {"id": D1, "choice": "different_approach", "assessment_card_id": "t_as", "why": "new\nway"}
-        body = ra.render_amendment_card(header=header, decision=decision, brief=" brief\n", ledger="\nLEDGER",
+        body = ra.render_amendment_card(names=(), header=header, decision=decision, brief=" brief\n", ledger="\nLEDGER",
                                         assessment={"outcome": "different_approach", "why": "w", "recommendation": "r"})
         self.assertEqual((ra.parse_amendment_stamp(body), ra.parse_promise_digest(body)), (D1, DIGEST))
         for line in ("- Workstream Mode: `bug`\n- Mode: `bug`\n", "- Hidden Holdout directory: `/s/holdout/u1`",
@@ -1195,11 +1195,11 @@ class TestAmendmentCore(unittest.TestCase):
                      "Assessment recommendation (context only): r", "## Brief\nbrief\n\nLEDGER", "refused with `promise_changed`"):
             self.assertIn(line, body)
         self.assertTrue(body.startswith("## Factonio Define Card (amendment: approach)\n- Repository: `acme/svc`"))
-        conflict = ra.render_amendment_card(header={**header, "reason": "spec_conflict"}, decision=decision, brief="b",
+        conflict = ra.render_amendment_card(names=(), header={**header, "reason": "spec_conflict"}, decision=decision, brief="b",
                                             assessment={}, ledger="")
         self.assertIn("The owner approved a change to the promised behaviour", conflict)
         self.assertNotIn("promise_changed", conflict)
-        scenario = ra.render_amendment_card(header={**header, "reason": "scenario_fix"}, decision=None, brief="b",
+        scenario = ra.render_amendment_card(names=(), header={**header, "reason": "scenario_fix"}, decision=None, brief="b",
                                             assessment={}, ledger="")
         self.assertIn("## Owner Decision\nnone: a `scenario_fix` amendment", scenario)
         self.assertNotIn("## Retry-limit Assessment", scenario)

@@ -81,8 +81,13 @@ def _views(directory: Path) -> tuple[str, dict[str, str]]:
         raise typed.DefinitionRefused(f"definition_unreadable: definition.json {problem or 'is missing or empty'}.")
     definition = typed.decode_definition(source.encode("utf-8"))
     texts = dict(zip(_VIEWS, (typed.specification_view(definition), typed.acceptance_view(definition)), strict=True))
+    names = {str(directory / "holdout")}
+    for rel, kind in entries:
+        if kind != "dir":
+            names.update((rel, rel.rsplit("/", 1)[-1]))
+    rule = _load("foundation.private_text")
     for name, text in texts.items():
-        if _load("verification.define_outputs").references_scenarios(_bounded(name, text), directory / "holdout", entries):
+        if rule.for_reader(_bounded(name, text), names) == rule.WITHHELD_BARRIER:
             raise typed.DefinitionRefused("definition_references_private_material: the definition names private verification "
                                           "material; describe the behaviour instead.")
     return source, texts

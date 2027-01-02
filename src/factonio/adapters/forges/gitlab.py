@@ -16,6 +16,7 @@ from typing import Any, Mapping, Optional
 from urllib.parse import quote, urlencode
 
 from ...foundation.git_cli import run_glab
+from .common import outgoing
 from ...foundation.ports import (
     ChangeBase,
     ChangeCheck,
@@ -284,6 +285,8 @@ class GitLabForgeAdapter:
     def _glab(self, repo: RepoIdentity, args: list[str], *, timeout: float = 30,
               input_text: Optional[str] = None) -> subprocess.CompletedProcess:
         # A spawn failure or timeout becomes a failed result, so merge / close still read the outcome back.
+        from .common import check_forge
+        check_forge(repo, args)
         return run_glab(args, host=repo.host, input_text=input_text, timeout=timeout, capture_errors=True)
 
     @staticmethod
@@ -462,10 +465,11 @@ class GitLabForgeAdapter:
         source = cross_source(self, req)
         if source is not None:
             return self._create_cross_project(req, source)
+        title, body = outgoing([req.title, req.body])
         args = ["mr", "create", "--repo", str(self.repo_url(req.repo)), "--source-branch", head, "--target-branch", base,
-                "--title", req.title, "--description-file", "-", "--yes", *(["--draft"] if req.draft else [])]
+                "--title", title, "--description-file", "-", "--yes", *(["--draft"] if req.draft else [])]
         # The body travels on stdin, never in argv (readable by every local process).
-        out = require_ok(self._glab(req.repo, args, timeout=60, input_text=req.body), "glab mr create")
+        out = require_ok(self._glab(req.repo, args, timeout=60, input_text=body), "glab mr create")
         try:
             return self._created_mr(req)
         except (ForgeError, ValueError) as exc:
@@ -492,8 +496,11 @@ class GitLabForgeAdapter:
         if ids[0] == ids[1]:
             raise ForgeError(f"{source.path!r} and {req.repo.path!r} are the same GitLab project {ids[0]}")
         title = f"Draft: {req.title}" if req.draft and not _DRAFT_TITLE_RE.match(req.title) else req.title
+        from .common import check_forge
+        check_forge(req.repo, [req.head_branch, req.base_branch, req.head_sha])
+        title, body = outgoing([title, req.body])
         payload = {"source_branch": req.head_branch, "target_project_id": ids[1], "target_branch": req.base_branch,
-                   "title": title, "description": req.body}
+                   "title": title, "description": body}
         # Like `glab mr create`, the body travels on stdin, never in argv.
         proc = self._glab(req.repo, ["api", "--method", "POST", f"projects/{ids[0]}/merge_requests", "--header",
                                      "Content-Type: application/json", "--input", "-"],
@@ -556,7 +563,7 @@ class GitLabForgeAdapter:
         message_key = "squash_commit_message" if squash else "merge_commit_message"
         fields = ["-f", f"sha={sha}", "-F", f"squash={str(squash).lower()}",
                   "-F", f"should_remove_source_branch={str(req.delete_branch).lower()}",
-                  *(["-f", f"{message_key}={req.commit_title}"] if req.commit_title else [])]
+                  *(["-f", f"{message_key}={outgoing(req.commit_title)}"] if req.commit_title else [])]
         proc = self._api(req.repo, f"/merge_requests/{iid}/merge", *fields, method="PUT")
         failure = command_error(proc, "glab api merge") if proc.returncode != 0 else None
         # A failed or timed-out merge request can still have merged, so always read the state back.
@@ -608,7 +615,7 @@ class GitLabForgeAdapter:
                                      error=f"HEAD drift: !{iid} is at {head}, not {sha}")
         source_branch = _source_branch_path(mr, iid) if req.delete_branch else None
         if req.comment:
-            require_ok(self._api(req.repo, f"/merge_requests/{iid}/notes", "-f", f"body={req.comment}",
+            require_ok(self._api(req.repo, f"/merge_requests/{iid}/notes", "-f", f"body={outgoing(req.comment)}",
                                  method="POST"), "glab api notes")
         proc = self._api(req.repo, f"/merge_requests/{iid}", "-f", "state_event=close", method="PUT")
         failure = command_error(proc, "glab api close") if proc.returncode != 0 else None

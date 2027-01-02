@@ -8,7 +8,7 @@ from typing import Any, Iterable
 
 from .. import ledger
 from ..config.config import resolve_repo_slug
-from ..foundation.vocabulary import RECALL_CATEGORIES, redact_holdout_text, scrub_public
+from ..foundation.vocabulary import RECALL_CATEGORIES
 from .history import history_rows
 
 RECALL_DEFAULT_LIMIT = 12
@@ -21,8 +21,11 @@ Row = dict[str, Any]
 
 
 def _brief(row: Row) -> Row:
-    return {k: " ".join(redact_holdout_text(str(row.get(k) or "")).split())[:240]
-            for k in ("id", "ts", "workstream", "repo_slug", "phase", "card_id", "decision", "why", "result")}
+    from .reader_text import clip
+    brief = {k: str(row.get(k) or "") for k in ("id", "ts", "workstream", "repo_slug", "phase", "card_id")}
+    for key in ("decision", "why", "result"):
+        brief[key] = clip(" ".join(str(row.get(key) or "").split()), 240)
+    return brief
 
 
 def _corrections(row: Row, by_id: dict[str, Row]) -> list[Row]:
@@ -66,14 +69,20 @@ def recall_decisions(*, repo: str | Iterable[str] | None = None, query: str | No
         cap = RECALL_DEFAULT_LIMIT
     names = [repo] if isinstance(repo, str) else list(repo or ())
     repos = _aliases(names)
-    words = re.findall(r"[a-z0-9][a-z0-9_]{3,}", redact_holdout_text(query or "").lower().replace("-", "_"))
+    from .readers import local_reply
+    filters = local_reply(dict(repo=names[0] if len(names) == 1 else names or None, query=query,
+                               exclude_workstream=exclude_workstream, limit=cap), exclude_workstream)
+    words = re.findall(r"[a-z0-9][a-z0-9_]{3,}", (filters["query"] or "").lower().replace("-", "_"))
     terms = list(dict.fromkeys(t for w in words for t in (w, *w.split("_")) if len(t) >= 4 and t not in _STOP))[:24]
-    result = dict(filters=scrub_public(dict(repo=names[0] if len(names) == 1 else names or None, query=query,
-                                            exclude_workstream=exclude_workstream, limit=cap)), query_terms=terms)
+    result = dict(filters=filters, query_terms=terms)
     try:
         histories = ledger.histories(("request.accepted", "note.recorded", "decision.made", "check.reported", "observation.recorded"))
         rows = [r for r in history_rows(histories) if (not exclude_workstream or r["workstream"] != exclude_workstream)
                 and (not repos or str(r["repo_slug"]).lower() in repos)]
+        for row in rows:
+            keys = ("decision", "why", "result", "repo_slug", "evidence")
+            values = local_reply([row.get(k) for k in keys], row["workstream"])
+            row.update(zip(keys, values, strict=True))
     except ledger.LedgerUnavailable:
         return dict(result, ok=False, error="The ledger could not be read.", items=[], count=0, scanned=0, counts={})
     by_id = {r["id"]: r for r in rows}

@@ -19,7 +19,7 @@ from typing import Any, Optional
 from ..config.config import get_root_hermes_home_path, in_worker_context
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (
-    HOLDOUT_REDACTED, MECHANICAL_VERIFY_DECISIONS, contains_holdout_reference, scrub_host_paths, scrub_public,
+    HOLDOUT_REDACTED, MECHANICAL_VERIFY_DECISIONS, WITHHELD_BARRIER, WITHHELD_SENSITIVE, contains_holdout_reference,
 )
 from ..harness.public_evidence import public_receipt
 from ..trail.audit import event_flags, is_non_enacting_kind
@@ -51,15 +51,13 @@ _DATETIME_RE = re.compile(
 )
 _OVERRIDE_CODE_RE = re.compile(r"override_[a-z0-9][a-z0-9_.]{0,63}")  # also of a row whose own code has a dot
 _FOLD_RE = re.compile(r"[\s_-]+")
-_GENERIC_PATH_PREFIXES = ("/home/", "/Users/", "/root/", "~/")
-_PATH_TAIL = r"[^\s\"'<>`,;)]*"
 # ANSI CSI / OSC / two-byte escape sequences and every other C0 / C1 control except tab and newline.
 _TERMINAL_CONTROL_RE = re.compile(
     r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
 )
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ALIASES = {t.code: t.aliases for t in taxonomy.DECISION_TYPES}
-_PLACEHOLDER_RE = re.compile(f"{re.escape(PATH_REDACTED)}|{re.escape(HOLDOUT_REDACTED)}")
+_PLACEHOLDER_RE = re.compile("|".join(map(re.escape, (PATH_REDACTED, HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE))))
 
 
 # --- cursor codec ---------------------------------------------------------------------------------------------
@@ -182,8 +180,14 @@ def is_override_code(code: Any) -> bool:
 def has_evidence(evidence: Mapping[str, Any]) -> bool:
     """Whether ``evidence`` carries at least one value that is not ``None``, a blank string or an empty list / object
     (what an override must cite)."""
-    return any(not (v is None or (isinstance(v, str) and not v.strip()) or (isinstance(v, (list, dict)) and not v))
-               for v in evidence.values())
+    def present(value: Any) -> bool:
+        if isinstance(value, dict):
+            return any(map(present, value.values()))
+        if isinstance(value, list):
+            return any(map(present, value))
+        return value is not None and not (isinstance(value, str) and not value.strip())
+
+    return any(map(present, evidence.values()))
 
 
 def decision_kind(code: Any, evidence: Any) -> str:
@@ -228,7 +232,7 @@ def classify_row(code: str, actor: str, evidence: Mapping[str, Any]) -> tuple[st
 
 def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], registered: Iterable[str],
                flags: Mapping[str, Iterable[str]]) -> dict[str, Any]:
-    """One ledger item of a `row_to_dict` row (evidence host paths dropped; see `redact_host_paths` for the rest)."""
+    """Classify one recorded row before applying today's reader policy."""
     code, actor = str(row.get("decision") or ""), str(row.get("actor") or "")
     raw_evidence = row.get("evidence")
     evidence: dict[str, Any] = dict(raw_evidence) if isinstance(raw_evidence, Mapping) else {}
@@ -252,7 +256,7 @@ def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], register
         "actor_kind": "human" if actor.strip().lower() in taxonomy.HUMAN_ACTORS else "system",
         "workstream": _opt(row.get("workstream")), "repo": repo, "repo_registered": repo in set(registered),
         "card_id": _opt(row.get("card_id")), "phase": _opt(row.get("phase")), "why": str(row.get("why") or ""),
-        "evidence": scrub_host_paths(evidence), "supersedes_id": _opt(row.get("supersedes_id")),
+        "evidence": evidence, "supersedes_id": _opt(row.get("supersedes_id")),
         "superseded_by": successors, "is_superseded": bool(successors), "flagged": bool(kinds), "flag_kinds": kinds,
         "finding_resolution": resolution,
     }
@@ -354,29 +358,22 @@ def strip_terminal_controls(text: str) -> str:
     return _TERMINAL_CONTROL_RE.sub("", text)
 
 
-def redactor(prefixes: Iterable[str]) -> Callable[[Any], Any]:
-    """`redact_host_paths` bound to ``prefixes`` (idempotent)."""
-    roots = sorted({p.rstrip("/") for p in prefixes if isinstance(p, str) and len(p.rstrip("/")) > 1}, key=len,
-                   reverse=True)
-    pattern = re.compile("(?:" + "|".join(map(re.escape, [*roots, *_GENERIC_PATH_PREFIXES])) + ")" + _PATH_TAIL)
+def reader_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Project one classified item, before searching it. Keep the protocol and IDs intact."""
+    from ..trail.readers import local_reply
 
-    def walk(node: Any) -> Any:
+    def terminal(node: Any) -> Any:
         if isinstance(node, str):
-            return pattern.sub(PATH_REDACTED, strip_terminal_controls(node))
-        if isinstance(node, Mapping):
-            return {walk(k) if isinstance(k, str) else k: walk(v) for k, v in node.items()}
-        if isinstance(node, (list, tuple)):
-            return [walk(v) for v in node]
+            return strip_terminal_controls(node)
+        if isinstance(node, dict):
+            return {terminal(k): terminal(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [terminal(v) for v in node]
         return node
 
-    return walk
-
-
-def redact_host_paths(value: Any, prefixes: Iterable[str]) -> Any:
-    """``value`` with terminal controls stripped (`strip_terminal_controls`) and every embedded host path (a
-    ``prefixes`` entry such as the active HERMES_HOME or a checkout, or ``/home/``, ``/Users/``, ``/root/``, ``~/``)
-    replaced by `PATH_REDACTED` in every string and key, at any depth."""
-    return redactor(prefixes)(value)
+    fields = ("code", "canonical_code", "label", "actor", "why", "phase", "repo", "result", "result_label", "evidence")
+    values = local_reply([item[k] for k in fields], item["workstream"])
+    return {**item, **dict(zip(fields, terminal(values), strict=True))}
 
 
 Keyed = tuple[tuple[str, str], dict[str, Any]]  # (stored (ts, id) keyset key, public item)
@@ -413,7 +410,6 @@ def path_prefixes(registered: Mapping[str, Mapping[str, Any]]) -> list[str]:
 
 
 def _items(histories: Histories, registered: Mapping[str, Mapping[str, Any]], preset: str = "all") -> list[Keyed]:
-    public = redactor(path_prefixes(registered))
     out = []
     try:
         flags = event_flags(histories)
@@ -424,7 +420,7 @@ def _items(histories: Histories, registered: Mapping[str, Mapping[str, Any]], pr
         for row in history_rows(histories):
             item = build_item(row, superseded_by=row["superseded_by"], registered=registered, flags=flags)
             if may_match_preset(item, preset):
-                out.append(((row["ts"], row["id"]), dict(public(scrub_public(item)))))
+                out.append(((row["ts"], row["id"]), reader_item(item)))
     except (sqlite3.Error, OSError, events.LedgerUnavailable) as exc:
         raise StoreUnavailableError(read_failure(exc)) from exc
     except (KeyError, TypeError, ValueError) as exc:
@@ -820,13 +816,8 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
         return _items(histories, registered, query.preset), recorded_rounds(histories.values())
 
     try:
-        if query.workstream is None and query.preset == "all":
-            from . import memo
-            from .watermark import read_watermark
-            version = read_watermark().token(), tuple(sorted(registered)), tuple(path_prefixes(registered)), unreadable.get()
-            rows, rounds = memo.get_or_compute(("trail_rows",), version, build)
-        else:
-            rows, rounds = build()
+        # The board watermark does not cover scenario renames. Search only today's view.
+        rows, rounds = build()
         items, next_cursor, has_more = page(rows, query)
     except events.LedgerUnavailable as exc:
         raise StoreUnavailableError(read_failure(exc)) from exc

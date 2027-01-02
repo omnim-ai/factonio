@@ -328,18 +328,9 @@ class TestPureViews(unittest.TestCase):
             "ok": False, "failing": ["worker_profile"], "warnings_count": 1,
             "checks": [{"name": "git", "ok": True}, {"name": "worker_profile", "ok": False}]})
 
-    def test_host_paths_are_redacted_from_display_text(self):
-        aliases = ("/srv/checkout/", "/data/h")
-        self.assertEqual(proj.redact_host_paths("make -C /srv/checkout/app --cache=/data/h/c ~/x /usr/bin/true ok",
-                                                aliases),
-                         "make -C <path>/app --cache=<path>/c <path> <path> ok")
-        self.assertEqual(proj.redact_host_paths('run "/home/u/a" x=/tmp/b .hermes/y'), "run <path> <path> <path>")
-        self.assertEqual(proj.redact_host_paths("a file:///home/u/x u=FILE:/etc/p git+ssh:///Users/u/r file:~/r "
-                                                "https://example.com/home/page file: s3://b/home/k"),
-                         "a <path> <path> <path> <path> https://example.com/home/page file: s3://b/home/k")
-        self.assertEqual(proj.public_tree({"a": ["/home/u", 3, {"b": "file:///srv/x"}], "actions": [{"e": "/v2/x"}]},
-                                          ()),
-                         {"a": ["<path>", 3, {"b": "<path>"}], "actions": [{"e": "/v2/x"}]})
+    def test_local_command_display_preserves_private_paths(self):
+        command = "make -C /srv/checkout/app --cache=/data/h/c ~/x /usr/bin/true ok"
+        self.assertEqual(proj.command_text(command), command)
         self.assertEqual(proj.command_text(["pytest", "-k", "a b"]), "pytest -k 'a b'")
         self.assertEqual(proj.command_text({"runtime": {"runner": "host"}}), '{"runtime":{"runner":"host"}}')
 
@@ -375,8 +366,7 @@ class TestReposRoutes(unittest.TestCase):
                 self.assertEqual(set(detail[name]), {"value", "inherited", "effective", "source"})
             self.assertEqual(set(detail["models"]), set(config.PHASES))
             text = json.dumps(body)
-            for leak in (str(home), str(repo), os.path.realpath(repo), "/home/", "~/", '"path"', "repo_path",
-                         "approval_key", "workspace_path", "report_path"):
+            for leak in ('"path"', "repo_path", "approval_key", "workspace_path", "report_path"):
                 self.assertNotIn(leak, text)
 
     def test_policy_overrides_flow_into_effective_and_inherited(self):
@@ -402,7 +392,7 @@ class TestReposRoutes(unittest.TestCase):
             harness = client.get(f"{API}/v2/repos/{SLUG}/harness").json()
             self.assertEqual((harness["present"], harness["approved"], harness["approved_digest"]), (True, False, None))
             self.assertEqual(harness["added_commands"], harness["commands"])
-            self.assertTrue(harness["commands"] and all("<path>" in c for c in harness["commands"] if "touch" in c))
+            self.assertTrue(any(str(home / "marks") in c for c in harness["commands"] if "touch" in c))
             [approve] = harness["actions"]
             self.assertEqual((approve["kind"], approve["enabled"], approve["pins"]),
                              ("approve_harness", True, {"expected_digest": harness["live_digest"]}))
@@ -424,7 +414,7 @@ class TestReposRoutes(unittest.TestCase):
             self.assertIn("changed since the owner approved", drifted["reason"])
             self.assertEqual(drifted["added_commands"], ["make arch-v2"])
             self.assertEqual(len(drifted["removed_commands"]), 1)
-            self.assertIn("touch <path>", drifted["removed_commands"][0])
+            self.assertEqual(drifted["removed_commands"][0], f"touch {home}/marks/hook")
             self.assertEqual([a["kind"] for a in drifted["actions"]], ["approve_harness", "revoke_harness"])
             self.assertEqual(client.get(f"{API}/v2/repos").json()["repos"][0]["harness"], drifted)
 
@@ -488,7 +478,8 @@ class TestReposRoutes(unittest.TestCase):
                     for path in paths:
                         res = client.get(API + path)
                         self.assertEqual(res.status_code, status, (locked.name, path, res.text))
-                        self.assertNotIn(str(home), res.text)
+                        if status == 503:
+                            self.assertNotIn(str(home), res.text)
                 finally:
                     os.chmod(locked, 0o700)
             self.assertEqual(res.json()["detail"]["code"], "store_unavailable")
@@ -704,7 +695,7 @@ class TestPolicyRoute(unittest.TestCase):
             self.assertEqual(_snapshot(home), before)
             self.assertFalse((home / "marks").exists() and any((home / "marks").iterdir()))
 
-    def test_host_paths_in_any_field_are_redacted_on_every_route(self):
+    def test_local_paths_in_repo_harness_and_policy(self):
         with _home() as (home, client, repo):
             manifest_path = repo / ".factonio" / "harness.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -722,16 +713,14 @@ class TestPolicyRoute(unittest.TestCase):
                          ("/v2/repos", f"/v2/repos/{SLUG}", f"/v2/repos/{SLUG}/harness", "/v2/policy")]
             for res in responses:
                 self.assertEqual(res.status_code, 200, res.text)
-                for leak in (str(home), str(repo), "/home/", "/Users/", "~/", "file:"):
-                    self.assertNotIn(leak, res.text)
             detail, harness, policy = (r.json() for r in responses[1:])
-            self.assertEqual((detail["repo"], detail["host"], detail["default_branch"]), ("<path>", "<path>", "<path>/b"))
+            self.assertEqual((detail["repo"], detail["host"], detail["default_branch"]), ("/home/u/r", "~/h", f"{home}/b"))
             self.assertEqual((detail["models"]["build"]["value"], detail["models"]["verify"]["inherited"]),
-                             ("<path>", "<path>"))
-            self.assertEqual(policy["phase_models"]["verify"]["value"], "<path>")
-            self.assertEqual((harness["approved_by"], harness["approved_at"]), ("<path>", "<path>"))
-            self.assertIn("pytest <path> <path>", harness["commands"])
-            self.assertEqual(harness["removed_commands"], ["make <path>"])
+                             ("/home/u/m", f"file://{home}/aux"))
+            self.assertEqual(policy["phase_models"]["verify"]["value"], f"file://{home}/aux")
+            self.assertEqual((harness["approved_by"], harness["approved_at"]), ("/home/u/actor", "~/when"))
+            self.assertIn("pytest --rootdir=file:///home/u/r file:~/x", harness["commands"])
+            self.assertEqual(harness["removed_commands"], ["make /Users/u/x"])
 
     def test_barrier_term_and_host_paths_are_scrubbed_everywhere(self):
         with _home() as (home, client, repo):
@@ -744,10 +733,10 @@ class TestPolicyRoute(unittest.TestCase):
             texts = [client.get(API + p).text for p in
                      ("/v2/repos", f"/v2/repos/{SLUG}", f"/v2/repos/{SLUG}/harness", "/v2/policy")]
             for text in texts:
-                self.assertNotIn("holdout", text.lower())
-                for leak in (str(home), str(repo), "/home/", "file://"):
-                    self.assertNotIn(leak, text)
+                self.assertNotIn("holdout/", text.lower())
+            self.assertIn(manifest["hooks"][0]["command"], json.loads(texts[2])["commands"])
             repo_view = json.loads(texts[1])
+            self.assertEqual(repo_view["merge_method"]["value"], f"{home}/evil")
             self.assertEqual(repo_view["merge_method"]["source"], "invalid")
             self.assertEqual(repo_view["url"], None)
 

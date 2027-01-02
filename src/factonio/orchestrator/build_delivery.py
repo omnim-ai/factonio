@@ -55,7 +55,9 @@ def accept_request(stream: str, events: list[ledger.Event], data: dict[str, Any]
     if pending_start(events):
         raise ledger.LedgerUnavailable("An earlier start still needs confirmation. Try again after the next board check.")
     check_board_claim(stream, events, data["board"])
-    return ledger.New("request.accepted", "orchestrator", data)
+    from ..config.config.settings import private_digest
+    # Define may be confirmed from a saved reservation, long after the original is gone.
+    return ledger.New("request.accepted", "orchestrator", dict(data, request_mark=private_digest(data["request"])))
 
 
 def reserve_define(stream: str, board: str | None, card: str, accepted: dict[str, Any]) -> ledger.Event:

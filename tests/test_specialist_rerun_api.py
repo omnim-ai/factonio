@@ -583,9 +583,10 @@ class TestEndpoint(_Case):
     def test_a_secret_in_the_reason_is_withheld_everywhere_it_is_shown(self):
         with rr.fixture() as fx:
             fx.settle()
-            res = self.post(_body(self.offer(), why="see /home/me/SECRET-notes\nthe baseline was wrong"))
+            res = self.post(_body(self.offer(), why="see /home/me/notes password=SECRET-notes\nthe baseline was wrong"))
             self.assertEqual(res.status_code, 201, res.text)
             [_, latest] = self.reviewers()["sdk"]["attempts"]
+            self.assertIn("/home/me/notes", latest["why"])
             self.assertIn("the baseline was wrong", latest["why"])
             self.assertNotIn("SECRET", json.dumps([latest, self.get("/v2/trail")]))
 

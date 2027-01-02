@@ -5,25 +5,15 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from .. import ledger
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, barrier_text, scrub_public
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, json_value
 
 
 Row = dict[str, Any]
 
 
 def record(stream: str, receipt: Row, *, slug: str, card: str, why: str) -> ledger.Event:
-    def diagnostic(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {k: diagnostic(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [diagnostic(v) for v in value]
-        return barrier_text(value) if isinstance(value, str) else value
-
-    receipt = scrub_public(receipt)
-    if "public_errors" in receipt:
-        receipt["public_errors"] = diagnostic(receipt["public_errors"])
     data = {"kind": "checks", "unit": receipt.get("unit"), "head": receipt.get("head_sha"),
-            "result": receipt["status"], "receipt": receipt, "slug": slug, "card": card, "why": why}
+            "result": receipt["status"], "receipt": json_value(receipt), "slug": slug, "card": card, "why": why}
     return ledger.append(stream, lambda _: [ledger.New("observation.recorded", "system", data)])[0]
 
 

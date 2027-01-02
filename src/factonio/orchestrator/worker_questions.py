@@ -11,7 +11,7 @@ from ..ledger import Event, read
 from ..ledger.events import recorded
 from ..ledger.questions import questions
 from ..projections import intervention_reads, interventions, worker_wait
-from ..projections.guarded_resume import SavedWait, first_release, terms_digest
+from ..projections.guarded_resume import SavedWait, first_release
 from . import guarded_resume as guard
 from .common import facade, require_active_board
 
@@ -44,7 +44,8 @@ def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | No
     request, _ = interventions.validate_request(row["evidence"])
     repository, unit = _worker_scope(stream, card)
     repo = facade().get_repo(repository) if repository else None
-    if not request or not repo:
+    terms = guard.terms_digest(history, row["id"])
+    if not request or not repo or not terms:
         raise StateUnknown("Cannot read the worker's request or Repository.", stream)
     brief = interventions.reply_brief(task[0], card, None, {"event": event, "rows": rows}, None, None, (repo["path"],))
     if brief["provenance"] != "structured":
@@ -52,7 +53,7 @@ def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | No
     facts = recorded(dict(card_id=card, run_id=event["run_id"], block=event["id"], request_id=row["id"], key=brief["request_key"],
                           board=board_id(), board_mark=mark if mark is not None else board_mark(conn),
                           **({"recurrences": count} if count > 1 else {}),  # a first stop reads as it did before #980
-                          slug=repo["slug"], repository=repo["repo"], unit=unit, terms=terms_digest(request),
+                          slug=repo["slug"], repository=repo["repo"], unit=unit, terms=terms,
                           **{k: brief[k] for k in ("headline", "why", "options", "recommendation")}))
     return facts if worker_wait.proven(conn, history, stream, facts) else None
 
@@ -96,9 +97,13 @@ class WorkerRelease:
         self.facts = self.q.asked.data["facts"]
         self.card = self.facts["card_id"]
         self.stream = request.stream
-        self.label = self.q.option(decision.data["option"])["label"]
-        note = decision.data["note"]
-        self.body = (f"Owner's answer: {self.label}\n\nQuestion: {self.facts['headline']}\n"
+        from ..foundation.private_text import for_reader
+        from .guards import restricted_scenario_names
+        names = restricted_scenario_names(self.stream)
+        self.label = for_reader(self.q.option(decision.data["option"])["label"], names)
+        note = for_reader(decision.data["note"], names)
+        headline = for_reader(self.facts["headline"], names)
+        self.body = (f"Owner's answer: {self.label}\n\nQuestion: {headline}\n"
                      + (f"Note: {note}\n" if note else "") + f"Recorded as decision {decision.id}.")
         self.result: dict[str, Any] = {}
 

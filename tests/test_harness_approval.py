@@ -1171,14 +1171,18 @@ class TestHardenedBoundaries(unittest.TestCase):
             data = home / "plugin-data" / "factonio"
             moved = target / "factonio"
             data.rename(moved)
-            snapshot = {p.name: p.read_bytes() for p in moved.iterdir()}
+            def snapshot_store():
+                return {p.relative_to(moved): p.stat() if p.is_dir() or p.parent.name == "digest-key" else p.read_bytes()
+                        for p in moved.rglob("*")}
+
+            snapshot = snapshot_store()
             data.symlink_to(moved, target_is_directory=True)
             self._assert_store_refused(home, repo, marks)
             data.unlink()
             data.mkdir()
             (data / "ledger.db").symlink_to(moved / "ledger.db")
             self._assert_store_refused(home, repo, marks)
-            self.assertEqual({p.name: p.read_bytes() for p in moved.iterdir()}, snapshot)
+            self.assertEqual(snapshot_store(), snapshot)
             self.assertEqual([p.name for p in data.iterdir()], ["ledger.db"])  # no lock or temp file
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")

@@ -313,7 +313,7 @@ def block_message(card: Card, blocks: Mapping[str, Any], roots: Sequence[str] = 
     the detail's line policy (`interventions.message_lines`), so list and detail withhold the same lines."""
     raw = (blocks.get(str(card.get("id"))) or {}).get("reason")
     raw = raw if isinstance(raw, str) and raw.strip() else card.get("block_reason")
-    return interventions.message_lines(raw, roots)
+    return interventions.message_lines(raw, card)
 
 
 def reply_fact(card: Card, blocks: Mapping[str, Any], roots: Sequence[str], unit_key: Optional[str] = None

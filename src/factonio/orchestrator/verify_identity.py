@@ -17,7 +17,7 @@ from ..foundation.vocabulary import SPECIALIST_PHASE
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base, repo_identity
 from ..repos.git_ops import is_local_only_repo
 from ..repos.round_scope import round_records
-from ..trail import scrub_public
+from ..foundation.private_text import for_record
 from ..repos.merge_freshness import stale_for_reuse
 from ..verification.review_correction import REVIEWED_BASE
 from ..verification.rounds import (ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
@@ -66,7 +66,7 @@ def pin_change_base(repo: Mapping[str, Any], change: Optional[int], head_sha: An
         live = inspect_forge_change_base(repo, change)
     except FORGE_ERRORS as exc:
         raise ValueError(f"Verify created no Cards: the live base commit of change {change} could not be read from its "
-                         f"forge ({scrub_public(str(exc))}). Restore forge access, then verify again.") from exc
+                         f"forge ({for_record(str(exc))}). Restore forge access, then verify again.") from exc
     if live.head_sha != head or base_branch not in (None, live.base_branch):
         raise ValueError(f"Verify created no Cards: change {change} is now at {live.head_sha} on {live.base_branch!r}, "
                          f"not {head} on {base_branch or live.base_branch!r}. Verify its current state.")

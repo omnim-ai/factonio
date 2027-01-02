@@ -559,7 +559,8 @@ def v2_trail(request: Request):
     except _projection_watermark.StoreUnavailableError as exc:
         raise _v2_error(503, "store_unavailable", str(exc)) from None
     body["evidence_draft"] = {"model_configured": _config.resolve_explicit_evidence_model() is not None}
-    return _v2_public(_schemas.LedgerResponse, body)
+    # The Trail projects each original row before searching or paging it.
+    return _schemas.LedgerResponse.model_validate(body).model_dump(mode="json")
 
 
 _OVERRIDE_OWNER_ONLY = "Overrides are owner-only: they cannot be recorded from a Factonio worker."

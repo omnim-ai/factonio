@@ -31,9 +31,9 @@ from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import ancestor_environs, in_worker_context
 from ..foundation.validators import valid_session, validate_idempotency_key
-from ..summaries import get_plugin_host, inject_session_notice
+from ..summaries import get_plugin_host, inject_session_notice, local_view
 from ..trail import decision_host as store
-from ..trail import StateUnknown, scrub_public
+from ..trail import StateUnknown
 from ..verification.decision_host import (
     DESKTOP_TEST,
     HTTP_SURFACES,
@@ -405,7 +405,7 @@ def _attempt_key(attempt_id: Any) -> str:
         key = validate_idempotency_key(attempt_id, "attempt_id")
     except ValueError as exc:
         raise DecisionRefused(422, "invalid_request", str(exc)) from None
-    if scrub_public(key) != key:
+    if local_view(key) != key:
         raise DecisionRefused(422, "invalid_request", "attempt_id must not contain private text.")
     return key
 

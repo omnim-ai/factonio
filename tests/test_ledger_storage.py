@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests.storage_identity import StorageIdentity as StorageIdentity
 from factonio import ledger
 from factonio.setup.profile_setup import run_doctor
 
@@ -122,10 +123,12 @@ class TestStorage(unittest.TestCase):
         key = "runs/w/holdout/key"
         data = {"kind": "ci", key: [values, safe]}
         [saved] = ledger.append("w", lambda _: [ledger.New("observation.recorded", "worker", data)])
-        cleaned, identifiers = saved.data[key]
+        self.assertNotIn(key, saved.data)
+        [cleaned, identifiers] = next(v for k, v in saved.data.items() if k != "kind")
         self.assertEqual(identifiers, safe)
-        for original, after in zip(values, cleaned, strict=True):
-            self.assertNotIn(original, after)
+        self.assertEqual(cleaned[1], values[1])
+        for index in (0, 2):
+            self.assertNotIn(values[index], cleaned[index])
 
     def test_quoted_path_after_a_contraction_and_nested_scenario_references(self):
         text = "Don't use '/home/me/My Notes/plan.md', check /api/v2 instead."
@@ -133,10 +136,10 @@ class TestStorage(unittest.TestCase):
         for actor in ("owner", "orchestrator", "system", "worker"):
             data = {"text": text, "more": [{"detail": detail}]}
             [event] = ledger.append("w", lambda _, a=actor, d=data: [ledger.New("note.recorded", a, d)])
-            self.assertEqual(event.data["text"], "Don't use '<path>', check /api/v2 instead.")
+            self.assertEqual(event.data["text"], text)
             stored = event.data["more"][0]["detail"]
             self.assertNotIn("My File", stored)
-            self.assertEqual("before launching" in stored, actor == "owner")
+            self.assertNotIn("before launching", stored)
 
     def test_backup_captures_wal_and_restore_waits_for_an_open_writer(self):
         ledger.append("w", lambda _: [_note("one")])

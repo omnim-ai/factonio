@@ -77,9 +77,15 @@ def scrub(text: Any) -> Optional[str]:
     return text if isinstance(text, str) and not contains_holdout_reference(text) else None
 
 
+def fair_slot(slot: Any) -> Optional[str]:
+    """An excluded comparison participant must not be identified by its slot or an advisory."""
+    return scrub(slot) if isinstance(slot, str) and "holdout" not in slot.casefold() else None
+
+
 def _public_candidate(entry: dict[str, Any]) -> dict[str, Any]:
     return {
-        **{k: scrub(entry.get(k)) for k in ("slot", "vendor", "model", "task_id", "status")},
+        "slot": fair_slot(entry.get("slot")),
+        **{k: scrub(entry.get(k)) for k in ("vendor", "model", "task_id", "status")},
         "artifact_ready": entry.get("artifact_ready") is True,
     }
 
@@ -154,7 +160,9 @@ def candidate_task_ids(manifests: Iterable[dict[str, Any]]) -> list[str]:
 
 def public_summary(manifest: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     """Path-free, strictly typed, holdout-scrubbed arena projection shared by every Dashboard payload."""
-    return {
+    from ...trail.readers import local_reply
+    excluded = {c["slot"] for c in state["candidates"] if c.get("slot") and fair_slot(c["slot"]) is None and isinstance(c["slot"], str)}
+    return local_reply({
         "arena_id": str(manifest["arena_id"]),
         "workstream": str(manifest["workstream"]),
         "repo": scrub(manifest.get("repo")),
@@ -167,5 +175,6 @@ def public_summary(manifest: dict[str, Any], state: dict[str, Any]) -> dict[str,
         "ready_for_synthesis": state["ready_for_synthesis"] is True,
         "synthesized": state["synthesized"] is True,
         "canonical_artifact_exists": state["canonical_artifact_exists"] is True,
-        "advisories": [a for a in state["advisories"] if isinstance(a, str) and not contains_holdout_reference(a)],
-    }
+        # A slot excluded from the candidate must not reappear in its missing-Card advisory.
+        "advisories": [a for a in state["advisories"] if scrub(a) is not None and not any(slot in a for slot in excluded)],
+    }, str(manifest["workstream"]))

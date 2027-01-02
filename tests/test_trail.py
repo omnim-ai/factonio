@@ -569,7 +569,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             row = json.loads(handler({"decision": "note", "why": "see holdout/s1.md", "result": "hold-out ok",
                                       "evidence": {"holdout_dir": "/x", "note": "HOLDOUT", "n": 1}}))["decision"]
             self.assertEqual((row["actor"], row["why"], row["result"], row["evidence"]),
-                             ("orchestrator", "[redacted]", "[redacted]", {"note": "[redacted]", "n": 1}))
+                             ("orchestrator", "[withheld: barrier]", "hold-out ok", {"holdout_dir": "/x", "note": "HOLDOUT", "n": 1}))
             with mock.patch.dict(os.environ, {"HERMES_PROFILE": "factonio"}):
                 self.assertEqual(json.loads(handler({"decision": "note", "why": "w"}))["decision"]["actor"], "worker")
 
@@ -597,13 +597,13 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
 
         with isolated_hermes_home(stores=True), _no_worker_env():
             with self.assertRaisesRegex(ValueError, "Invalid history name"):
-                trail.log_decision("note", repo_slug="acme/holdout-x")
-            row = trail.log_decision("note", workstream="w", why="w", repo_slug="acme/holdout-x", phase="holdout/s1.md",
+                trail.log_decision("note", repo_slug="acme/holdout/private")
+            row = trail.log_decision("note", workstream="w", why="w", repo_slug="acme/holdout/private", phase="holdout/s1.md",
                                      reject_reserved=True)
-            self.assertEqual((row["repo_slug"], row["phase"]), ("[redacted]", "[redacted]"))
+            self.assertEqual((row["repo_slug"], row["phase"]), ("[withheld: barrier]", "[withheld: barrier]"))
             with contextlib.closing(sqlite3.connect(ledger.ledger_path())) as conn:
                 stored = conn.execute("SELECT json_extract(data, '$.repo'), json_extract(data, '$.phase') FROM events WHERE id = ?", (row["id"],)).fetchone()
-            self.assertEqual(stored, ("[redacted]", "[redacted]"))
+            self.assertEqual(stored, ("[withheld: barrier]", "[withheld: barrier]"))
             clean = trail.log_decision("note", why="w", repo_slug="acme/sample", phase="implement")
             self.assertEqual((clean["repo_slug"], clean["phase"]), ("acme/sample", "implement"))
 
@@ -1474,7 +1474,7 @@ class TestTrailSignalFilters(unittest.TestCase):
                     body = trail.trail_payload(q=probe)
                     self.assertEqual(body["decisions"], [])
                     self.assertEqual(body["summary"]["total"], 0)
-                    self.assertNotIn("holdout", json.dumps(body).lower())
+                    self.assertNotIn("holdout/", json.dumps(body).lower())
             self.assertEqual(search("c1"), [rows["secret"]["id"]], "unredacted evidence stays searchable")
 
     def test_attention_is_not_drowned_by_routine_gate_polls(self):
@@ -1506,7 +1506,7 @@ class TestTrailSignalFilters(unittest.TestCase):
             cafe = trail.log_decision("note", workstream="w", phase="define", why="x", evidence={"note": "caf\u00e9"})
             quoted = trail.log_decision("note", workstream="w", phase="define", why="y",
                                         evidence={"note": 'alpha"beta', "path": "a\\b", "nested": [{"Stra\u00dfe": True}]})
-            trail.log_decision("note", workstream="w", phase="define", why="z", evidence={"holdout_note": "zebra-secret",
+            ordinary = trail.log_decision("note", workstream="w", phase="define", why="z", evidence={"holdout_note": "zebra-secret",
                                                                                      "x": "see holdout/s.md quokka"})
 
             def search(q: str) -> tuple[set[str], int]:
@@ -1519,9 +1519,10 @@ class TestTrailSignalFilters(unittest.TestCase):
             self.assertEqual(search("a\\b"), ({quoted["id"]}, 1))
             self.assertEqual(search("strasse"), ({quoted["id"]}, 1), "casefold matches decoded evidence keys")
             self.assertEqual(search("\\u00e9"), (set(), 0), "raw JSON escapes are not searchable text")
-            for probe in ("zebra-secret", "quokka", "holdout_note"):
+            self.assertEqual(search("quokka"), (set(), 0))
+            for probe in ("zebra-secret", "holdout_note"):
                 with self.subTest(probe=probe):
-                    self.assertEqual(search(probe), (set(), 0))
+                    self.assertEqual(search(probe), ({ordinary["id"]}, 1))
 
     def test_non_finite_evidence_is_json_safe(self):
         from factonio import trail
@@ -1631,15 +1632,15 @@ class TestHumanDecisionsApi(unittest.TestCase):
                                               "why": "Contrast too low\nsee holdout/a.md", "supersedes_id": row["id"],
                                               "evidence": {"holdout_note": "x", "ok": 1}})
             self.assertEqual(fix.status_code, 201, fix.text)
-            self.assertNotIn("holdout", fix.text.lower())
-            self.assertEqual(fix.json()["decision"]["why"], "[redacted]")
-            self.assertEqual(fix.json()["decision"]["evidence"], {"ok": 1})
+            self.assertNotIn("holdout/", fix.text.lower())
+            self.assertEqual(fix.json()["decision"]["why"], "[withheld: barrier]")
+            self.assertEqual(fix.json()["decision"]["evidence"], {"holdout_note": "x", "ok": 1})
             stored = trail.get_decision(row["id"])
             self.assertEqual(stored["superseded_by"], [fix.json()["decision"]["id"]])
             self.assertEqual(stored["result"], "approved", "the original row is never mutated")
             self.assertEqual(trail.get_decision(fix.json()["decision"]["id"])["actor"], "owner")
             stored_fix = trail.get_decision(fix.json()["decision"]["id"])
-            self.assertEqual((stored_fix["why"], stored_fix["evidence"]), ("[redacted]", {"ok": 1}))  # scrubbed at rest
+            self.assertEqual((stored_fix["why"], stored_fix["evidence"]), ("[withheld: barrier]", {"holdout_note": "x", "ok": 1}))  # scrubbed at rest
 
 
 def _decision_count(db: Path) -> tuple[int, int]:
@@ -1659,7 +1660,7 @@ class TestDecisionIdempotency(unittest.TestCase):
         with isolated_hermes_home(fresh=True):
             db = ledger.ledger_path()
             kw = {"workstream": "ws-1", "phase": "build", "why": "w", "actor": "human", "reject_reserved": True}
-            for bad in ("", " k", "k\n", "a b", "x" * 129, "holdout-key", "k\x00", "\ud800", 7, b"k"):
+            for bad in ("", " k", "k\n", "a b", "x" * 129, "holdout/key", "k\x00", "\ud800", 7, b"k"):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     trail.log_decision_idempotent("note", idempotency_key=bad, **kw)
             with self.assertRaises(trail.DecisionNotFoundError):
@@ -1733,7 +1734,7 @@ class TestDecisionIdempotency(unittest.TestCase):
                                   ([("Idempotency-Key", "a")], {"idempotency_key": "b"}),
                                   ([("Idempotency-Key", "a b")], {}), ([], {"idempotency_key": ""}),
                                   ([], {"idempotency_key": None}), ([], {"idempotency_key": "x" * 129}),
-                                  ([], {"idempotency_key": "holdout"}), ([], {"tenant": "ws-1"})):
+                                  ([], {"idempotency_key": "holdout/key"}), ([], {"tenant": "ws-1"})):
                 with self.subTest(headers=headers, body=body):
                     res = client.post(self.URL, json={**self.OK, **body}, headers=headers)
                     self.assertEqual(res.status_code, 422, res.text)
@@ -1842,11 +1843,11 @@ class TestSingleSnapshotAndUnwindowedReads(unittest.TestCase):
 
 # Shared host-path fixture: (evidence value, is a host path).
 HOST_PATH_CASES: tuple[tuple[str, bool], ...] = (
-    ("/home/u/.hermes/plugin-data/x.md", True), ("/", True), ("~/a", True), ("~\\a", True), ("C:\\x", True),
+    ("/home/u/.hermes/plugin-data/x.md", True), ("/", False), ("~/a", True), ("~\\a", True), ("C:\\x", True),
     ("d:/x", True), (" /tmp/a", True), ("see /Users/a/b", True), ("x (/var/y)", True), ("a=~/q", True),
-    ("plugin-data/runs", True), ("X/.HERMES", True), ("hermes_home", True), ("hermes-home", True),
+    ("plugin-data/runs", False), ("X/.HERMES", False), ("hermes_home", False), ("hermes-home", False),
     ("at file:///home/u/x.js:3", True), ("-FILE://localhost/etc/p", True), ("db sqlite:///home/u/x", True),
-    ("the file:// scheme", False), ("profile:/x", False), ("https://b.example/home/x", False), ("https://home/x", False),
+    ("the file:// scheme", True), ("profile:/x", False), ("https://b.example/home/x", False), ("https://home/x", False),
     ("a...b", False), ("3f80d2a..a0d89dd", False), ("GET /status", False), ("feat/x", False), ("acme/api", False),
     ("", False), ("..", False), ("home/u", False), ("panel (a/b) disagreed...", False),
 )
@@ -1854,16 +1855,20 @@ HOST_PATH_CASES: tuple[tuple[str, bool], ...] = (
 
 class TestHostPathScrubAndPublishedChanges(unittest.TestCase):
     def test_host_path_fixture_table(self):
-        from factonio.foundation import vocabulary
+        from factonio.foundation.private_text import for_outside, for_record
 
         for value, expected in HOST_PATH_CASES:
             with self.subTest(value=value):
-                self.assertIs(vocabulary.is_host_path_value(value), expected)
+                self.assertEqual(for_record(value), value)
+                self.assertIs(for_outside(value, (), ()) != value, expected)
         nested = {"a": [v for v, _ in HOST_PATH_CASES], "b": {"c": "/home/x", "d": 1}, "e": None}
-        safe = [v for v, host in HOST_PATH_CASES if not host]
-        self.assertEqual(vocabulary.scrub_host_paths(nested), {"a": safe, "b": {"d": 1}, "e": None})
+        self.assertEqual(for_record(nested), nested)
+        outside = for_outside(nested, (), ())
+        self.assertNotIn("/home/x", outside["b"]["c"])
+        for (value, hidden), shown in zip(HOST_PATH_CASES, outside["a"], strict=True):
+            self.assertIs(shown != value, hidden, value)
 
-    def test_trail_routes_omit_nested_host_paths_of_historical_rows(self):
+    def test_trail_routes_keep_nested_host_paths_of_historical_rows(self):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
@@ -1874,7 +1879,8 @@ class TestHostPathScrubAndPublishedChanges(unittest.TestCase):
             listed = client.get("/api/plugins/factonio/v2/trail?workstream=w").json()["items"][0]["evidence"]
             single = client.get(f"/api/plugins/factonio/trail/{row['id']}").json()["decision"]["evidence"]
             for ev in (listed, single):
-                self.assertEqual(ev, {"files": [".factonio/harness.json"], "proof": {"ok": True},
+                self.assertEqual(ev, {"repo_path": str(home / "r"), "files": [str(home / "r/.factonio/verify.md"), ".factonio/harness.json"],
+                                      "proof": {"log": "/tmp/p.log", "ok": True},
                                       "disagreement_summary": "a...b", "range": "3f80d2a..a0d89dd"})
 
     def test_published_changes_fail_closed_matrix_and_governing_projection(self):

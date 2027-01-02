@@ -298,7 +298,8 @@ class TestMvCheckoutSlots(_CloneCase):
         res = self._phase(repo, head)
         hook = next(h for h in res["hook_results"] if h["name"] == "names")
         for text in (hook["output_excerpt"], json.dumps(res["public_errors"])):
-            self.assertIn("[worktree] AssertionError: expected slot-0, got slot-1", text)
+            self.assertIn(str(self.work / "mv-slots"), text)
+            self.assertIn("/slot-0/wt AssertionError: expected slot-0, got slot-1", text)
 
     def test_a_stale_private_run_dir_is_swept_when_a_slot_is_used(self):
         kept = self._slot()

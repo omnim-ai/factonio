@@ -7,7 +7,7 @@ import re
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..foundation.hook_accounting import FORMAL_KIND, formal_outcome, hook_label
-from ..foundation.vocabulary import HOLDOUT_REDACTED, fold_text, redact_holdout_text
+from ..foundation.vocabulary import HOLDOUT_REDACTED, fold_text
 from .runtime_parts.hook_runs import hook_failed_error, hooks_not_run_error, not_run_reason as not_run_reason
 
 
@@ -24,13 +24,29 @@ def shown_name(name: str) -> str:
     return hook_label(name) or HOLDOUT_REDACTED
 
 
-def public_error(text: str, hidden: Sequence[str], names: Optional[re.Pattern[str]] = None) -> str:
+def public_error(text: str, hidden: Optional[Sequence[str]], names: Optional[re.Pattern[str]] = None,
+                 *, limit: int | None = None) -> str:
     """``text`` folded and barrier-safe, then without the `withheld_names` ``names``: only in this order can neither a
     replaced name hide what redacts the whole text nor a terminal sequence hide a name."""
-    for secret in hidden:
-        text = text.replace(secret, "[scenario-dir]")
-    text = redact_holdout_text(text)
-    return text if names is None else names.sub(HOLDOUT_REDACTED, text)
+    from ..trail.reader_text import excerpt
+    from .diagnostics import diagnostic
+    if names is None:
+        return diagnostic(text, hidden, limit)
+    return format_error(excerpt(text, hidden, None), names, limit)
+
+
+def projected_streams(result: Mapping[str, Any], hidden: Optional[Sequence[str]]) -> dict[str, str]:
+    """Keep the context of multi-line credentials until after projection, then rank diagnostics."""
+    from ..trail.reader_text import excerpt
+    return {key: excerpt(str(result[key]), hidden, None) for key in ("stderr", "stdout") if result.get(key)}
+
+
+def format_error(text: str, names: Optional[re.Pattern[str]], limit: int | None) -> str:
+    from ..trail.reader_text import clip
+    text = fold_text(text)
+    if names is not None:
+        text = names.sub(HOLDOUT_REDACTED, text)
+    return text if limit is None else clip(text, limit)
 
 
 def withheld_names(names: Iterable[Any]) -> Optional[re.Pattern[str]]:
@@ -52,7 +68,7 @@ def declared_names(hooks: Any) -> list[Any]:
     return [h.get("name") for h in hooks or [] if isinstance(h, Mapping)]
 
 
-def public_check_errors(chk: Mapping[str, Any], hidden: tuple[str, ...]) -> list[str]:
+def public_check_errors(chk: Mapping[str, Any], hidden: Optional[tuple[str, ...]]) -> list[str]:
     """`check_harness`'s ``errors`` for a public result: its lines naming failed and not-run hooks keep every public
     name and show the others as `HOLDOUT_REDACTED`, so one restricted name never blanks the whole line."""
     ran = chk.get("hook_results") or {}
@@ -103,7 +119,7 @@ def public_receipt(evidence: Mapping[str, Any]) -> dict[str, Any]:
     return {k: clean(v) if k in _NAMING_FIELDS else v for k, v in evidence.items()}
 
 
-def formal_evidence(chk: Mapping[str, Any], in_sync: bool, hidden: tuple[str, ...]) -> dict[str, Any]:
+def formal_evidence(chk: Mapping[str, Any], in_sync: bool, hidden: Optional[tuple[str, ...]]) -> dict[str, Any]:
     """The receipt's ``formal_spec`` block: `formal_outcome` of what each `formal_spec` hook of this run did (never of
     synchronization alone), failed whenever the specs are not ``in_sync``; ``duration_s`` totals those that ran."""
     formal, ran = chk.get("formal_invariants") or {}, chk.get("hook_results") or {}

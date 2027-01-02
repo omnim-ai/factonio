@@ -583,7 +583,6 @@ class _CloneCase(unittest.TestCase):
         public = json.dumps([res["public_errors"], res["gate_loosening"]["findings"], res["formal_spec"]["errors"]])
         self.assertNotIn("factonio-mechanical-verify-wt-", public)
         self.assertNotIn(str(self.tmp), public)
-        self.assertNotIn(str(self.work), public)
         return res
 
     def _assert_pass(self, res: dict[str, Any], setup: str = "pass") -> None:
@@ -1096,16 +1095,16 @@ class TestSameFsWorkRoot(_CloneCase):
                   "gate_loosening": {"findings": [f"{work}/y"]}, "formal_spec": {"errors": [work]},
                   "git_advisories": {k: [] for k in mv._ADVISORY_LISTS}}
         out = json.dumps(mv._scrub_worktree_paths(result, paths, ()))
-        self.assertNotIn(work, out)
-        self.assertNotIn(os.path.realpath(work), out)
-        self.assertIn("[worktree]", out)
+        self.assertIn(work + "/mv-9-other.lock", out)
+        self.assertIn(os.path.realpath(work), out)
+        self.assertNotIn("[worktree]", out)
 
     def test_setup_output_naming_the_work_root_is_scrubbed(self):
         repo, head = _setup_repo(self.home / "leak", setup=_py(
             "import os, sys; print(os.path.realpath(os.path.join(os.getcwd(), *['..'] * 4)), file=sys.stderr); "
             "sys.exit(4)"))
         res = self._phase(repo, head)
-        self.assertTrue(res["public_errors"][0].endswith("(first output line: [worktree])"), res["public_errors"])
+        self.assertTrue(res["public_errors"][0].endswith(f"(first output line: {self.work.resolve()})"), res["public_errors"])
 
 
 class TestExcerptOnlyRedaction(_CloneCase):
@@ -1122,20 +1121,20 @@ class TestExcerptOnlyRedaction(_CloneCase):
     def test_barrier_sensitive_stderr_keeps_the_exit_code(self):
         res = self._setup_error("bar", "import sys; print('missing holdout/scenario-07.md', file=sys.stderr); "
                                        "sys.exit(4)")
-        self.assertEqual(res["public_errors"][0], f"{self.PREFIX} (first output line: [redacted])")
+        self.assertEqual(res["public_errors"][0], f"{self.PREFIX} (first output line: [withheld: barrier])")
         self.assertEqual(res["setup"]["exit_code"], 4)
 
     def test_cwd_only_stderr_is_scrubbed_not_redacted(self):
         res = self._setup_error("cwd", "import os, sys; print(os.getcwd(), file=sys.stderr); sys.exit(4)")
-        self.assertEqual(res["public_errors"][0], f"{self.PREFIX} (first output line: [worktree])")
+        self.assertTrue(res["public_errors"][0].startswith(f"{self.PREFIX} (first output line: {self.work.resolve()}/"))
 
     def test_barrier_sensitive_factonio_filename_is_redacted_per_path(self):
-        res = self._setup_error("path", "import pathlib; pathlib.Path('.factonio/holdout-notes.md').write_text('x'); "
+        res = self._setup_error("path", "import pathlib; p = pathlib.Path('.factonio/holdout'); p.mkdir(); (p / 'notes.md').write_text('x'); "
                                         "pathlib.Path('.factonio/extra.json').write_text('{}')")
         err = res["public_errors"][0]
         self.assertTrue(err.startswith("setup_command modified tracked files or .factonio/"), err)
         self.assertIn(".factonio/extra.json", err)
-        self.assertIn("[redacted]", err)
+        self.assertIn("[withheld: barrier]", err)
         self.assertNotIn("holdout", err)
         self.assertIn("failed closed before Doctor, hooks and read-only probes", err)
 
@@ -1581,7 +1580,7 @@ class TestSetupStateChanges(unittest.TestCase):
         self.assertEqual(setup_mutation_message([f"f{i}" for i in range(8)]),
                          f"{SETUP_MUTATION_ERROR}: f0, f1, f2, f3, f4 (+3 more)")
         self.assertEqual(setup_mutation_message(["holdout/s1.md", "bad\rname", "bad\udcff", "src/app.ts"]),
-                         f"{SETUP_MUTATION_ERROR}: [redacted], [redacted], [redacted], src/app.ts")
+                         f"{SETUP_MUTATION_ERROR}: [redacted], [redacted], [withheld: barrier], src/app.ts")
 
     def test_unreadable_post_setup_snapshot_still_fails_closed(self):
         from factonio.harness import runtime as hr

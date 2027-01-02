@@ -193,7 +193,7 @@ class TestPauseRoutes(unittest.TestCase):
                 _assert_no_home_path(self, home, res.text)
             self.assertEqual((_rows("resume_workstream"), _detail(client)["pause"]["decision_id"]), ([], paused))
 
-    def test_no_refusal_carries_a_hermes_home_path(self):
+    def test_local_refusals_identify_the_unreadable_file(self):
         from dashboard import control_actions
 
         from factonio.foundation.store_kanban import CardStateUnknown
@@ -212,8 +212,12 @@ class TestPauseRoutes(unittest.TestCase):
                         mock.patch.object(control_actions._orchestrator, name, **effect):
                     res = _post(client, action)
                 self.assertEqual(res.status_code, 409, res.text)
-                self.assertIn("[path]", res.json()["detail"]["message"])
-                _assert_no_home_path(self, home, res.text)
+                expected = f"{real}/kanban.db" if "side_effect" in effect else f"{home}/x"
+                self.assertIn(expected, res.json()["detail"]["message"])
+                if "return_value" in effect:
+                    self.assertIn(f"build at {real}/wt failed", res.text)
+                    self.assertEqual(res.json()["detail"]["warnings"],
+                                     [f"The board {home}/kanban.db failed after the release: locked"])
 
     def test_an_incomplete_resume_is_409_with_the_full_result_and_stays_paused(self):
         with _paused_finished_feature() as ctx:
@@ -392,8 +396,8 @@ class TestPausedListReadsInOneBatch(unittest.TestCase):
                     default.with_name("kanban.db.away").rename(default)
 
 
-class TestPauseResponsesRedactHostPaths(unittest.TestCase):
-    def test_a_running_card_titled_with_the_hermes_home_leaves_neither_the_pause_response_nor_the_detail(self):
+class TestPauseResponsesLocalPaths(unittest.TestCase):
+    def test_pause_and_detail_keep_the_home_path_without_terminal_controls(self):
         from hermes_cli import kanban_db as kb
 
         with _home() as home:
@@ -407,11 +411,12 @@ class TestPauseResponsesRedactHostPaths(unittest.TestCase):
             self.assertEqual([c["card_id"] for c in res.json()["running"]], [card])
             detail = client.get(f"{API}/v2/workstreams/{WS}")
             self.assertEqual((detail.status_code, detail.json()["pause"]["running"][0]["card_id"]), (200, card))
-            for text, view in ((res.text, res.json()["running"][0]), (detail.text, detail.json()["pause"]["running"][0])):
-                _assert_no_home_path(self, home, text)
-                self.assertIn("[path]", view["title"])
+            for view in (res.json()["running"][0], detail.json()["pause"]["running"][0]):
+                self.assertEqual(view["title"], f"[build] {secret}")
                 self.assertNotIn("\x1b", view["title"])
-            self.assertNotIn(str(home), detail.json()["pause"]["why"])
+            with mock.patch("factonio.trail.readers.scenario_names", return_value=["private-project"]):
+                self.assertEqual(_detail(client)["pause"]["running"][0]["title"], "[withheld: barrier]")
+            self.assertEqual(detail.json()["pause"]["why"], f"Paused workstream {WS}: see {home}/notes")
             self.assertEqual(_post(client, "pause").json()["already_paused"], True)
             resumed = _post(client, "resume", {"confirmed": True, "why": f"done in {home}"})
             self.assertEqual(resumed.status_code, 200, resumed.text)

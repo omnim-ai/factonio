@@ -439,7 +439,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             ] + [
                 ({"seed_branch": "feat/parent^0", "base_branch": "feat/parent"}, "not a valid branch name"),
                 ({"seed_branch": "holdout/payment-decline.md"}, "must not reference an Information Barrier"),
-                ({"seed_branch": "feat/HOLDOUT-x"}, "must not reference an Information Barrier"),
+                ({"seed_branch": "feat/HOLDOUT/x"}, "must not reference an Information Barrier"),
             ] + [
                 ({"seed_branch": "main"}, "must differ"),
                 ({"seed_branch": "feat/parent", "base_branch": "feat/parent"}, "must differ"),

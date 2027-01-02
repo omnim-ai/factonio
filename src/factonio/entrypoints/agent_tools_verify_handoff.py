@@ -6,8 +6,10 @@ its ``corrections`` account for every mandatory finding (`review_correction.corr
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Optional
 
+from ..config.config.settings import private_digest
+from ..foundation.private_text import for_record
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.vocabulary import VERIFY_HANDOFF_PREFIX, scrub_public
 from ..verification.panel_parts.stamps import classify_phase
@@ -46,7 +48,6 @@ def record_check(card_id: str, lane: str, metadata: Any) -> None:
     if not row or not row["workstream"]:
         raise ValueError("Cannot identify the review's Workstream.")
     stream = row["workstream"]
-    hidden, folders = restricted_scenario_names(stream), host_folders()
     closed = row["status"] in INACTIVE_CARD_STATUSES
     if not closed:
         assigned_run(row, "check")
@@ -75,19 +76,10 @@ def record_check(card_id: str, lane: str, metadata: Any) -> None:
         if metadata.get("pr_number") not in (None, data["pr_number"]) or (
                 data["branch"] and metadata.get("branch") not in (None, data["branch"])):
             raise ValueError("The check names another change.")
-        return handoff(round_, check, _review_facts(lane, metadata, hidden, folders), closed=closed)
+        mark = private_digest([check.card, lane, metadata])
+        return handoff(round_, check, _review_facts(lane, metadata, restricted_scenario_names(stream)), closed=closed, original_mark=mark)
 
     ledger.append(stream, write)
-
-
-def host_folders() -> tuple[str, ...]:
-    from ..config.config import list_repos
-    from ..projections.watermark import host_roots
-
-    try:
-        return host_roots(list_repos())
-    except (OSError, ValueError):  # a damaged Repository record must not keep a worker from reporting
-        return host_roots({})
 
 
 def _check_specialist_target(data: dict[str, Any], metadata: dict[str, Any]) -> None:
@@ -99,35 +91,25 @@ def _check_specialist_target(data: dict[str, Any], metadata: dict[str, Any]) -> 
         raise _CorrectionRefused("The check names another change.")
 
 
-def _review_facts(lane: str, meta: dict[str, Any], restricted: list[str] | None, folders: Sequence[str]) -> dict[str, Any]:
-    from ..foundation.private_text import review_text as words
-    from ..foundation.vocabulary import barrier_text, hidden_names
-    from ..ledger.events import stored_text
+def _review_facts(lane: str, meta: dict[str, Any], restricted: list[str] | None) -> dict[str, Any]:
+    from ..foundation.private_text import for_reader
+    from ..foundation.vocabulary import hidden_names
 
     hidden = hidden_names(meta, restricted)
 
-    def review_text(value: str, names: Any) -> str:
-        return words(value, names, folders)
-
-    def safe(value: Any, mask: Callable[..., str] = barrier_text) -> Any:
-        if isinstance(value, str):
-            # Mask the whole reference before storage can split a path at a space.
-            return stored_text(mask(value, hidden), "worker")
-        if isinstance(value, list):
-            return [safe(item, mask) for item in value]
-        if isinstance(value, dict):
-            return {k: safe(v, mask) for k, v in value.items() if isinstance(k, str) and safe(k) == k}
-        return value
+    def safe(value: Any) -> Any:
+        return for_reader(value, hidden)
 
     if lane == "specialist":
-        return {k: safe(meta[k], review_text) for k in ("verdict", "reviewer_id", "head_sha", "reason", "findings")}
+        return {k: meta[k] for k in ("verdict", "reviewer_id", "head_sha")} | {
+            k: safe(meta[k]) for k in ("reason", "findings")}
     facts: dict[str, Any] = {k: safe(meta[k]) for k in ("coverage", "disclosed_limits", "deferred_criteria", "inconclusive_cause",
              "mechanical_verify_decision_id", "mechanical_verify_receipt") if k in meta}
     facts["verdict"] = meta["verdict"]
     symptoms = {"kind", "severity", "rule", "input", "observed", "expected"}
-    facts["findings"] = [dict(safe({k: v for k, v in f.items() if k in symptoms} if lane == "behavior" else f, review_text),
+    facts["findings"] = [dict(safe({k: v for k, v in f.items() if k in symptoms} if lane == "behavior" else f),
                               kind=f["kind"], severity=f["severity"]) for f in meta["findings"]]
-    facts["prior_findings"] = [dict(id=p["id"], status=p["status"], evidence=safe(p.get("evidence"), review_text))
+    facts["prior_findings"] = [dict(id=p["id"], status=p["status"], evidence=safe(p.get("evidence")))
                                for p in meta.get("prior_findings") or []]
     return facts
 
@@ -159,7 +141,10 @@ def record_build(card_id: str, metadata: Any) -> None:
         if failures:
             raise _CorrectionRefused(correction_handoff_message(failures))
         corrections = [{k: item[k] for k in ("finding_ids", "scope", "proof")} for item in meta.get("corrections") or []] if facts["mandatory"] else []
-        return report(events, card_id, dict(_delivered(meta, facts), corrections=corrections), closed=row["status"] in INACTIVE_CARD_STATUSES)
+        # Defaults and aliases can spell the same delivery. Bind the actual handoff before any text is masked.
+        delivery = dict(_delivered(meta, facts), corrections=corrections)
+        return report(events, card_id, delivery, closed=row["status"] in INACTIVE_CARD_STATUSES,
+                      original_mark=private_digest([card_id, delivery]))
 
     ledger.append(row["workstream"], write)
 
@@ -168,11 +153,12 @@ def _delivered(meta: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
     """The commit a Build hands over and the change it is on: a pull request is known by its number, and only other work needs
     its branch. Work that an earlier change already covered has neither."""
     from ..foundation.validators import validate_branch_field, validate_full_sha
-    from ..ledger.events import stored_text
     from ..metrics.workstream_closure import records_duplicate
     from ..verification.review_correction import ReviewTarget, change_refs, names_other_change, registered_repo
 
     base = validate_branch_field(meta.get("base_branch") or facts["base"], "base_branch")
+    if for_record(base) != base:
+        raise ValueError("The base cannot be safely recorded.")
     if records_duplicate(meta):
         return dict(head=None, branch=None, base=base, change_id=None, duplicate_of=meta["duplicate_of"])
     head = validate_full_sha(meta.get("head_sha"), "head_sha")
@@ -183,18 +169,17 @@ def _delivered(meta: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("The handoff names a different or malformed Repository.")
     number = next(iter(numbers), None)
     branch = None if number and meta.get("branch") is None else validate_branch_field(meta.get("branch"), "branch")
-    if any(name and stored_text(name, "worker") != name for name in (branch, base)):
-        raise ValueError("The branch or base cannot be safely recorded.")
+    if branch and for_record(branch) != branch:
+        raise ValueError("The branch cannot be safely recorded.")
     if names_other_change(meta, ReviewTarget(number, branch, base, head)):
         raise ValueError("The `change_id` is malformed or is not the Change or branch delivered.")
     result = dict(head=head, branch=branch, base=base, change_id=number)
     if number is not None:
         result.update({k: meta[k] for k in ("published_pr", "pr_url") if meta.get(k)})
     else:
-        from ..foundation.vocabulary import contains_holdout_reference
         for key in ("pr_title", "pr_body"):
             value = meta.get(key)
-            if isinstance(value, str) and value.strip() and not contains_holdout_reference(value):
+            if isinstance(value, str) and value.strip():
                 result[key] = value
     return result
 

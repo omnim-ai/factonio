@@ -158,13 +158,13 @@ class TestLedgerScreens(unittest.TestCase):
 
 # History and display exports retained from the monolith, plus private names callers use.
 LEGACY_PUBLIC = (
-    "AUDIT_FINDING_KINDS", "DEFAULT_LIMIT", "GATE_LOOSENING_TOKENS", "HOLDOUT_RE",
+    "AUDIT_FINDING_KINDS", "DEFAULT_LIMIT", "GATE_LOOSENING_TOKENS",
     "HOLDOUT_REDACTED", "MAX_LIMIT", "MAX_QUERY_CHARS", "RECALL_CATEGORIES", "RECALL_DEFAULT_LIMIT",
     "RECALL_MAX_LIMIT", "TRAIL_PHASES", "TRAIL_SIGNALS",
     "audit_trail_evidence", "contains_holdout_reference", "fold_text",
-    "fold_text_plain", "get_decision", "has_holdout_reference", "log_decision", "logger",
+    "fold_text_plain", "get_decision", "log_decision", "logger",
     "norm_token_text", "query_decisions", "recall_decisions",
-    "record_transition", "redact_holdout_text", "render_recall_markdown",
+    "record_transition", "render_recall_markdown",
     "render_recall_text", "render_trail_audit_markdown", "render_trail_audit_text", "render_trail_markdown",
     "render_trail_text", "scrub_loosening_hints", "scrub_public",
     "summarize_trail", "trail_payload", "workstream_modes_from_trail",
@@ -183,8 +183,7 @@ ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "check_s
                 "new_decision_id")
 LEGACY_PRIVATE = (
     "_GATE_LOOSENING_TOKENS",
-    "_norm_token_text", "_HOLDOUT_RE", "_HOLDOUT_REDACTED", "_recall_fold", "_recall_fold_plain",
-    "_recall_has_holdout", "_recall_redact_text",
+    "_norm_token_text", "_HOLDOUT_REDACTED", "_recall_fold", "_recall_fold_plain",
 )
 
 
@@ -329,15 +328,19 @@ class TestPackageLayering(unittest.TestCase):
         above_config = {"config.config", "foundation.hook_accounting", "foundation.vocabulary", "foundation.validators"}
         common_only = {"foundation.store_kanban", "foundation.vocabulary"}
         order = ["trail.common", "trail.change_diff", "trail.live_progress", "trail.reserved_rows", "trail.history",
-                 "trail.audit", "trail.decisions", "trail.recall", "trail.render", "trail.pause"]
-        for name in SUBMODULES:
+                 "trail.reader_text", "trail.readers", "trail.audit", "trail.decisions", "trail.recall", "trail.render", "trail.pause"]
+        for name in (*SUBMODULES, "readers", "reader_text"):
             deps = _imports(PLUGIN_ROOT / "src/factonio/trail" / f"{name}.py")
             internal = {d for d in deps if d.startswith("trail")}
             allowed_external = common_only if name == "common" else above_config
             if name in ("decisions", "audit", "reserved_rows", "history", "recall"):
                 allowed_external = allowed_external | {"ledger"}
+            if name in ("decisions", "render", "readers", "reader_text"):
+                allowed_external = allowed_external | {"foundation.private_text"}
+            if name == "readers":
+                allowed_external = allowed_external | {"foundation.run_files"}
             if name == "decisions":
-                allowed_external = allowed_external | {"ledger.reviews", "ledger.plans"}
+                allowed_external = allowed_external | {"ledger.reviews", "ledger.plans", "config.config.settings"}
             if name == "audit":
                 allowed_external = allowed_external | {"foundation.store_kanban"}
             if name == "history":

@@ -25,16 +25,19 @@ def observations(events: Sequence[Event], kind: str, *, whole: bool = True) -> l
     return readable
 
 
-def handoff(events: Sequence[Event], data: dict[str, Any], *, closed: bool = False) -> list[New]:
-    """One immutable result per assignment. Replaying a lost reply writes nothing."""
+def handoff(events: Sequence[Event], data: dict[str, Any], *, closed: bool = False, original_mark: str | None = None) -> list[New]:
+    """The caller sees the original before removing private scenario details. Without it no replay is proven."""
     kind = data["kind"]
+    from .events import same_handoff
     for event in observations(events, kind):
         if event.data["card_id"] == data["card_id"]:
-            if event.data == data:
+            if same_handoff(event.data, data, original_mark):
                 return []
-            raise ValueError("This handoff was already recorded and cannot be changed.")
+            raise ValueError("This handoff was already recorded and cannot be changed. Check the original result on the Card.")
     if closed:
         raise ValueError("This Card already ended.")
+    if original_mark:
+        data = dict(data, handoff_mark=original_mark)
     return [New("observation.recorded", "worker", data, cause=_assignment(events, data))]
 
 

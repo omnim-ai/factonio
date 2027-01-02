@@ -279,6 +279,8 @@ def release_holds(conn: sqlite3.Connection, workstream: str, pause_id: str, *, s
     ``complete_task`` failure fell on is read back from the hold Card (`_hold_committed`). Returns the warnings."""
     from hermes_cli import kanban_db
 
+    from ..foundation.store_kanban import notice_text
+    summary = notice_text(summary)
     tasks = workstream_tasks(conn, workstream)
     mine = pause_holds(tasks, pause_id)
     if not mine:
