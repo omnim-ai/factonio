@@ -29,7 +29,7 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests import BYTECODE_DIR
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import BIND_FILTER, PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _git, _make_repo
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -471,7 +471,7 @@ class TestOwnerContextCli(unittest.TestCase):
 
     def test_pause_holds_and_resume_releases_once_across_processes(self) -> None:
         with _hermes() as h:
-            seed = ("from hermes_cli import kanban_db as kb\n"
+            seed = (BIND_FILTER + "from hermes_cli import kanban_db as kb\n"
                     "from hermes_cli.kanban_db_connect import connect_closing\n"
                     "from factonio.orchestrator.run_documents import record_request\n"
                     "record_request('acme-ws', None, mode=None, first_card=True, title='q', repo='', repository='', request='q')\n"

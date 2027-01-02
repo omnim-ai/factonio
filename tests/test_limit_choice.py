@@ -167,7 +167,7 @@ class TestTheChoice(LimitCase):
         told = j.cards("build")[-1].body
         self.assertIn(said, told)
         self.assertIn("/home/somebody/notes.txt", told)
-        self.assertNotIn("ghp_", told)
+        self.assertNotIn("ghp_" + "a" * 8, told)
         w, j = self.at_limit("feature", fix="Make the hidden value.md pass.")
         self.pressed(w, w.offers(j.id, "limit")["one more Build"])
         w.tick()

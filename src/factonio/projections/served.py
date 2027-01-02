@@ -7,7 +7,7 @@ import re
 import unicodedata
 from typing import Any, NamedTuple, Optional, Sequence
 
-from ..foundation.private_text import for_reader
+from ..foundation.private_text import HIDDEN, for_reader
 from ..foundation.vocabulary import HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE
 from ..trail.reader_text import clip
 
@@ -82,7 +82,7 @@ def _count_changes(original: list[str], lines: list[str], visible: list[str]) ->
     for i, line in enumerate(visible):
         while len(original) - at > len(lines) - i and original[at] != lines[i]:
             at += 1
-        if (line in (HOLDOUT_REDACTED, WITHHELD_BARRIER) or WITHHELD_SENSITIVE in line
+        if (line in (HOLDOUT_REDACTED, WITHHELD_BARRIER) or WITHHELD_SENSITIVE in line or HIDDEN in line
                 or at >= len(original) or not original[at].startswith(line) or line == lines[i] and line != original[at]):
             count += 1
         at += 1
@@ -124,7 +124,7 @@ def serve_path(raw: Any, roots: Sequence[str] = ()) -> Optional[str]:
         return None
     text = raw.decode("utf-8", "surrogateescape")
     from ..foundation.vocabulary import REDACTED_PATH
-    if any(mark in text for mark in (REDACTED_PATH, HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE)):
+    if any(mark in text for mark in (REDACTED_PATH, HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE, HIDDEN)):
         return None
     if for_reader(text, names=()) != text:
         return None

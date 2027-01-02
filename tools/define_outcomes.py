@@ -3,13 +3,14 @@
 
 Usage, for a Define Card:
     python3 -B tools/define_outcomes.py validate < definition.json          # prints `valid`
-    python3 -B tools/define_outcomes.py public UNIT < definition.json       # checks the Unit contract without printing it
+    python3 -B tools/define_outcomes.py public UNIT < definition.json       # prints the public contract of that Unit ID
     python3 -B tools/define_outcomes.py render-definition DIR               # DIR/definition.json -> spec.md, acceptance.md
     python3 -B tools/define_outcomes.py check-definition DIR                # read-only: are both exactly what it generates?
 
 Exit 0 on success, 1 with the reasons on stderr when refused, 2 on a usage error. A refusal leaves the previous documents
 as they were, or says `views_unrestored`. No command writes anything else, needs a board or a forge, runs a submitted check, or repeats what it refused.
 `validate` checks the definition alone: a document generated from it can still be refused as larger than 1 MiB.
+`public` needs Hermes's Python: without its filter for secrets it checks the contract and does not print it.
 """
 
 from __future__ import annotations
@@ -68,8 +69,12 @@ def _validate(_: str) -> list[str]:
 
 def _public(unit: str) -> list[str]:
     typed = _load("verification.definition")
-    _bounded("the contract of this Unit", typed.unit_acceptance_view(typed.decode_definition(_submitted()), unit))
-    _print("Hermes checks for secrets at the hand-off.\n")
+    contract = _bounded("the contract of this Unit", typed.unit_acceptance_view(typed.decode_definition(_submitted()), unit))
+    from hermes_filter import bind_filter
+
+    checked = bind_filter(package=_PKG)
+    _print(_load("foundation.private_text").for_record(contract) if checked else
+           "The contract is valid. It is not shown, because this Python has no Hermes to check it for secrets.\n")
     return []
 
 

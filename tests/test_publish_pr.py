@@ -627,7 +627,7 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual({r["evidence"]["gate"]["check"] for r in _publish_rows()}, {"local_verification"})
 
     def test_publish_withholds_private_parts_and_locates_them_for_the_owner(self):
-        for field, kw in (("title", {"title": "Fix holdout/s1.md"}), ("body", {"body": "See password=hunter2"}),
+        for field, kw in (("title", {"title": "Fix holdout/s1.md"}), ("body", {"body": "See DB_PASSWORD=hunter2"}),
                           ("body", {"body": None, "body_file": "leak.md"})):
             with self.subTest(field), isolated_hermes_home(stores=True) as home, _git_env():
                 fx = PublishFixture(home)

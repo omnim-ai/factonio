@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
+from tests._env import BIND_FILTER, BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 from tests.test_watchdog_metrics_api import _kanban_conn
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -1396,7 +1396,7 @@ class TestObservationRetention(unittest.TestCase):
         self.assertNotEqual(self.ctx.key, other.key)
 
 
-_POSITIVE_CONTROL = """
+_POSITIVE_CONTROL = BIND_FILTER + """
 import atexit, json, sqlite3, sys, threading, time
 from hermes_cli.plugins import PluginManager
 from factonio.metrics import observation as obs, observation_store as store, worker_observation as wo

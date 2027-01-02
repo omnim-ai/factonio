@@ -10,7 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import BIND_FILTER, PLUGIN_ROOT, isolated_hermes_home
 from tests.test_otlp_export import _collector, _env, _lines, _spans, _traces, _write_settings
 from factonio import ledger
 from factonio.config.config import get_repo, save_settings
@@ -141,7 +141,7 @@ class Export(unittest.TestCase):
             with _traces(home).open("ab") as fp:
                 fp.write(b'{"resourceSpans":')
             for _ in range(2):
-                subprocess.run([sys.executable, "-B", "-c", "from factonio.runtime.otlp_sinks import drain; drain()"],
+                subprocess.run([sys.executable, "-B", "-c", BIND_FILTER + "from factonio.runtime.otlp_sinks import drain; drain()"],
                                cwd=PLUGIN_ROOT / "src", check=True, timeout=15)
             export, = sinks.export_workstreams()
             self.assertEqual(sinks.send_lines(sinks.export_traces_url(), [export.line]), {"sent": 0, "failed": 0})

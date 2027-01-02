@@ -19,7 +19,7 @@ from .private_text import (
     names_a_scenario_path,
     ANSI_ESCAPE_RE as _ANSI_ESCAPE_RE, ANSI_SYNTAX as _ANSI_SYNTAX, replacement as _replacement,
     INVISIBLE_CODE_POINTS as INVISIBLE_CODE_POINTS, HOLDOUT_REDACTED as HOLDOUT_REDACTED,
-    REDACTED_PATH as REDACTED_PATH, WITHHELD_BARRIER as WITHHELD_BARRIER, MARK,
+    REDACTED_PATH as REDACTED_PATH, WITHHELD_BARRIER as WITHHELD_BARRIER, MARK, one_read as one_read,
     for_record as for_record,
 )
 

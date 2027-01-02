@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
+from tests._env import BIND_FILTER, PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -172,7 +172,7 @@ class TestDashboardPackageIdentity(unittest.TestCase):
             f"spec = importlib.util.spec_from_file_location('api_cold', {str(PLUGIN_ROOT / 'dashboard' / 'plugin_api.py')!r})\n"
             "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
             "app = FastAPI(); app.include_router(mod.router, prefix='/api'); client = TestClient(app)\n"
-            "before = set(sys.modules)\n"
+            + BIND_FILTER + "before = set(sys.modules)\n"
             "codes = [client.get('/api' + p).status_code for p in ('/status', '/v2/workstreams?scope=global', "
             "'/v2/inbox?scope=global')]\n"
             "print(json.dumps({'codes': codes, 'imported': sorted(set(sys.modules) - before)}))\n"

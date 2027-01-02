@@ -104,7 +104,7 @@ The tool can validate or preview a definition offline. It cannot submit or appro
 
 ```sh
 python3 -B tools/define_outcomes.py validate < definition.json       # print `valid`
-python3 -B tools/define_outcomes.py public UNIT < definition.json    # check the Unit without printing it; Hermes checks for secrets at the hand-off
+python3 -B tools/define_outcomes.py public UNIT < definition.json    # print what the Unit with this ID must deliver
 python3 -B tools/define_outcomes.py render-definition DIR            # DIR/definition.json -> spec.md and acceptance.md
 python3 -B tools/define_outcomes.py check-definition DIR             # compare both, write nothing
 ```

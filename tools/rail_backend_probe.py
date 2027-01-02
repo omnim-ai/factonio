@@ -91,8 +91,10 @@ def seed_panel(home: Path) -> dict[str, Any]:
 
     from factonio.repos import add_repo
     from factonio.trail import capture_gate_snapshot
+    from hermes_filter import bind_filter
     from verify_fixture_store import accept
 
+    bind_filter()
     from tests._env import init_ledger_store
     init_ledger_store()
     (home / "dev" / "sample" / ".git").mkdir(parents=True)
@@ -226,7 +228,9 @@ def _client() -> Any:
     from fastapi.testclient import TestClient
 
     from dashboard import plugin_api
+    from hermes_filter import bind_filter
 
+    bind_filter()
     app = FastAPI()
     app.include_router(plugin_api.router, prefix=API)
     return TestClient(app)

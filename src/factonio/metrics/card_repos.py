@@ -132,13 +132,13 @@ def resolve_workstream_repo(
 
     A withheld repository is not a missing one: no older row or registered prefix can stand in for it.
     """
-    markers = (HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE)
+    from ..foundation.private_text import HIDDEN, for_record
+    markers = (HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE, HIDDEN)
     for needle in _repo_needles(cards_for_workstream, trail_repo):
         if needle is None:
             continue
         info = _registered_repo(needle, repos)
         candidate = info.get("repo") if info is not None else needle
-        from ..foundation.private_text import for_record
         if any(contains_holdout_reference(value) or for_record(value) != value or any(mark in value for mark in markers)
                for value in (needle, candidate) if isinstance(value, str)):
             return None

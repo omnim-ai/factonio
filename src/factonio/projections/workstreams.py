@@ -31,7 +31,7 @@ from ..foundation.validators import validate_workstream_slug
 from ..ledger import Event, LedgerUnavailable, cache_identity, latest_id
 from ..ledger.plans import PlanRecord, governing_plan
 from ..ledger.store import page_histories, review_histories
-from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
+from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, one_read
 from ..metrics.card_scope import read_retry_records
 from ..metrics.workstream_closure import done_in_force
 from ..metrics.workstream_summary import (
@@ -48,7 +48,6 @@ from ..metrics.workstream_summary.core import chrono_key, norm_phase
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..verification.promise_wait import awaits_reply as awaits_reply
-from ..foundation.private_text import one_read
 from ..trail import check_summaries
 from ..trail.reserved_rows import round_links_on
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, publish_bases, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
@@ -689,8 +688,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                    index: specialists.RosterIndex, plans: Mapping[str, PlanRecord], histories: Mapping[str, list[Event]],
                    reads: Optional[dict[str, ReadSet]] = None,
                    shares: Optional[dict[str, metrics.StatusShare]] = None, specs: Optional[Mapping[str, Any]] = None,
-                   reviewed: Optional[dict[str, specialists.Reviewed]] = None,
-                   published: PublishBases = NO_PUBLISH_BASES) -> dict[str, WorkstreamView]:
+                   reviewed: Optional[dict[str, specialists.Reviewed]] = None, published: PublishBases = NO_PUBLISH_BASES) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share

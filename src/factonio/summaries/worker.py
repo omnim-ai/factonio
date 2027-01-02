@@ -104,10 +104,12 @@ def inject_session_notice(key_of: Callable[[], Optional[str]], notice: Callable[
         return False
     try:
         key = key_of()
-        if key is None or not valid_session(key):  # it names a chat of this machine's Hermes and is sent nowhere else
+        if key is None or not valid_session(key):
             return False
-        from .outside import outgoing
+        from .outside import local_view, outgoing
 
+        if local_view({"session": key}) != {"session": key}:  # the chat is one of this machine's Hermes: nothing leaves with its name
+            return False
         message = notice()
         if isinstance(message, tuple):
             prefix, fields = outgoing(list(message))

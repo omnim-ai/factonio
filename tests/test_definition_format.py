@@ -546,7 +546,15 @@ class TestCommand(unittest.TestCase):
             return done.returncode, done.stdout, done.stderr
 
         self.assertEqual(run("validate", stdin=RECEIPT), (0, "valid\n", ""))
-        self.assertEqual(run("public", "print", stdin=RECEIPT), (0, "Hermes checks for secrets at the hand-off.\n", ""))
+        self.assertEqual(run("public", "print", stdin=RECEIPT), (0, RECEIPT_CONTRACT, ""))
+        secret = json.loads(RECEIPT)
+        secret["criteria"][0]["outcome"] = "The setting DB_PASSWORD=Kx9fWq7mZtPv2 is read at the start"
+        code, out, _ = run("public", "print", stdin=json.dumps(secret))
+        self.assertEqual((code, "Kx9f" in out, "is read at the start" in out), (0, False, True))
+        alone = subprocess.run([sys.executable, "-S", "-B", str(TOOL), "public", "print"], input=json.dumps(secret), capture_output=True, text=True,
+                               timeout=60, env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
+        self.assertEqual((alone.returncode, alone.stdout, alone.stderr),
+                         (0, "The contract is valid. It is not shown, because this Python has no Hermes to check it for secrets.\n", ""))
         (self.dir / "definition.json").write_text(RECEIPT)
         self.assertEqual(run("render-definition", str(self.dir))[::2], (0, ""))
         self.assertEqual(run("check-definition", str(self.dir))[::2], (0, ""))
@@ -579,7 +587,7 @@ class TestCommand(unittest.TestCase):
                 with self.subTest(wide=wide, size=size):
                     self.assertEqual(len(expected.encode()), size)
                     found = self.run_command("public", "print", stdin=receipt(text))
-                    self.assertTrue(found == ((0, "Hermes checks for secrets at the hand-off.\n", "") if size <= 1_048_576 else too_large), found[::2])
+                    self.assertTrue(found == ((0, expected, "") if size <= 1_048_576 else too_large), found[::2])
 
     def test_only_the_documents_a_command_generates_count_for_its_limit(self):
         self.run_command("render-definition", str(self.dir))
@@ -587,10 +595,10 @@ class TestCommand(unittest.TestCase):
         self.write(plan)
         for action in ("render-definition", "check-definition"):
             self.refused(action, "view_too_large: spec.md would be larger than 1 MiB.")
-        stdin = json.dumps(plan).encode()
+        stdin, small = json.dumps(plan).encode(), _views(_plan())
         self.assertEqual(self.run_command("validate", stdin=stdin), (0, "valid\n", ""))
         for unit in ("save", "load"):
-            self.assertEqual(self.run_command("public", unit, stdin=stdin), (0, "Hermes checks for secrets at the hand-off.\n", ""))
+            self.assertEqual(self.run_command("public", unit, stdin=stdin), (0, small[unit], ""))
         self.assertEqual(self.run_command("public", "help", stdin=stdin)[:2], (1, ""))
 
     def test_render_and_check_follow_the_definition_only(self):

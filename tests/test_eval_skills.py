@@ -769,9 +769,10 @@ class TestFixRound1Cli(unittest.TestCase):
     SCRIPT = PLUGIN_ROOT / "tools" / "eval_skills.py"
 
     def _standalone(self, *args: str, home: Path) -> subprocess.CompletedProcess:
-        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
-        return subprocess.run([sys.executable, "-S", str(self.SCRIPT), *args], capture_output=True, text=True,
+        env = {**os.environ, "HOME": str(home.parent), "HERMES_HOME": str(home), "PYTHONPATH": ""}
+        if args[0] == "ab":  # it shows texts, so it needs Hermes's filter
+            env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+        return subprocess.run([sys.executable, *(["-S"] if args[0] != "ab" else []), str(self.SCRIPT), *args], capture_output=True, text=True,
                               cwd=str(PLUGIN_ROOT), env=env, timeout=60)
 
     def _files(self, root: Path) -> tuple[Path, Path]:
@@ -981,9 +982,8 @@ class TestFixRound4DefaultLabelRedaction(unittest.TestCase):
         with isolated_hermes_home() as home:
             (home / "A.json").write_text(json.dumps({"transcript": self.PROSE_A}))
             (home / "B.json").write_text(json.dumps({"transcript": self.PROSE_B}))
-            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-            env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
-            run = subprocess.run([sys.executable, "-S", str(self.SCRIPT), "ab", "A.json", "B.json", "--phase",
+            env = {**os.environ, "HOME": str(home.parent), "HERMES_HOME": str(home), "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+            run = subprocess.run([sys.executable, str(self.SCRIPT), "ab", "A.json", "B.json", "--phase",
                                   "implement", "--seed", "7", "--json"], capture_output=True, text=True,
                                  cwd=str(home), env=env, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)
@@ -1037,9 +1037,8 @@ class TestFixRound6DefaultIdentityHeadings(unittest.TestCase):
         with isolated_hermes_home() as home:
             (home / "A.json").write_text(json.dumps({"transcript": self.TEXT_A}))
             (home / "B.json").write_text(json.dumps({"transcript": self.TEXT_B}))
-            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-            env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
-            run = subprocess.run([sys.executable, "-S", str(self.SCRIPT), "ab", "A.json", "B.json", "--phase",
+            env = {**os.environ, "HOME": str(home.parent), "HERMES_HOME": str(home), "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+            run = subprocess.run([sys.executable, str(self.SCRIPT), "ab", "A.json", "B.json", "--phase",
                                   "verify-blackbox", "--json"], capture_output=True, text=True, cwd=str(home),
                                  env=env, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)

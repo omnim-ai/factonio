@@ -1055,10 +1055,8 @@ def _late(tag: str, lane: str) -> str:
 
 
 def _kept(tag: str) -> str:
-    """An altered JSON field is withheld whole; a standalone log retains its safe prefix."""
-    if tag in ("MECH-ERR ", "SPEC-ISSUE ", "CODE-STATUS "):
-        return tag + "p" * 900 + LATE + "DB_PASSWORD=«redacted-secret» AFTER-SENTINEL"
-    return "«redacted-secret»"
+    """Only the secret goes, in a field of a report as in a log."""
+    return tag + "p" * 900 + LATE + "DB_PASSWORD=«redacted-secret» AFTER-SENTINEL"
 
 
 def _late_board() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
@@ -1114,8 +1112,7 @@ class TestRetryEvidenceLateUnsafeText(unittest.TestCase):
         for leaked in (*(f"SYNTHETIC_{lane}" for lane in UNCERTAIN), "BEHAVIOR-STATUS-SENTINEL"):
             self.assertFalse(leaked in body, leaked)
         for kept in ("ROUTE-KEPT", "SAFE-ADJACENT"):  # includes the original issue, not the replacement run
-            # The five changed scalar fields are withheld in full, unlike the standalone log entries.
-            self.assertEqual(body.count(kept), 5, kept)
+            self.assertEqual(body.count(kept), 10, kept)
 
     def _board(self, max_retries: int) -> None:
 

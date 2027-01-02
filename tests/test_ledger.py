@@ -238,7 +238,7 @@ class TestKeptOut(LedgerCase):
             [note] = ledger.append("w", lambda _, s=sentence: [ledger.New("note.recorded", "owner", {"text": s})])  # type: ignore[misc]
             self.assertEqual(note.data["text"], sentence)
         for text, gone, kept in (
-                (f"Used {token} to check, then dropped the helper.", token, ("«redacted-secret»",)),
+                (f"Used {token} to check, then dropped the helper.", token, ("Used «redacted", "then dropped the helper.")),
                 ("Compare runs/w/holdout/value.md, then take option b.", "holdout/value", ("[withheld: barrier]",))):
             with self.subTest(text=text[:30]):
                 [event] = ledger.append("w", lambda _, t=text: [ledger.New("note.recorded", "owner", {"text": t})])  # type: ignore[misc]

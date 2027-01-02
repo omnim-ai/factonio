@@ -269,7 +269,10 @@ def control(expected: dict[str, Any]) -> dict[str, Any]:
 
 
 def child(args: argparse.Namespace) -> dict[str, Any]:
+    from hermes_filter import bind_filter
+
     home = Path(os.environ["HOME"])
+    bind_filter()
     where = locations(args.code, home)
     if args.command == "_seed":
         return {"locations": where, **workload.seed_home(args.size, args.seed)}

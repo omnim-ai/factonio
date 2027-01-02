@@ -60,6 +60,21 @@ def _load_template(name: str = "python_architecture_invariants") -> types.Module
     return module
 
 
+def _bind_filter() -> None:
+    """These properties are about Factonio's own rules: hidden scenarios and paths. The hook's Python has no Hermes, so a stand-in
+    that knows no secret answers there; `tests/test_one_rule.py` has the real filter and what happens without one."""
+    from tests._env import PLUGIN_ROOT
+    sys.path.append(str(PLUGIN_ROOT / "tools"))
+    from hermes_filter import bind_filter
+
+    _load("foundation.private_text")
+    if not bind_filter(package=_PKG):
+        host = types.SimpleNamespace(redact_text=lambda text, *, force: text)
+        for name in (_PKG, "factonio"):  # the second for the cases that `tests.*` modules bring along
+            vars(importlib.import_module(f"{name}.foundation.private_text"))["plugin_host"] = lambda: host
+
+
+_bind_filter()
 validators = _load("foundation.validators")
 vocabulary = _load("foundation.vocabulary")
 render = _load("trail.render")

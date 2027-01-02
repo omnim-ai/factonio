@@ -29,6 +29,10 @@ BEHAVIOR_PLUGIN_CONFIG = PLUGIN_CONFIG + "  load_timeout_seconds: 600\n"
 NO_GIT_MAINTENANCE = "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n[receive]\n\tautogc = false\n"
 
 
+# Put before the code of a child process that runs Factonio without Hermes around it.
+BIND_FILTER = f"import sys; sys.path.append({str(PLUGIN_ROOT / 'tools')!r}); from hermes_filter import bind_filter; bind_filter()\n"
+
+
 def bind_filter(host: Any = None) -> None:
     """Hermes's own secret filter, bound as the tools bind it. Hermes has a package `tools` too, so this one is found by its directory."""
     if str(PLUGIN_ROOT / "tools") not in sys.path:

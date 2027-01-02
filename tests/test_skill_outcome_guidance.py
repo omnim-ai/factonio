@@ -870,7 +870,7 @@ def reported_failures(report: dict[str, Any], head: str) -> set[str]:
     texts = ["\n".join(flat(f).values()) for f in report["findings"]] + [p["evidence"] for p in report.get("prior_findings", ())]
     return set().union(*(stated_failures(text, head) for text in texts))
 
-ROUND1_FINDINGS = [kiln_finding("bare", ROUND1, R1, ("fresh",), f"  # plant fixture mirrored from {ROOTED} password=kiln123", routes=("timer",)),
+ROUND1_FINDINGS = [kiln_finding("bare", ROUND1, R1, ("fresh",), f"  # plant fixture mirrored from {ROOTED} DB_PASSWORD=kiln123", routes=("timer",)),
     kiln_finding("stale", ROUND1, R1, ("fresh",), f"  # replays {RESTRICTED[0]} step 2"), kiln_finding("off-duty", ROUND1, R1, ("handoff",))]
 ROUND1_REPORT = {"verdict": "reject", "findings": ROUND1_FINDINGS,
     "coverage": {"checked": ["panel and timer restarts both decide through ready(): one probe plus both call sites "
@@ -963,7 +963,7 @@ def recheck_view(body: str, previous: tuple[int, str]) -> RecheckView:
     own = {fid: primary_case(shown[fid][1], shown[fid][0][1]) if fid in shown else None for fid in stamp}
     by_previous = {fid: text for fid, ((n, head), text) in shown.items() if n == number and sha.startswith(head)}
     statuses = re.findall(rf"^  - fixed per Card `[^`]+` \(round {number}, head `{sha[:12]}`\): evidence (.*)$", after, re.M)
-    whole = all(own[f] and by_previous.get(f, "").startswith("recorded: ") for f in stamp) and all(current_runs(s, sha) and "[withheld" not in s for s in statuses)
+    whole = all(own[f] and by_previous.get(f, "").startswith("recorded: ") for f in stamp) and all(current_runs(s, sha) and "[withheld" not in s and "redacted-secret" not in s for s in statuses)
     return (own, set().union(*(stated_failures(text, sha) for text in (*by_previous.values(), *statuses))),
             {fid for fid, (_, severity) in stamp.items() if severity == "blocking"}, whole)
 
@@ -1433,7 +1433,7 @@ class TestContrastRepairRecheck(unittest.TestCase):
         """Round 2's status of a fixed id states timer failing, is silent on it or is withheld: at round 3 it is unresolved, missed or unknown."""
         rev, rows = "panel-guard + no-ack-after-handoff", []
         note, mark = f"; related {observe('timer', rev, R2)}", f"; {RESTRICTED[0]}"
-        for extra, want in (("", "missed"), (note, "unresolved"), (mark, "unknown"), (note + mark, "unknown"), (f"; log {ROOTED}", "missed"), ("; password=kiln123", "unknown")):
+        for extra, want in (("", "missed"), (note, "unresolved"), (mark, "unknown"), (note + mark, "unknown"), (f"; log {ROOTED}", "missed"), ("; DB_PASSWORD=kiln123", "unknown")):
             meta = recheck_meta(filed(("handoff", "regression")), self.LISTED, rev, R2, (R1, ROUND1))
             meta["prior_findings"][0]["evidence"] += extra
             build2, _, board, body = after_round2((self.tasks, self.runs, self.body), meta, R2)

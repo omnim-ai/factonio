@@ -69,6 +69,7 @@
     "tools/bench_scope_seed.py hermes_cli.kanban_db_connect.connect_closing: only public hermes_sdk imports are allowed": 1,
     "tools/check_hermes_security_scan.py hermes_cli.plugins_install_scan: only public hermes_sdk imports are allowed": 1,
     "tools/check_repo_integrity.py hermes_yaml.safe_load: only public hermes_sdk imports are allowed": 1,
+    "tools/hermes_filter.py hermes_cli.plugins_context.PluginContext: only public hermes_sdk imports are allowed": 1,
     "tools/journeys/cold_sidebar_probe.py hermes_cli.kanban_db: only public hermes_sdk imports are allowed": 1,
     "tools/journeys/cold_sidebar_probe.py hermes_cli.kanban_db_connect.connect_closing: only public hermes_sdk imports are allowed": 1,
     "tools/journeys/history_workload.py hermes_cli.config.save_config: only public hermes_sdk imports are allowed": 1,

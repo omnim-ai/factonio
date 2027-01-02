@@ -542,8 +542,8 @@ def _mv_spans(event: Record, end: int) -> list[Span]:
     spans = [parent]
     for i, hook in enumerate(receipt.get("hook_results") or ()):
         label = _text(hook_label(hook.get("name")))
-        from ..foundation.private_text import for_record
-        if not label or for_record(label) != label or label in (HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE):
+        from ..foundation.private_text import HIDDEN, for_record
+        if not label or for_record(label) != label or label in (HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE, HIDDEN):
             label = "hook"
         result, error = ("success", None) if hook.get("ok") is True else ("failure", "hook_failed")
         attrs = _task(label, f"{event.id}/{i}", "verify", result, error, event.stream)
