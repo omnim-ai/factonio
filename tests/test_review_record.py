@@ -324,7 +324,7 @@ class TestTheHandoff(ReviewCase):
                     self.assertTrue(said["ok"], said)
                     self.assertNotIn("value.md", str(reported.data))
                     self.assertNotIn(secret, str(reported.data))
-                    self.assertIn("withheld", reported.data["findings"][0][field])
+                    self.assertIn("redacted" if text == secret else "withheld", reported.data["findings"][0][field])
                     self.assertFalse(self.lands(j), "a finding that is withheld still rejects")
 
     def test_a_behavior_check_leaves_only_what_was_seen(self) -> None:
@@ -433,10 +433,10 @@ class TestWhatHappensAfterwardsChangesNothing(ReviewCase):
                 self.assertEqual([e.data["charge"] for e in self.of(j, "attempt.started")], [0, 1])
 
     def test_the_next_builder_reads_a_finding_as_it_was_written(self) -> None:
-        """Owner decision of 1 January 2027: web routes and closing tags stay. Secrets, home folders and hidden scenarios do not."""
+        """Local paths, web routes and closing tags stay. Secrets and hidden scenarios do not."""
         words = "Redirect guests from /admin to /login and close </script>."
-        private = {"ghp_" + "a" * 36: "ghp_", "See /home/ann/My Documents/plan b.txt": "plan b", "as holdout/value.md says": "value.md",
-                   "It posts to https://hooks.slack.com/services/T0/B0/x9Kq": "x9Kq", "http://localhost:5173/@fs/home/ann/app.ts fails": "ann/app",
+        private = {"ghp_" + "a" * 36: "a" * 36, "See /home/ann/My Documents/plan b.txt": "plan b", "as holdout/value.md says": "value.md",
+                   "http://localhost:5173/@fs/home/ann/app.ts fails": "ann/app",
                    "at https://a.test/?f=holdout%2Fvalue.md": "value.md", "See /workspace/shop/a b.py": "a b.py"}
         self.enterContext(mock.patch("factonio.projections.watermark.host_roots", return_value=("/workspace/shop",)))  # a registered checkout
         for role, field in ((REVIEWERS[0], "issue"), (REVIEWERS[1], "observed")):
@@ -444,10 +444,13 @@ class TestWhatHappensAfterwardsChangesNothing(ReviewCase):
                 with self.subTest(role=role, secret=secret):
                     j, given = self.rejected_with(role, field, text)
                     self.assertEqual(words in given, secret != "value.md", "a text that names a hidden scenario goes as a whole")
-                    if secret:
+                    if secret in ("plan b", "ann/app", "a b.py"):
+                        self.assertIn(text.splitlines()[-1], given)
+                        self.assertIn(text.splitlines()[-1], json.dumps([e.data for e in ledger.read(j.id)]))
+                    elif secret:
                         self.assertNotIn(secret, json.dumps([e.data for e in ledger.read(j.id)]), "the record cannot be rewritten")
                         self.assertNotIn(secret, given.replace(str(j.folder()), ""))
-                        self.assertIn("withheld", given)
+                        self.assertIn("withheld" if secret == "value.md" else "redacted", given)
 
     def rejected_with(self, role: str, field: str, text: str) -> tuple[Work, str]:
         """A planned change that ``role`` rejects in these words, and what the next builder reads."""

@@ -1442,7 +1442,7 @@ class TestOtelTracesParserMetrics(unittest.TestCase):
         self.assertEqual({k: summary.metrics[k] for k in ("spans", "traces", "error_spans", "orphan_spans")},
                          {"spans": 4, "traces": 2, "error_spans": 2, "orphan_spans": 1})
         self.assertEqual([(f.rule, f.level, f.message, f.path, f.line) for f in summary.findings],
-                         [("error_span", "error", "[redacted]", None, None), ("orphan_span", "error", "[redacted]",
+                         [("error_span", "error", "[withheld: barrier]", None, None), ("orphan_span", "error", "[withheld: barrier]",
                                                                              None, None),
                           ("error_span", "error", "span-04", None, None)])
         self.assertEqual(summary.finding_count, 3)
@@ -1909,7 +1909,7 @@ class TestBuiltinReportParsers(unittest.TestCase):
                             self.assertLessEqual(len(value), 240)
         long = _parse("code_health", health(errors=["y" * 1000])).findings[0].message
         self.assertEqual(long, "y" * 239 + "\u2026")
-        self.assertEqual(_parse("code_health", health(errors=["a\nb holdout/x"])).findings[0].message, "[redacted]")
+        self.assertEqual(_parse("code_health", health(errors=["a\nb holdout/x"])).findings[0].message, "[withheld: barrier]")
 
     def test_non_finite_and_oversized_input_fails_closed_before_decoding(self) -> None:
         bodies = (b'{"version": "2.1.0", "runs": [], "x": 1e400}', b'{"version": "2.1.0", "runs": [], "x": -Infinity}',

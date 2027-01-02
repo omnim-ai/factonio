@@ -10,11 +10,32 @@ from . import Event, LedgerUnavailable, histories
 FIELDS = ("question", "why", "options", "recommended", "blocks")
 
 
+def delivery_terms(data: dict[str, Any]) -> dict[str, Any]:
+    if data["kind"] == "publish":
+        return {k: data[k] for k in ("slug", "repo", "branch", "head", "base", "remote", "target", "title", "body", "draft")}
+    fields = ("target", "change_id", "source", "branch", "head", "base", "base_sha", "method",
+              "delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch", "card_id")
+    return {**{k: data[k] for k in fields}, "authorization": data["initial"]["authorization"]}
+
+
+def same_delivery(saved: dict[str, Any], live: dict[str, Any]) -> bool:
+    from . import same_mark, valid_mark
+    mark = live.get("delivery_mark")
+    if "delivery_mark" in saved:
+        return same_mark(saved["delivery_mark"], mark)
+    try:
+        return valid_mark(mark) and delivery_terms(saved) == delivery_terms(live)
+    except (KeyError, TypeError):
+        return False
+
+
 def bound_terms(data: dict[str, Any]) -> dict[str, Any]:
     """The approval pins include the exact check and revision even when the display hides details."""
     more = ("check", "target", "live") if "check" in data else ("facts",) if data["kind"] in ("plan", "design", "worker_question", "merge_only", "review_rejected") else ()
     if data["kind"] == "land":
         more = ("landing",)
+    if data["kind"] == "publish" and "delivery_mark" in data.get("publication", {}):
+        more = ("publication",)
     return {k: data[k] for k in (*FIELDS, *more, *(k for k in ("original",) if k in data))}
 
 

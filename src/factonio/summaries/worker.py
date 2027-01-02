@@ -13,6 +13,7 @@ opt-in `summary` slot is unset. Seams (`resolve_explicit_summary_model`, `call_s
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import sys
@@ -27,6 +28,7 @@ from ..foundation.host_bindings import (
     get_plugin_host as get_plugin_host, get_plugin_llm as get_plugin_llm, set_plugin_host as set_plugin_host,
     set_plugin_llm as set_plugin_llm,
 )
+from ..foundation.validators import valid_session
 from . import core, store
 
 logger = logging.getLogger(__name__)
@@ -93,7 +95,7 @@ class PluginLlmUnavailable(RuntimeError):
     """No host ``ctx.llm`` is bound in this process (``register(ctx)`` never ran here)."""
 
 
-def inject_session_notice(key_of: Callable[[], Optional[str]], notice: Callable[[], str]) -> bool:
+def inject_session_notice(key_of: Callable[[], Optional[str]], notice: Callable[[], str | tuple[str, dict[str, Any]]]) -> bool:
     """Ask the bound host once to queue ``notice()`` as a user message in session ``key_of()`` (its public keyed
     ``inject_message``); ``True`` only on its literal acceptance. A missing host, seam or target, a refusal or any
     exception is ``False``, never retried."""
@@ -102,7 +104,19 @@ def inject_session_notice(key_of: Callable[[], Optional[str]], notice: Callable[
         return False
     try:
         key = key_of()
-        return key is not None and inject(notice(), role="user", session_key=key) is True
+        if key is None or not valid_session(key):
+            return False
+        from .outside import local_view, outgoing
+
+        if local_view({"session": key}) != {"session": key}:  # the chat is one of this machine's Hermes: nothing leaves with its name
+            return False
+        message = notice()
+        if isinstance(message, tuple):
+            prefix, fields = outgoing(list(message))
+            text = prefix + json.dumps(fields, ensure_ascii=False)
+        else:
+            text = outgoing(message)
+        return inject(text, role="user", session_key=key) is True
     except Exception:  # an unreadable target, an absent Hermes seam or a host failure: the caller reports it undelivered
         return False
 
@@ -121,6 +135,8 @@ def plugin_llm_complete(llm: Any, model_info: Mapping[str, Any], messages: list[
     overrides: dict[str, str] = {}
     if str(model_info.get("source") or "").startswith("repo:"):
         overrides = {k: str(model_info[k]) for k in ("provider", "model") if model_info.get(k)}
+    from .outside import require_public
+    require_public(task=task, purpose=purpose, **overrides)
     result = llm.complete(messages, task=task, max_tokens=max_tokens, timeout=timeout_s, purpose=purpose,
                           **overrides)
     return str(getattr(result, "text", "") or "")
@@ -174,9 +190,16 @@ def call_with_timeout(fn: Callable[[], Any], timeout_s: float, slots: InFlightSl
 def _generate(kind: str, prepared: Mapping[str, Any], model_info: Mapping[str, Any], call_fn: CallFn,
               timeout_s: float, slots: InFlightSlots) -> Optional[dict[str, str]]:
     """Validated payload from one bounded model call; raises on call errors, ``None`` on invalid output."""
-    messages = core.build_summary_messages(prepared)
-    text = call_with_timeout(lambda: call_fn(model_info, messages, timeout_s), timeout_s, slots)
-    return core.parse_summary_output(kind, text)
+    from .outside import local_view, outgoing
+
+    def generate() -> Any:
+        public = outgoing(dict(prepared))
+        messages = core.build_summary_messages(core.bounded_input(public))
+        return call_fn(model_info, messages, timeout_s)
+
+    text = call_with_timeout(generate, timeout_s, slots)
+    payload = core.parse_summary_output(kind, text)
+    return local_view(payload) if payload else None
 
 
 def _model_for(repo_slug: str, cache: dict[str, Optional[dict[str, Any]]]) -> Optional[dict[str, Any]]:
@@ -200,7 +223,7 @@ def _summarize_row(row: Mapping[str, Any], model_info: Mapping[str, Any], call_f
         store.release_claim(*key, db_path=db_path)
         return "deferred"
     except Exception as exc:
-        payload, error = None, f"{type(exc).__name__}: {exc}"
+        payload, error = None, type(exc).__name__
     if payload is not None and store.mark_ready(*key, payload, now=now, db_path=db_path):
         return "ready"
     return store.mark_retry_or_failed(*key, error, now=now, db_path=db_path) or "skipped"
@@ -242,7 +265,7 @@ def _drain_loop(call_fn: Optional[CallFn], db_path: Optional[Path]) -> None:
             if counts["ready"] + counts["pending"] + counts["failed"] == 0:
                 return
     except Exception as exc:
-        logger.debug("factonio summary drainer stopped: %s", exc)
+        logger.debug("factonio summary drainer stopped: %s", type(exc).__name__)
 
 
 def kick_drainer(*, call_fn: Optional[CallFn] = None, db_path: Optional[Path] = None) -> Optional[threading.Thread]:
@@ -293,7 +316,7 @@ def enqueue_best_effort(kind: str, entity_key: Any, fields: Mapping[str, Any], *
     try:
         return facade().enqueue_if_enabled(kind, entity_key, fields, repo_slug=repo_slug or None, kick=kick)
     except Exception as exc:
-        logger.debug("factonio summary enqueue skipped (%s %r): %s", kind, entity_key, exc)
+        logger.debug("factonio summary enqueue skipped: %s", type(exc).__name__)
         return None
 
 
@@ -318,7 +341,13 @@ def summarize_watchdog_alert_sync(entity_key: str, fields: Mapping[str, Any], *,
     if model_info is None:
         return None
     try:
-        prepared, digest = store.prepared_key("watchdog_alert", entity_key, fields)
+        try:
+            prepared, digest = store.prepared_key("watchdog_alert", entity_key, fields)
+        except OSError:
+            # With no usable key there is no cache lookup or write. The model still gets only public fields.
+            prepared = core.prepare_summary_input("watchdog_alert", fields, bounded=False)
+            return _generate("watchdog_alert", prepared, model_info, call_fn or facade().call_summary_llm,
+                             bounded_timeout(timeout_s, WATCHDOG_TIMEOUT_S), ALERT_SLOTS)
         final, cached = _cached_alert(entity_key, digest, db_path)
         if final:
             return cached
@@ -326,11 +355,11 @@ def summarize_watchdog_alert_sync(entity_key: str, fields: Mapping[str, Any], *,
         payload = _generate("watchdog_alert", prepared, model_info, call_fn or facade().call_summary_llm, bound,
                             ALERT_SLOTS)
     except Exception as exc:
-        logger.debug("watchdog alert summary skipped: %s", exc)
+        logger.debug("watchdog alert summary skipped: %s", type(exc).__name__)
         return None
     if payload is not None:
         try:
             store.put_ready_sync("watchdog_alert", entity_key, fields, payload, repo_slug=repo_slug, db_path=db_path)
         except Exception as exc:
-            logger.debug("watchdog alert summary not cached: %s", exc)
+            logger.debug("watchdog alert summary not cached: %s", type(exc).__name__)
     return payload

@@ -169,7 +169,7 @@ class TestUnitReview(_Home):
         self.assertIn("required policy revision changed", review["reason"])
         self.assertEqual([r["state"] for r in review["history"][0]["reviewers"]], ["pass", "pending"])
 
-    def test_status_cli_withholds_home_paths_like_the_api_and_keeps_safe_text_and_identities(self):
+    def test_status_cli_keeps_local_paths_text_and_identities_like_the_api(self):
         from tests._repo_fixtures import _cli
 
         home = os.environ["HERMES_HOME"]
@@ -180,15 +180,15 @@ class TestUnitReview(_Home):
         argv = ("specialists", "status", lg.REPO, "--change", "21", "--base-branch", "main")
         texts = [_cli()(*argv, "--head-sha", head, "--json")[1] for head in (SHA, OTHER)]
         texts.append(_cli()(*argv, "--head-sha", SHA)[1])
-        self.assertFalse([t for t in texts if home in t])
+        self.assertIn(f"read {home}/notes", texts[2])
         current, moved = (json.loads(t)["specialist_review"] for t in texts[:2])
         api = self._unit()["specialist_review"]
         keys = ("id", "state", "verdict", "reason", "findings", "card_id", "head_sha", "brief_sha256")
         for cli in (current["reviewers"], moved["history"][0]["reviewers"]):
             self.assertEqual([{k: r[k] for k in keys} for r in cli], [{k: r[k] for k in keys} for r in api["reviewers"]])
-        self.assertEqual([r["findings"] for r in current["reviewers"]], [["see <path> for details", safe], [safe]])
+        self.assertEqual([r["findings"] for r in current["reviewers"]], [[leak, safe], [safe]])
         self.assertEqual((current["reviewers"][0]["reason"], current["policy_revision"]),
-                         ("read <path>", lg._revision(POLICY)))
+                         (f"read {home}/notes", lg._revision(POLICY)))
 
     def test_late_advisory_result_stays_under_the_round_and_head_it_reviewed(self):
         older = _review.specialist_round(POLICY, reviewed_base_branch="main")
@@ -667,7 +667,7 @@ class TestColdBatch(_Home):
         self.assertEqual((reviews[WS]["round"]["id"], reviews[WS]["state"], reviews[WS]["reason"]),
                          (gate["round"]["id"], gate["state"], gate["reason"]))
         self.assertEqual(reviews[WS], reviews["t-same"])
-        self.assertEqual(reviews[WS]["reviewers"][0]["findings"], ["see <path>", "removed Client.close"])
+        self.assertEqual(reviews[WS]["reviewers"][0]["findings"], [f"see {self.home}/notes", "removed Client.close"])
         self.assertEqual(_asked("t-elsewhere").data["facts"]["review"]["head_sha"], SHA)
         self.assertEqual((reviews["t-moved"]["head_sha"], reviews["t-moved"]["base_branch"],
                           reviews["t-moved"]["actions"]), (OTHER, None, []))
@@ -722,7 +722,7 @@ class TestColdBatch(_Home):
         self.assertEqual([r["state"] for r in healthy["t-other"]["reviewers"]], ["pass", "crashed"])
         self.assertEqual(len(work["cards"]), 2)  # two live advisory workers without handoffs
         self.assertEqual(_asked().data["options"][0]["id"], "accept_review")
-        self.assertEqual(healthy[WS]["reviewers"][0]["findings"], ["see <path>", "removed Client.close"])
+        self.assertEqual(healthy[WS]["reviewers"][0]["findings"], [f"see {self.home}/notes", "removed Client.close"])
         for cards, hit in (([live], {"t-other"}), ([landed], {"t-landed-other"}),
                            ([live, landed], {"t-other", "t-landed-other"})):
             for column in (("task_runs", "metadata", "task_id"), ("tasks", "body", "id")):
@@ -1054,8 +1054,10 @@ class TestPureViews(unittest.TestCase):
         self.assertIn("SDK · Rejected: “Client.close was removed.”", covers)
         self.assertIn("SEC · Inconclusive: “No lockfile to read.”\nUX · Rejected: ", covers)
         self.assertTrue(question["options"][0]["needs_note"])
-        for private in ("alice", "hermes-home", "passing text", "advisory text"):
-            self.assertNotIn(private, covers)
+        self.assertIn("see /home/alice/x", covers)
+        self.assertIn("/srv/hermes-home/x", covers)
+        for excluded in ("passing text", "advisory text"):
+            self.assertNotIn(excluded, covers)
 
     def test_unknown_states_fail_closed_and_action_needs_a_full_head_and_slug(self):
         review = {"state": "mystery", "reason": "x", "reviewers": [{"id": "a", "state": "weird", "role": "required"}],
@@ -1069,10 +1071,10 @@ class TestPureViews(unittest.TestCase):
             self.assertEqual(sp.review_view({"review": blocked, "live_head": head, "change_id": 7}, slug=slug)["actions"], [])
         self.assertIsNone(sp.review_view(None, slug="s"))
 
-    def test_served_text_withholds_host_paths_as_the_redaction_marker(self):
+    def test_served_text_keeps_host_paths_in_findings(self):
         row = {"id": "a", "name": "A", "role": "required", "state": "reject", "findings": ["see /home/alice/x"],
                "reason": "fine"}
-        self.assertEqual(sp._reviewer(row, ())["findings"], ["[redacted]"])
+        self.assertEqual(sp._reviewer(row, ())["findings"], ["see /home/alice/x"])
 
     def test_lifecycle_resolves_forge_merges_and_never_merges_a_unit_without_a_change(self):
         from types import SimpleNamespace

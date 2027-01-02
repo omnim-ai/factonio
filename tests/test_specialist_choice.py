@@ -67,6 +67,20 @@ class SpecialistChoice(unittest.TestCase):
         self.assertEqual((end["outcome"], end["result"]), ("refused", {"error": "The review changed. No new attempt was started."}))
         started.assert_not_called()
 
+    def test_a_started_attempt_is_found_again_after_a_crash(self) -> None:
+        real = facade().review_rerun
+
+        def stops_after_the_card(*args: Any, **how: Any) -> Any:
+            real(*args, **how)
+            raise facade().ReviewForgeUnproven("Stopped before the result was saved.")
+
+        with mock.patch.object(facade(), "review_rerun", stops_after_the_card):
+            self.answer("retry_sdk")
+        [request] = [e for e in ledger.read(rr.WS) if e.type == "action.requested" and e.data["kind"] == "retry_specialist"]
+        actions.run(request)
+        [end] = [e.data for e in ledger.read(rr.WS) if e.cause == request.id and e.type == "action.settled"]
+        self.assertEqual((end["outcome"], end["result"]["attempt"]), ("done", 2), end)
+
 
 class PublishedAcceptance(unittest.TestCase):
     def test_the_unit_keeps_the_owners_acceptance_until_landing(self) -> None:

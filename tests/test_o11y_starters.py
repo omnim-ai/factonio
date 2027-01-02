@@ -378,7 +378,7 @@ class TestPythonCaptureApi(unittest.TestCase):
         with mock.patch.object(sys, "stderr", io.StringIO()) as err:
             for argv in (["--out"], ["--out", ""], ["x"], ["--out", "a", "b"]):
                 self.assertEqual(self.mod.main(argv), 2)
-        self.assertEqual(err.getvalue(), "usage: otlp_capture.py [--out <path>]\n" * 4)
+        self.assertEqual(err.getvalue(), "usage: otlp_capture.py [--out FILE]\n" * 4)
 
 
 _JS_DRIVER = r"""

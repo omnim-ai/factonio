@@ -70,9 +70,9 @@ class _GitSpy:
     """Wraps the real `_run_git` seam and records argv so pushes and fetches can be asserted absent."""
 
     def __init__(self) -> None:
-        from factonio.repos import git_ops
+        from factonio.repos import push_messages
 
-        self.real = git_ops.run_git_default
+        self.real = push_messages.run_git_default
         self.calls: list[list[str]] = []
 
     def __call__(self, args: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
@@ -99,8 +99,9 @@ class TestValidateGithubHost(unittest.TestCase):
             "ghe.example.com:8443", "user@ghe.example.com", "GHE.example.com", " ghe.example.com", "ghe.example.com ",
             "ghe..example.com", ".ghe.example.com", "ghe.example.com.", "-ghe.example.com", "ghe-.example.com",
             "ghe.example.com\n", "ghe\x00.com", "ghe_x.example.com", "x" * 64 + ".com", ("a" * 50 + ".") * 5 + "com",
-            "holdout.example.com", "ghé.example.com",
+            "holdout/example.com", "ghé.example.com",
         )
+        self.assertEqual(validate_github_host("holdout.example.com"), "holdout.example.com")
         for host in bad:
             with self.subTest(host=host), self.assertRaises(ValueError):
                 validate_github_host(host)
@@ -172,7 +173,8 @@ class TestLocalRepoNames(unittest.TestCase):
         self.assertEqual(derive_local_repo_name("app"), ("local/app", "local-app"))
         self.assertEqual(derive_local_repo_name("My App!"), ("local/My-App", "local-my-app"))
         self.assertEqual(derive_local_repo_name("..proj.."), ("local/proj", "local-proj"))
-        for bad in ("", "...", "---", "!!", "__", None, "holdout"):
+        self.assertEqual(derive_local_repo_name("holdout"), ("local/holdout", "local-holdout"))
+        for bad in ("", "...", "---", "!!", "__", None, "///"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 derive_local_repo_name(bad)
 
@@ -1085,12 +1087,12 @@ class TestForgeRouting(unittest.TestCase):
                 self.assertTrue(error.startswith("Kept fork/feat/{x}. "), error)
                 self.assertNotRegex(error, "None|merge request|GitLab" if github else "None|pull request|GitHub")
         # A name the public scrubber redacts would take the whole explanation with it.
-        self.assertEqual(create_failed_error(("no_commits", None), github=True, **{**names, "branch": "fix/holdout-reader"}),
+        self.assertEqual(create_failed_error(("no_commits", None), github=True, **{**names, "branch": "fix/holdout/reader.md"}),
                          "Kept the pushed branch. GitHub could not open the pull request because there are no commits between main "
                          "and the pushed branch.")
 
-    def test_base_explanations_survive_the_public_scrubber(self):
-        from factonio.foundation.vocabulary import scrub_public
+    def test_base_explanations_survive_the_reader_rule(self):
+        from factonio.foundation.private_text import for_reader
         from factonio.repos import publish_rules as core
 
         def said(base, repo):
@@ -1105,19 +1107,20 @@ class TestForgeRouting(unittest.TestCase):
                 "Could not check base branch 'main' on acme/app, so nothing was sent this time.",
                 "Base branch 'main' does not exist on acme/app", f"Base branch 'main' {unnamed} on acme/app.",
                 f"acme/app{local}", f"The verified base branch for acme/app {unnamed}."]),
-            ("holdout-v2", "acme/app", [
+            ("holdout/v2.md", "acme/app", [
                 "The base branch does not exist on acme/app. Nothing was pushed.",
                 "Could not check the base branch on acme/app, so nothing was sent this time.",
                 "The base branch does not exist on acme/app", f"The base branch {unnamed} on acme/app.",
                 f"acme/app{local}", f"The verified base branch for acme/app {unnamed}."]),
-            ("main", "acme/holdout-tools", [
+            ("main", "holdout/tools", [
                 "Base branch 'main' does not exist on the Repository. Nothing was pushed.",
                 "Could not check base branch 'main' on the Repository, so nothing was sent this time.",
                 "Base branch 'main' does not exist on the Repository", f"Base branch 'main' {unnamed} on the Repository.",
                 f"This{local}", f"The verified base branch for the Repository {unnamed}."]),
         ):
             with self.subTest(base=base, repo=repo):
-                self.assertEqual(scrub_public(said(base, repo)), want)
+                self.assertEqual(for_reader(said(base, repo), ()), want)
+        self.assertIn("holdout-v2", said("holdout-v2", "acme/holdout-tools")[0])
 
     def test_cli_and_tool_report_the_kept_branch_and_its_cause(self):
         from factonio import repos

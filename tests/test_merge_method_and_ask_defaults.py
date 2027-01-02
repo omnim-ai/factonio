@@ -1341,8 +1341,8 @@ class TestCompletionBarrierGate(unittest.TestCase):
     """`pre_tool_call` keeps a Factonio worker's `kanban_complete` summary/result barrier-clean, so the Dashboard/API
     never scrub it to `[redacted]`; structured metadata, non-workers and every other tool pass untouched."""
 
-    LEAKS = ("see holdout/s1.md", "Hold-Out scenarios", "4 HOLD_OUTS passed", "\uff48\uff4f\uff4c\uff44\uff4f\uff55\uff54",
-             "hold\u200bout", "hold\x1b[31mout", "h o l d o u t / s1.md", "hold\x00out")
+    LEAKS = ("see holdout/s1.md", "Hold-Out/s1.md", "4 HOLD_OUTS/s1.md passed", "\uff48\uff4f\uff4c\uff44\uff4f\uff55\uff54/s1.md",
+             "hold\u200bout/s1.md", "hold\x1b[31mout/s1.md", "h o l d o u t / s1.md", "hold\x00out/s1.md")
 
     def setUp(self) -> None:
         from factonio.entrypoints import agent_tools
@@ -1376,18 +1376,19 @@ class TestCompletionBarrierGate(unittest.TestCase):
         from factonio.foundation.vocabulary import contains_holdout_reference
 
         decide = self.gate.decide_completion_barrier_gate
-        leak = {"summary": "holdout/s1.md passed", "result": "HOLDOUT ok", "metadata": {"holdout_count": 4}}
+        leak = {"summary": "holdout/s1.md passed", "result": "HOLDOUT/s1.md ok", "metadata": {"holdout_count": 4}}
         self.assertIsNone(decide(is_worker=False, args=leak))
         self.assertIsNone(decide(is_worker=True, args=self.clean))
-        for args, named in ((leak, "summary, result"), ({"summary": "holdouts"}, "summary"),
-                            ({"result": "hold-out"}, "result")):
+        self.assertIsNone(decide(is_worker=True, args={"summary": "all holdouts passed", "result": "hold-out"}))
+        for args, named in ((leak, "summary, result"), ({"summary": "holdouts/s1.md"}, "summary"),
+                            ({"result": "hold-out/s1.md"}, "result")):
             with self.subTest(named=named):
                 out = decide(is_worker=True, args=args)
                 assert out is not None
                 self.assertEqual(out["action"], "block")
                 msg = out["message"]
                 self.assertIn(f"kanban_complete {named} mentions", msg)
-                for phrase in ("[redacted]", "hidden verification scenarios", "prose verification scenarios", "retry"):
+                for phrase in ("withhold the whole field", "hidden verification scenarios", "prose verification scenarios", "retry"):
                     self.assertIn(phrase, msg)
                 self.assertNotIn("s1.md", msg)
                 self.assertFalse(contains_holdout_reference(msg))
@@ -1425,7 +1426,7 @@ class TestCompletionBarrierGate(unittest.TestCase):
                     mock.patch.object(self.gate, target, side_effect=RuntimeError("read holdout/s1.md failed")):
                 out = self.hook(tool_name="kanban_complete", args=self.clean)
             self.assertEqual(out["action"], "block")
-            self.assertIn("completion barrier gate failed closed: [redacted]", out["message"])
+            self.assertIn("completion barrier gate failed closed: [withheld: barrier]", out["message"])
             self.assertFalse(contains_holdout_reference(out["message"]))
 
     def test_e2e_hermes_dispatch_blocks_then_allows_a_rephrased_retry(self):
@@ -1436,9 +1437,9 @@ class TestCompletionBarrierGate(unittest.TestCase):
 
         with mock.patch("hermes_cli.lifecycle.invoke_hook", side_effect=invoke), \
                 mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_w"}):
-            block, _ = _dispatch_pre_tool_call_hooks("kanban_complete", {"summary": "all holdouts passed"})
+            block, _ = _dispatch_pre_tool_call_hooks("kanban_complete", {"summary": "all holdouts/s1.md checks passed"})
             self.assertIsNotNone(block)
-            self.assertIn("[redacted]", str(block))
+            self.assertIn("withhold the whole field", str(block))
             self.assertEqual(_dispatch_pre_tool_call_hooks("kanban_complete", self.clean)[0], None)
 
 

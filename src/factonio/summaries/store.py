@@ -93,7 +93,7 @@ def fail_closed(default: Any) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
             try:
                 return fn(*args, **kwargs)
             except (OSError, sqlite3.Error) as exc:
-                logger.debug("summaries.db %s failed: %s", fn.__name__, exc)
+                logger.debug("summaries.db %s failed: %s", fn.__name__, type(exc).__name__)
                 return cast(_R, default)
         return guarded
     return wrap
@@ -139,7 +139,8 @@ def _load_persisted(text: Any) -> Any:
 
 
 def _decode(kind: str, output_json: Any) -> Any:
-    return core.sanitize_served_entry(kind, _load_persisted(output_json))
+    from .outside import local_view
+    return local_view(core.sanitize_served_entry(kind, _load_persisted(output_json)))
 
 
 _KEY_CHUNK = 500
@@ -239,7 +240,8 @@ def _public_fields(input_json: Any) -> dict[str, Any]:
     fields = prepared.get("fields") if isinstance(prepared, dict) else None
     if not isinstance(fields, dict):
         return {}
-    return {k: v for k, v in fields.items() if not core.references_holdout([k, v])}
+    from .outside import local_view
+    return {k: v for k, v in fields.items() if not core.references_holdout([k, v]) and local_view([k, v]) == [k, v]}
 
 
 @fail_closed(None)
@@ -379,8 +381,9 @@ def _writing(db_path: Optional[Path], busy_ms: int = BUSY_TIMEOUT_MS) -> Iterato
 def prepared_key(kind: str, entity_key: str, fields: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
     """``(prepared input, digest)`` after validating ``kind`` and ``entity_key``."""
     core.validate_entity_key(entity_key)
-    prepared = core.prepare_summary_input(kind, fields)
-    return prepared, core.compute_input_digest(prepared)
+    from .outside import record_input
+    prepared = core.prepare_summary_input(kind, fields, bounded=False)
+    return record_input(prepared, ["summary", kind, entity_key, dict(fields)])
 
 
 def enqueue_summary(kind: str, entity_key: str, fields: Mapping[str, Any], *, repo_slug: Optional[str] = None,
@@ -392,7 +395,10 @@ def enqueue_summary(kind: str, entity_key: str, fields: Mapping[str, Any], *, re
     Callers must only enqueue when the opt-in `summary` model is configured (`worker.enqueue_if_enabled`).
     Invalid ``kind`` / ``entity_key`` / ``fields`` raise ``ValueError``.
     """
-    prepared, digest = prepared_key(kind, entity_key, fields)
+    try:
+        prepared, digest = prepared_key(kind, entity_key, fields)
+    except OSError:
+        return None
     return _insert_pending(kind, entity_key, digest, str(repo_slug or ""), core.canonical_json(prepared),
                            _now(now), db_path)
 
@@ -463,7 +469,8 @@ def _checked_payload(kind: str, payload: Any) -> str:
     """Canonical JSON of a payload that passes the served-entry re-check, else ``ValueError``."""
     if core.sanitize_served_entry(kind, payload) is None:
         raise ValueError(f"{kind} payload fails the summary output contract")
-    return core.canonical_json(dict(payload))
+    from .outside import local_view
+    return core.canonical_json(local_view(dict(payload)))
 
 
 @fail_closed(False)
@@ -514,7 +521,10 @@ def put_ready_sync(kind: str, entity_key: str, fields: Mapping[str, Any], payloa
     Existing `ready` and `failed` rows are never overwritten. ``None`` when the store is unwritable or busy
     (caller-thread bound: `CALLER_BUSY_TIMEOUT_MS`).
     """
-    prepared, digest = prepared_key(kind, entity_key, fields)
+    try:
+        prepared, digest = prepared_key(kind, entity_key, fields)
+    except OSError:
+        return None
     output = _checked_payload(kind, payload)
     return _upsert_ready(kind, entity_key, digest, str(repo_slug or ""), core.canonical_json(prepared), output,
                          _now(now), db_path)

@@ -49,9 +49,11 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     from .foundation.worker_execution import worker_section
 
     def _load_adapters() -> None:
-        from .adapters import register_builtin_adapters
+        from . import adapters
+        from .summaries import outside
 
-        register_builtin_adapters()
+        adapters.GitHubForgeAdapter.bind_forge_boundary(outside.forge_text, outside.forge_operands)
+        adapters.register_builtin_adapters()
 
     # The pause gates fail closed: `store_kanban` turns any error here, a failed import included, into a refusal.
     def _card_refusal(*args: Any) -> Optional[str]:
@@ -79,7 +81,9 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
 
         return plan_checkpoint.admit_design(*args)
 
-    from .foundation import host_bindings
+    from .foundation import host_bindings, private_text
+
+    private_text.plugin_host = lambda: host_bindings.get_plugin_host()
 
     def _submit_delivery(*args: Any) -> dict[str, Any]:
         from .orchestrator.decisions import deliver
@@ -98,6 +102,12 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     host_bindings.record_command = _record_command
     host_bindings.submit_delivery = _submit_delivery
     defer_adapters(_load_adapters)
+    def _notice_text(text: str) -> str:
+        from .summaries.outside import outgoing
+        return str(outgoing(text))
+
+    from .foundation.store_kanban import register_notice_text
+    register_notice_text(_notice_text)
     register_card_gate(_card_refusal, _record_board)
     register_forge_gate(_forge_refusal)
     register_design_gate(_admit_design)
@@ -257,7 +267,7 @@ def _register_auxiliary_tasks(ctx: Any) -> None:
                 defaults={"provider": "auto", "model": ""},
             )
         except Exception as exc:
-            logger.debug("factonio auxiliary task %s skipped: %s", spec["key"], exc)
+            logger.debug("factonio auxiliary task %s skipped: %s", spec["key"], type(exc).__name__)
 
 
 def _register_skills(ctx: Any) -> None:
@@ -304,7 +314,7 @@ def _tick_ready() -> bool:
         require_ready()
         return True
     except LedgerUnavailable as exc:
-        logger.warning("Dispatch stopped: %s", exc)
+        logger.warning("Dispatch stopped: %s", type(exc).__name__)
         return False
 
 
@@ -398,7 +408,7 @@ def _register_blueprints(ctx: Any) -> None:
                 tags=list(spec["tags"]),
             )
         except Exception as exc:
-            logger.debug("factonio %s registration skipped: %s", spec["log_label"], exc)
+            logger.debug("factonio %s registration skipped: %s", spec["log_label"], type(exc).__name__)
 
 
 def _register_unsupported_platform(ctx: Any, message: str) -> None:
@@ -434,7 +444,9 @@ def register(ctx: Any) -> None:
     _register_prompt_section(ctx)
     _register_worker_section(ctx)
     register_tools(ctx)
+    from .entrypoints.agent_tools import plan_handoff_result
     ctx.register_hook("pre_tool_call", make_pre_tool_call_hook(ctx))
+    ctx.register_hook("transform_tool_result", plan_handoff_result)
     register_cli(ctx, PLUGIN_DIR)
     _register_watchdog(ctx)
     _register_summary_hooks(ctx)

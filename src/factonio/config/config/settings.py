@@ -186,6 +186,20 @@ def acceptance_file_path(workstream: str) -> Path:
     return run_data_dir(workstream) / "acceptance.md"
 
 
+def digest_matches(saved: object, value: Any, *, plain: str | None = None) -> bool:
+    """Check either historic encoding, never today's disclosure rule. Only writers choose what to expose.
+
+    Plain text used raw UTF-8; structured facts used compact canonical JSON. A note has its own normalization.
+    """
+    import hashlib
+    if not isinstance(saved, str):
+        return False
+    if plain is None:
+        text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, separators=(",", ":"))
+        plain = hashlib.sha256(text.encode()).hexdigest()
+    return saved == plain or saved == private_digest(value)
+
+
 def private_digest(value: Any) -> str:
     """The fingerprint of text that may hold something the ledger withholds, or of a JSON value with such text. Equal texts are
     equal and different ones differ, as with a plain digest. But the record shows everything around what it withholds, so a

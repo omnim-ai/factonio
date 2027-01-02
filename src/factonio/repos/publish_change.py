@@ -8,6 +8,7 @@ import re
 import secrets
 import subprocess
 import sys
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,9 @@ from ..foundation.validators import (
     is_full_sha, normalize_repo, validate_branch_field, validate_default_branch, validate_full_sha,
     validate_git_ref_name, validate_repo_path, validate_workstream_slug,
 )
-from ..foundation.vocabulary import StateUnknown, contains_holdout_reference
-from ..ledger.events import private_location
+from ..foundation.vocabulary import StateUnknown
+from ..foundation.private_text import for_record
+from ..summaries.outside import forge_text, publication, require_public
 from ..verification.decision_host import Caller, terms_digest
 from ..verification.land_gate import approval_status, publish_authorization
 from . import publish_rules as rules
@@ -39,6 +41,7 @@ from .specialist_gate import review_applies, specialist_review, specialist_row_e
 _facade = sys.modules[__package__]
 _FIELDS = "number,url,headRefOid,baseRefName,state,isDraft,headRefName,isCrossRepository,headRepository,headRepositoryOwner,body"
 Row = dict[str, Any]
+_draft: ContextVar[Row | None] = ContextVar("publication_input", default=None)
 
 
 def _echo(value: Any) -> str:
@@ -160,7 +163,7 @@ def _prepare(d: Row, r: Row, spec: str, branch: str, sha: str, title: str, body:
     branch = validate_branch_field(branch, "branch")
     remote, sha = validate_remote(remote), validate_full_sha(sha)
     r.update(branch=branch, expected_head_sha=sha)
-    if not (title := single_line(title)):
+    if not title.strip():
         raise ValueError("title must be a non-empty single line")
     if body is not None and body_file is not None:
         raise ValueError("pass either body or body_file, not both")
@@ -192,10 +195,12 @@ def _target(d: Row, r: Row, spec: str, ws: str | None, branch: str, sha: str, ti
         raise ValueError(paused["error"])
     r["check"] = "invalid_input"
     body = _description(cwd, r, body, body_file)
-    for field, text in (("title", title), ("body", body)):
-        if contains_holdout_reference(text):
-            r["check"] = "information_barrier"
-            raise ValueError(f"Cannot publish: the {field} mentions a hidden verification scenario. Remove that reference and try again.")
+    # The ledger keeps no secrets. Retain the identity and locations, not the originals, across recovery.
+    d["text_digest"] = private_digest(["publication", title, body])
+    fields = [title, body]
+    recorded = for_record(fields)
+    _withheld(r, fields, recorded)
+    title, body = single_line(recorded[0]), recorded[1]
     base = base or validate_default_branch(str(entry.get("default_branch") or "main"))
     r.update(base_branch=base, remote=remote)
     for field, name in (("branch", branch), ("base_branch", base)):
@@ -205,8 +210,7 @@ def _target(d: Row, r: Row, spec: str, ws: str | None, branch: str, sha: str, ti
         raise ValueError(f"Refusing to publish {branch!r}: it is the target base branch; publish a feature branch")
     d.update(repo=repo, branch=branch, head=sha, base=base, title=title, body=body, draft=draft, remote=remote,
              marker=f"Publication: {secrets.token_hex(16)}")
-    if cause := private_location(d):
-        raise ValueError(f"Cannot publish: {cause}. Remove the private text and try again.")
+    require_public(repository=repo, branch=branch, base=base, remote=remote, commit=sha, workstream=ws, card=d.get("card_id"))
     _verify(d, r, cwd, SpecialistClearance(), proposing=d["agent"])
     d["target"] = _pin(entry, push_destination(entry, cwd, remote))
     d["host"] = repo_host(entry) or repo_forge_id(entry)
@@ -234,7 +238,12 @@ def publish_pr(repo_spec: str, branch: str, *, expected_head_sha: str, title: st
                 r.update(refused=True, error=str(exc))
             if r.get("blocked_by") == "state_unknown":
                 return r
-            return host_bindings.submit_delivery({**d, "initial": r}, caller, session)
+            # Keep the original in memory only for this delivery. After a restart use the record.
+            token = _draft.set(d)
+            try:
+                return host_bindings.submit_delivery({**d, "initial": r}, caller, session)
+            finally:
+                _draft.reset(token)
     except (StateUnknown, ValueError, PermissionError) as exc:
         return {**r, "ok": False, "published": False, "recorded": False, "check": "record_failed",
                 "error": f"Could not record publication: {exc}"}
@@ -286,7 +295,22 @@ def _valid(pr: Row) -> bool:
             and validate_branch_field(pr["baseRefName"], "base") == pr["baseRefName"])
 
 
+def _withheld(result: Row, raw: list[str], shown: list[str]) -> None:
+    for key, before, after in zip(("title", "body"), raw, shown, strict=True):
+        if before == after:
+            continue
+        at = next((i for i, (a, b) in enumerate(zip(before, after, strict=False)) if a != b), min(len(before), len(after)))
+        line, column = before.count("\n", 0, at) + 1, at - before.rfind("\n", 0, at)
+        note = f"Private text withheld in the {key}, starting at line {line}, character {column}."
+        if note not in result.setdefault("withheld", []):
+            result["withheld"].append(note)
+
+
 def _create(entry: Row, d: Row) -> tuple[int | None, rules.Cause | None]:
+    require_public(repository=d["repo"], branch=d["branch"], base=d["base"], commit=d["head"], reference=d["marker"])
+    draft = _draft.get()
+    if draft and draft.get("marker") == d["marker"] and draft.get("text_digest") == d.get("text_digest"):
+        d = {**d, "title": draft["title"], "body": draft["body"]}
     body = f"{d['body']}\n\n{d['marker']}"
     if not is_github(entry):
         try:
@@ -299,6 +323,7 @@ def _create(entry: Row, d: Row) -> tuple[int | None, rules.Cause | None]:
         except FORGE_ERRORS as exc:
             return None, rules.raised_cause(exc)
     host = repo_host(entry)
+    title, body = forge_text([d["title"], body])
     path = None
     try:
         try:
@@ -308,7 +333,7 @@ def _create(entry: Row, d: Row) -> tuple[int | None, rules.Cause | None]:
         except (OSError, ValueError):
             return None, ("not_prepared", None)
         args = ["pr", "create", "--repo", gh_repo_arg(d["repo"], host), "--base", d["base"], "--head", d["branch"],
-                "--title", d["title"], "--body-file", path, *(["--draft"] if d["draft"] else [])]
+                "--title", title, "--body-file", path, *(["--draft"] if d["draft"] else [])]
         created = _facade._run_gh(args, **gh_call_kwargs(host, timeout=60))
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return None, rules.raised_cause(exc)
@@ -481,7 +506,7 @@ class Publication:
         if self.question:  # it has not ended: the owner is asked first
             return ""
         said = "Published" if self.result["published"] else f"Publication not confirmed: {self.result['error']}"
-        return f"{said} {self.result.get('url') or ''}".rstrip()
+        return "\n".join([f"{said} {self.result.get('url') or ''}".rstrip(), *self.result.get("withheld", [])])
 
     def confirmed(self) -> None:
         branch = self.d["branch"]
@@ -548,7 +573,11 @@ class Publication:
             r["pushed"] = not error
             stage, number = "uncertain" if error else "pushed", None
         else:
-            number, cause = _create(entry, d)
+            token = publication.set((d["marker"], lambda raw, shown: _withheld(r, raw, shown)))
+            try:
+                number, cause = _create(entry, d)
+            finally:
+                publication.reset(token)
             if cause:
                 r.update(check="create_failed", error=rules.create_failed_error(cause, github=is_github(entry),
                          repo=d["repo"], base=d["base"], remote=remote, branch=branch))

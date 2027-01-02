@@ -31,7 +31,7 @@ from ..foundation.validators import validate_workstream_slug
 from ..ledger import Event, LedgerUnavailable, cache_identity, latest_id
 from ..ledger.plans import PlanRecord, governing_plan
 from ..ledger.store import page_histories, review_histories
-from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
+from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, one_read
 from ..metrics.card_scope import read_retry_records
 from ..metrics.workstream_closure import done_in_force
 from ..metrics.workstream_summary import (
@@ -313,7 +313,7 @@ def block_message(card: Card, blocks: Mapping[str, Any], roots: Sequence[str] = 
     the detail's line policy (`interventions.message_lines`), so list and detail withhold the same lines."""
     raw = (blocks.get(str(card.get("id"))) or {}).get("reason")
     raw = raw if isinstance(raw, str) and raw.strip() else card.get("block_reason")
-    return interventions.message_lines(raw, roots)
+    return interventions.message_lines(raw, card)
 
 
 def reply_fact(card: Card, blocks: Mapping[str, Any], roots: Sequence[str], unit_key: Optional[str] = None
@@ -503,8 +503,8 @@ def _clean_param(value: str, name: str) -> str:
     return value
 
 
-def encode_page_cursor(created_ms: Optional[int], workstream: str) -> str:
-    raw = json.dumps({"c": created_ms or 0, "v": 1, "w": workstream}, sort_keys=True, separators=(",", ":"))
+def encode_page_cursor(created_ms: Optional[int], workstream: str, *, compact: bool = False) -> str:
+    raw = json.dumps({"c": created_ms or 0, "v": 1, "w": workstream}, sort_keys=True, separators=(",", ":"), indent=None if compact else 0)
     return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
 
 
@@ -517,7 +517,7 @@ def decode_page_cursor(text: str) -> tuple[int, str]:
     except (binascii.Error, UnicodeDecodeError, ValueError):
         raise ValueError("before must be a cursor returned by GET /v2/workstreams.") from None
     if not isinstance(body, dict) or sorted(body) != ["c", "v", "w"] or body["v"] != 1 or type(body["c"]) is not int \
-            or body["c"] < 0 or not isinstance(body["w"], str) or encode_page_cursor(body["c"], body["w"]) != text:
+            or body["c"] < 0 or not isinstance(body["w"], str) or all(encode_page_cursor(body["c"], body["w"], compact=c) != text for c in (False, True)):
         raise ValueError("before must be a cursor returned by GET /v2/workstreams.")
     return body["c"], validate_workstream_slug(body["w"], "before")
 
@@ -681,14 +681,14 @@ def _facts(ws: str, record: PlanRecord, result: Mapping[str, Any], registry: Map
                                s: _repo_limit(registry, s) for _, _, s in repo_policies.values() if s is not None})
 
 
+@one_read()
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
                    index: specialists.RosterIndex, plans: Mapping[str, PlanRecord], histories: Mapping[str, list[Event]],
                    reads: Optional[dict[str, ReadSet]] = None,
                    shares: Optional[dict[str, metrics.StatusShare]] = None, specs: Optional[Mapping[str, Any]] = None,
-                   reviewed: Optional[dict[str, specialists.Reviewed]] = None,
-                   published: PublishBases = NO_PUBLISH_BASES) -> dict[str, WorkstreamView]:
+                   reviewed: Optional[dict[str, specialists.Reviewed]] = None, published: PublishBases = NO_PUBLISH_BASES) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share

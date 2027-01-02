@@ -279,7 +279,8 @@ class TestPauseStateUnknown(unittest.TestCase):
         owner = not in_worker_context()
         with _hermes() as h:
             seed = ("from hermes_cli import kanban_db as kb\nfrom hermes_cli.kanban_db_connect import connect_closing\n"
-                    "from factonio import ledger\n"
+                    "import os\nsaved = os.environ.copy()\nfrom tests._env import bind_filter\n"
+                    "os.environ.update(saved)\nbind_filter()\nfrom factonio import ledger\n"
                     "ledger.append('acme-ws', lambda _: [ledger.New('note.recorded','owner',{'text':'seed'})])\n"
                     "with connect_closing() as c:\n"
                     "    kb.create_task(c, title='[build] q', assignee='factonio', tenant='acme-ws')\n")
@@ -894,6 +895,8 @@ class TestNoAutomaticRecovery(unittest.TestCase):
         import factonio
 
         ctx = mock.MagicMock()
+        from tests._env import bind_filter
+        bind_filter(ctx)
         factonio.register(ctx)
         hooks: dict[str, list[Any]] = {}
         for call in ctx.register_hook.call_args_list:

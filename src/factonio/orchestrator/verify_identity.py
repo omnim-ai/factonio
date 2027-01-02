@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Optional
 
-from ..config.config.specialists import brief_sha256, parse_roster
+from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision
 from ..foundation.ports import ChangeBase
 from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, check_card_creation,
                                        sqlite_problem)
@@ -17,7 +17,7 @@ from ..foundation.vocabulary import SPECIALIST_PHASE
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base, repo_identity
 from ..repos.git_ops import is_local_only_repo
 from ..repos.round_scope import round_records
-from ..trail import scrub_public
+from ..foundation.private_text import for_record
 from ..repos.merge_freshness import stale_for_reuse
 from ..verification.review_correction import REVIEWED_BASE
 from ..verification.rounds import (ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
@@ -66,7 +66,7 @@ def pin_change_base(repo: Mapping[str, Any], change: Optional[int], head_sha: An
         live = inspect_forge_change_base(repo, change)
     except FORGE_ERRORS as exc:
         raise ValueError(f"Verify created no Cards: the live base commit of change {change} could not be read from its "
-                         f"forge ({scrub_public(str(exc))}). Restore forge access, then verify again.") from exc
+                         f"forge ({for_record(str(exc))}). Restore forge access, then verify again.") from exc
     if live.head_sha != head or base_branch not in (None, live.base_branch):
         raise ValueError(f"Verify created no Cards: change {change} is now at {live.head_sha} on {live.base_branch!r}, "
                          f"not {head} on {base_branch or live.base_branch!r}. Verify its current state.")
@@ -200,13 +200,28 @@ def active_round(ctx: Mapping[str, Any], conn: Any, policy: ReviewPolicy,
                                {str(r["card_id"]): rerun_round_id(r) for r in reruns}, cards)
     if waiting is not None:
         raise CardStateUnknown(f"no Verify Card was created: {waiting}", workstream)
-    decision = decide_round(target, policy, None if plan is None else plan["policy_revision"], rounds, cards)
+    originals = {row.decision_id: row.evidence for row in rounds}
+    revision = None if plan is None else plan["policy_revision"]
+    if plan and (key := review_key(target, policy)):
+        # Compare each recorded key in its own encoding, then let the ordinary reuse rule
+        # see all equivalent rounds together (including multiple active rounds).
+        reviewers = {e["reviewer"]["id"]: e["reviewer"] for e in plan["entries"]}
+        for i, row in enumerate(rounds):
+            roster = parse_roster(row.evidence.get("specialists"))
+            if not roster or not roster["reviewers"] or roster["policy_revision"] != required_policy_revision(list(reviewers.values()), roster=roster):
+                continue
+            marks = {r["id"]: r["brief_sha256"] for r in roster["reviewers"]}
+            members = tuple(replace(s, brief_sha256=brief_sha256(reviewers[s.id]["brief"], recorded=marks.get(s.id))) for s in policy.specialists)
+            if row.evidence.get("review_key") == review_key(target, replace(policy, specialists=members)):
+                matched = dict(row.evidence["specialists"], policy_revision=revision)
+                rounds[i] = replace(row, evidence=dict(row.evidence, review_key=key, specialists=matched))
+    decision = decide_round(target, policy, revision, rounds, cards)
     if decision.refusal is not None:
         raise CardStateUnknown(f"no Verify Card was created: {decision.refusal}", workstream)
     if decision.reuse is None:
         return None
     _require_fresh(ctx["review_target"], decision.reuse, workstream)
-    return decision.reuse.evidence
+    return originals[decision.reuse.decision_id]
 
 
 def _require_fresh(target: ReviewTarget, found: RoundRecord, workstream: str) -> None:

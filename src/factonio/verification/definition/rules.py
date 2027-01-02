@@ -48,15 +48,23 @@ def _check_references(definition: Definition) -> None:
 def check_lineage(definition: Definition, earlier: Iterable[Definition]) -> None:
     """`DefinitionRefused` when ``definition`` gives an outcome of an ``earlier`` version (oldest first) another ID, or
     uses an ID again that the newest of them no longer has."""
+    def pairs(version: Definition) -> list[tuple[str, str]]:
+        return [(c.id, c.outcome) for c in version.criteria]
+
+    check_outcome_ids(pairs(definition), map(pairs, earlier))
+
+
+def check_outcome_ids(proposed: Sequence[tuple[str, str]], earlier: Iterable[Sequence[tuple[str, str]]]) -> None:
+    """The same ID constraint for checked outcomes and for their original keyed marks."""
     ids: dict[str, str] = {}
     known: set[str] = set()
     current: set[str] = set()
     for version in earlier:
-        ids.update({criterion.outcome: criterion.id for criterion in version.criteria})
-        current = {criterion.id for criterion in version.criteria}
+        ids.update({outcome: key for key, outcome in version})
+        current = {key for key, _ in version}
         known |= current
-    for i, criterion in enumerate(definition.criteria):
-        if ids.get(criterion.outcome, criterion.id) != criterion.id:
+    for i, (key, outcome) in enumerate(proposed):
+        if ids.get(outcome, key) != key:
             raise DefinitionRefused(f"definition_lineage: criteria[{i}] gives an earlier outcome another ID.")
-        if criterion.id in known - current:
+        if key in known - current:
             raise DefinitionRefused(f"definition_lineage: criteria[{i}].id was retired by an earlier version.")

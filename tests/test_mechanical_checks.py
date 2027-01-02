@@ -242,7 +242,7 @@ class TestRunBlackboxMechanicalChecks(unittest.TestCase):
             self.assertEqual((res["ok"], res["hooks_ok"], res["mechanical_checks_result"]["hooks_ok"]), (False, False, False))
             self.assertEqual(res["hook_results"], [{
                 "name": "arch", "ok": False, "exit_code": 3, "timed_out": False,
-                "output_excerpt": "[worktree]/src/x.py: missing [scenario-dir]/x.md"}])
+                "output_excerpt": "[withheld: barrier]"}])
             self.assertIn("Required hook 'arch' failed", res["errors"])
             self.assertNotIn(str(home), json.dumps(res))
 
@@ -330,10 +330,10 @@ class TestFailingHookDiagnostics(unittest.TestCase):
     def test_bottom_up_excerpt_is_capped_and_redacted(self):
         noise = "ok pkg 0.1s\n" * 5
         out = self._diag({"stdout": noise + "--- FAIL: /tmp/wt-x/a_test.go reads holdout/s.md\n" + noise})
-        self.assertEqual(out["output_excerpt"], "[redacted]")
+        self.assertEqual(out["output_excerpt"], "[withheld: barrier]")
         out = self._diag({"stderr": noise + "/tmp/wt-x/a.go: FAILED " + "x" * 400 + "\ntrailer"},
                          worktree_paths=("/tmp/wt-x",))
-        self.assertTrue(out["output_excerpt"].startswith("[worktree]/a.go: FAILED x"))
+        self.assertTrue(out["output_excerpt"].startswith("/tmp/wt-x/a.go: FAILED x"))
         self.assertEqual(len(out["output_excerpt"]), 200)
 
     def test_exit_code_and_timed_out_are_strictly_typed(self):
@@ -347,9 +347,9 @@ class TestFailingHookDiagnostics(unittest.TestCase):
     def test_excerpt_is_path_and_hidden_redacted_then_capped(self):
         line = "/tmp/wt-x/src/a.go:3: undefined in /secret/scen/s.md " + "x" * 400
         out = self._diag({"exit_code": 2, "stderr": line}, worktree_paths=("/tmp/wt-x",), hidden=("/secret/scen",))
-        self.assertTrue(out["output_excerpt"].startswith("[worktree]/src/a.go:3: undefined in [scenario-dir]/s.md x"))
-        self.assertEqual(len(out["output_excerpt"]), 200)
-        self.assertEqual(self._diag({"stderr": "see holdout/scenario-3.md"})["output_excerpt"], "[redacted]")
+        self.assertEqual(out["output_excerpt"], "[withheld: barrier]")
+        self.assertEqual(self._diag({"stderr": line}, worktree_paths=("/tmp/wt-x",))["output_excerpt"], line[:200])
+        self.assertEqual(self._diag({"stderr": "see holdout/scenario-3.md"})["output_excerpt"], "[withheld: barrier]")
         self.assertEqual(self._diag({"stdout": "bash: golangci-lint: command not found"})["output_excerpt"],
                          "bash: golangci-lint: command not found")
 
@@ -360,11 +360,11 @@ class TestFailingHookDiagnostics(unittest.TestCase):
         out = self._diag({"exit_code": 0, "report": {"ok": False, "error_code": None, "violations": violations}},
                          worktree_paths=("/tmp/wt-x",))
         self.assertEqual((out["report_error_code"], out["report_violations"]),
-                         (None, [f"[worktree]/m{i} exceeds 0" for i in range(5)]))
+                         (None, [f"/tmp/wt-x/m{i} exceeds 0" for i in range(5)]))
         out = self._diag({"exit_code": None, "report": {"ok": False, "error_code": "stale", "violations": "bogus"}})
         self.assertEqual((out["report_error_code"], out["report_violations"]), ("stale", []))
         out = self._diag({"report": {"error_code": "invalid", "violations": ["holdout/x.md leaked", "y" * 300]}})
-        self.assertEqual(out["report_violations"], ["[redacted]", "y" * 200])
+        self.assertEqual(out["report_violations"], ["[withheld: barrier]", "y" * 200])
 
     def test_passing_entries_are_unchanged_and_failing_ones_gain_diagnostics(self):
         from factonio.harness.mechanical_checks import hook_evidence
@@ -378,7 +378,7 @@ class TestFailingHookDiagnostics(unittest.TestCase):
         _, plain = hook_evidence(chk, worktree_paths=("/tmp/wt-x",))
         self.assertEqual(json.dumps(plain[0]), json.dumps({"name": "a", "ok": True}))
         self.assertEqual(plain[1], {"name": "b", "ok": False, "exit_code": 1, "timed_out": False,
-                                    "output_excerpt": "[worktree]/f: bad", "report_error_code": None,
+                                    "output_excerpt": "/tmp/wt-x/f: bad", "report_error_code": None,
                                     "report_violations": []})
         _, timed = hook_evidence(chk, timings=True)
         self.assertEqual(json.dumps(timed[0]),
@@ -639,7 +639,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             missing = home / "no-such-dir"
-            for bad in ("../api", "a/b", "", "  ", "a\x00b", "holdout", "a_b", 5, True, ["api"]):
+            for bad in ("../api", "a/b", "", "  ", "a\x00b", "holdout/case", "a_b", 5, True, ["api"]):
                 with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^unit "):
                     resolve_holdout_scope(missing, unit=bad)
                 with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^unit "):
@@ -1675,9 +1675,9 @@ class TestMvExcerpt(unittest.TestCase):
 
         diag = failing_hook_diagnostics({"exit_code": 1, "stdout": f"/tmp/wt-q/{MYPY_LINE}\n{MYPY_FOOTER}"},
                                         worktree_paths=("/tmp/wt-q",))
-        self.assertEqual(diag["output_excerpt"], f"[worktree]/{MYPY_LINE}")
+        self.assertEqual(diag["output_excerpt"], f"/tmp/wt-q/{MYPY_LINE}")
         late = "src/a.py:1: error: " + "x" * 250 + " see holdout/s1.md"
-        self.assertEqual(failing_hook_diagnostics({"stdout": late})["output_excerpt"], "[redacted]")
+        self.assertEqual(failing_hook_diagnostics({"stdout": late})["output_excerpt"], "[withheld: barrier]")
         long = failing_hook_diagnostics({"stdout": "src/a.py:1: error: " + "y" * 400})["output_excerpt"]
         self.assertEqual((len(long), "\n" in long), (200, False))
 

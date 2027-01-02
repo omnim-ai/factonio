@@ -122,7 +122,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
     else:
         design_dir = design_dir_path(workstream)
     model_info = phase_model_kwargs("design", slug)
-    short_title = (title or f"UI/UX design for {workstream}").strip()[:108]
+    short_title = (title or f"UI/UX design for {workstream}").strip()
     brief_block = f"\n## Design Brief\n{brief.strip()}\n" if (brief and brief.strip()) else ""
 
     # Hermes's goal judge reads the Card. Without the rest of this line it waits for the owner before the worker may hand over.
@@ -156,7 +156,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
         f"Do not edit repository production code or open a PR from this card.\n"
     )
 
-    card_title = f"[design] {short_title}"[:120]
+    card_title = f"[design] {short_title}"
     effective_session_id = resolve_calling_session_id(session_id)
     with open_board(board) as conn:
         task_id = create_admitted_task(

@@ -11,8 +11,8 @@ import subprocess
 from typing import Any, Mapping, Optional
 
 from ..foundation.validators import MISSING, PRESENT, UNKNOWN, lookup_state as lookup_state
-from ..foundation.vocabulary import contains_holdout_reference
-from ..trail import PENDING_TTL_S, TERMINAL_TTL_S
+from ..foundation.private_text import for_record
+from ..foundation.vocabulary import PENDING_TTL_S, TERMINAL_TTL_S
 
 LOCAL_ONLY = "local_only"  # never observed: the Repository has no remote to publish to
 # The Merge Gate refresh cadence: an observation is re-checked once older than the first, and never served past the second.
@@ -43,7 +43,7 @@ def is_due(observation: Optional[Mapping[str, Any]], now_ms: int) -> bool:
 
 def _name(value: str, instead: str) -> str:
     """``value``, or ``instead`` when the public scrubber would redact it and the whole sentence around it."""
-    return instead if contains_holdout_reference(value) else value
+    return instead if for_record(value) != value else value
 
 
 def missing_error(base: str, repo: str) -> str:

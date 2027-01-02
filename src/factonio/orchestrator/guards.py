@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
-from ..config.config import PLUGIN_ID, get_root_hermes_home_path, holdout_dir_path, list_repos
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
 from ..metrics import card_scope
 from .. import ledger
 from ..ledger.changes import CHANGE_EVENTS, deliveries
@@ -16,7 +15,6 @@ from ..foundation.store_kanban import current_board, open_board, query_workstrea
 from ..ledger import checks
 from ..trail import contains_holdout_reference, merged_prs_from_trail
 from ..foundation.validators import safe_workstream_dirname
-from ..harness import resolve_holdout_scope, walk_scenarios
 from ..metrics.workstream_closure import workstream_closure
 from ..verification.findings_ledger import (
     GROUP_OPEN_CODE, build_findings_ledger, has_build_card, ledger_groups, open_non_code_only,
@@ -154,17 +152,9 @@ def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict
 
 
 def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
-    """Basenames of the Workstream's hidden scenario files, from a read-only listing (`walk_scenarios`; no scenario
-    is read or executed): ``[]`` without the directory, ``None`` when it cannot be listed completely."""
-    root = _run_dir(workstream) / "holdout"
-    if not os.path.lexists(root):
-        return []
-    try:
-        top = resolve_holdout_scope(root)["scoped_dir"]
-        files, errors = walk_scenarios(top) if top is not None else ([], ["unlisted"])
-    except (OSError, ValueError):
-        return None
-    return None if errors else sorted({f.rsplit("/", 1)[-1] for f in files})
+    """The same fresh, read-only listing as the owner's page."""
+    from ..trail.readers import scenario_names
+    return scenario_names(workstream)
 
 
 def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit: Optional[str]) -> dict[str, Any]:
@@ -274,15 +264,16 @@ class RetryContext(NamedTuple):
     records: Any
 
 
-def decision_section(decision: Mapping[str, Any], mode: Optional[str]) -> str:
+def decision_section(decision: Mapping[str, Any], mode: Optional[str], workstream: str) -> str:
     """The generated section a Build under ``decision`` carries: a ``complete_fix`` ``## Fix Inventory`` or a
     ``directed_build`` ``## Owner Direction``, else ``""``."""
     if decision_effect(mode, decision["choice"]) not in ("one_build", "directed_build"):
         return ""  # An amendment's direction belongs to Define. Builds follow the amended plan.
     meta = decided_assessment(decision)
-    direction = render_owner_direction(decision, meta.get("recommendation"))
+    names = restricted_scenario_names(workstream)
+    direction = render_owner_direction(names, decision, meta.get("recommendation"))
     if decision_effect(mode, decision["choice"]) == "one_build":
-        direction += render_fix_inventory(meta.get("inventory") or [], decision)
+        direction += render_fix_inventory(meta.get("inventory") or [], names)
     return direction
 
 
@@ -318,12 +309,20 @@ def keep_wait(stream: str, board: Optional[str], card: Mapping[str, Any], repeat
 PRIVATE_PROMISE = "The changed promise cannot be shown in full. Remove private details before requesting approval."
 
 
-def public_promise(spec: Definition) -> str | None:
-    """Return only a promise that can be shown verbatim. Approval must never cover hidden text."""
-    from ..ledger.events import stored_text
+def public_promise(before: Definition, after: Definition, digest: str) -> tuple[str, str] | None:
+    """The owner reads the whole new promise. Only an unchanged outcome may be hidden in it, proved against the original mark."""
+    from ..foundation.private_text import for_record
 
-    shown = promise_text(spec)
-    return shown if stored_text(shown, "system") == shown else None
+    hidden = {c.id: c.outcome for c in after.criteria if for_record(c.outcome) != c.outcome}
+    if not hidden.keys() <= {c.id for c in before.criteria}:
+        return None
+    # Substituting a different private value (even one with the same visible copy) must fail.
+    if hidden and promise_digest(before, hidden) != digest:
+        return None
+    original, proposed = for_record(promise_text(before)), promise_text(after, {c.id: for_record(c.outcome) for c in after.criteria})
+    if for_record(proposed) != proposed or original == proposed:
+        return None
+    return original, proposed
 
 
 def promise_change_allowed(card_id: str, workstream: str, unit: Optional[str],
@@ -333,18 +332,3 @@ def promise_change_allowed(card_id: str, workstream: str, unit: Optional[str],
     proposed = promise_digest(spec)
     return promise_approved(ledger.read(workstream), card_id=card_id, workstream=workstream, unit=unit,
                             digest=stamps.digest, proposed=proposed)
-
-
-def unit_scenario_dir(workstream: str, unit: Optional[str]) -> Path:
-    """The Unit's hidden scenario directory: ``holdout/<unit>`` when the directory is Unit-partitioned, else the flat
-    one (`resolve_holdout_scope`); ``ValueError`` when it cannot be resolved."""
-    root = holdout_dir_path(workstream)
-    try:
-        scope = resolve_holdout_scope(root, unit=unit)
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"the hidden scenario directory cannot be resolved: {exc}") from None
-    if scope["scoped_dir"] is not None:
-        return Path(scope["scoped_dir"])
-    if scope["mode"] == "missing" and unit is not None:
-        return Path(scope["root"]) / unit
-    raise ValueError(f"the Unit's hidden scenario directory cannot be resolved: {'; '.join(scope['errors'])}")

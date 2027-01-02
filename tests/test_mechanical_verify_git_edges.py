@@ -387,11 +387,11 @@ class TestBarrierScrubbing(_CloneCase):
         out = mv._scrub_worktree_paths(result, ("/tmp/factonio-mechanical-verify-wt-x/wt", "factonio-mechanical-verify-wt-x"),
                                         ("/secret/dir",))
         text = json.dumps(out["git_advisories"])
-        self.assertNotIn("factonio-mechanical-verify-wt-x", text)
         self.assertNotIn("/secret/dir", text)
-        self.assertEqual(out["git_advisories"]["submodule_paths"], ["[worktree]/v"])
-        self.assertEqual(out["git_advisories"]["uninitialized_submodules"], ["[scenario-dir]/u"])
-        self.assertIn("[worktree]/a.bin", out["git_advisories"]["hints"][1])
+        prefix = "/tmp/factonio-mechanical-verify-wt-x/wt"
+        self.assertEqual(out["git_advisories"]["submodule_paths"], [prefix + "/v"])
+        self.assertEqual(out["git_advisories"]["uninitialized_submodules"], ["[withheld: barrier]"])
+        self.assertIn(prefix + "/a.bin", out["git_advisories"]["hints"][1])
 
 
 

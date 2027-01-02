@@ -19,13 +19,15 @@ from typing import Any, Optional
 from unittest import mock
 
 from hermes_sdk import Services, ToolError
-from hermes_sdk.testing import FakeServices, TestHost
+from hermes_sdk.testing import TestHost
 from hermes_sdk.tools import ArgumentError
 
 from factonio import ledger
 from factonio.entrypoints.agent_tools_sdk import reads as plugin
 from factonio.foundation.vocabulary import StateUnknown
 from tests import test_sdk_native_reads as pins
+from tests.host_witness import sql_read
+from tests.sdk_services import trial_services
 
 setUpModule, tearDownModule = pins.start_legacy_gate_stub, pins.stop_legacy_gate_stub
 
@@ -37,9 +39,6 @@ VALID: dict[str, dict[str, Any]] = {STATUS: {}, PANEL: {"panel_id": "vp_1", "rec
 FILE_CHANGES = ("os.", "shutil.", "tempfile.", "subprocess.", "socket.connect", "socket.sendto", "_thread.start", "pty.spawn")
 FILE_READS = ("os.listdir", "os.scandir", "os.walk", "os.fwalk", "os.listxattr", "os.getxattr", "os.add_dll_directory")
 WRITING = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-SQL_READS = (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE,
-             sqlite3.SQLITE_TRANSACTION)  # `_transaction` tells a write transaction from a read one
-PRAGMA_READS = ("table_info", "busy_timeout")
 UNWATCHED, CONNECT = "a database opened past sqlite3.connect", sqlite3.connect
 _recording: Optional[list[str]] = None
 
@@ -72,9 +71,20 @@ def _connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
 
 
 def _statement(seen: list[str], action: int, first: Any, second: Any) -> int:
-    if action not in SQL_READS and not (action == sqlite3.SQLITE_PRAGMA and first in PRAGMA_READS):
+    if not sql_read(action, first, second):
         seen.append(f"sql {action} {first} {second}")
     return sqlite3.SQLITE_OK
+
+
+class TestReadAudit(unittest.TestCase):
+    def test_panel_read_audit_still_detects_pragma_writes(self) -> None:
+        with attempts() as seen, contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA user_version").fetchone()
+            self.assertEqual(seen, [])
+            db.execute("PRAGMA query_only=OFF")
+            db.execute("PRAGMA user_version=1")
+        self.assertEqual(seen, [f"sql {sqlite3.SQLITE_PRAGMA} query_only OFF", f"sql {sqlite3.SQLITE_PRAGMA} user_version 1"])
 
 
 def _transaction(seen: list[str], statement: str) -> None:
@@ -118,7 +128,7 @@ class _Reads(pins._Case):
             self.assertEqual((self.stored(), approvals()), before)
 
     def sdk(self, args: Any, tool: str = "", **services: Any) -> Any:
-        with TestHost(plugin, services=FakeServices(session_id="sess_a", **services)) as host, self.silent():
+        with TestHost(plugin, services=trial_services(session_id="sess_a", **services)) as host, self.silent():
             return host.call_tool(tool or self.TOOL, args)
 
     def compared(self, args: dict[str, Any], expected: Any) -> dict[str, Any]:
@@ -180,9 +190,14 @@ class TestPanelRead(_Reads):
                 self.assertEqual(self.compared({**args, "record": False}, {"ok": False, **expected}), {})
         self.compared_failures(record=False)
 
-    def test_panel_read_of_a_split_is_silent_where_native_records(self) -> None:
+    def test_panel_read_is_silent_where_native_only_queues_a_summary(self) -> None:
+        before = ledger.read("ws-p")
+        self.assertEqual(self.compared({"panel_id": "<split>", "record": False}, pins.SPLIT), {})
         with attempts() as seen:
-            _, added = self.call(self.bound({"panel_id": "<split>"}))
+            reply, added = self.call(self.bound({"panel_id": "<split>"}))
+        self.same(reply, pins.SPLIT)
+        self.assertNotIn("recorded", reply)
+        self.assertEqual(ledger.read("ws-p"), before)
         self.assertEqual(set(added), {pins.SUMMARIES, pins.SUMMARIES_LOCK, pins.JOBS})
         self.assertIn("BEGIN IMMEDIATE", seen)
         self.assertIn(f"sql {sqlite3.SQLITE_INSERT} summaries None", seen)
@@ -265,6 +280,18 @@ class TestRefusal(_Reads):
         pins.TestPanel.build(self)  # type: ignore[arg-type]
         pins.TestArena.build(self)  # type: ignore[arg-type]
 
+    def test_reads_use_only_the_callers_filter(self) -> None:
+        from hermes_sdk.testing import FakeRedaction
+        from factonio.foundation.host_bindings import get_plugin_host
+
+        previous = get_plugin_host()
+        for tool, args in VALID.items():
+            with self.subTest(tool=tool), mock.patch(DOMAIN[tool], return_value={"ok": True, "message": "one two"}):
+                for secret, expected in (("one", "[REDACTED] two"), ("two", "one [REDACTED]")):
+                    reply = self.sdk(args, tool, redaction=FakeRedaction(secrets=[secret]))
+                    self.assertEqual(reply["message"], expected)
+                    self.assertIs(get_plugin_host(), previous)
+
     def test_read_refusal_happens_before_any_evaluation(self) -> None:
         for tool, refused in ((PANEL, _refused_panel()), (ARENA, _refused_arena())):
             with mock.patch(DOMAIN[tool], return_value={"ok": True}) as domain:
@@ -278,9 +305,15 @@ class TestRefusal(_Reads):
     def test_read_refusal_does_not_hide_an_effect(self) -> None:
         """Faults injected here, none seen in the adapter: each is caught although the expected error is raised too."""
         held = self.enterContext((self.home / "held").open("a", encoding="utf-8"))
+        from factonio.orchestrator.common import pinned
+
+        question = pinned({"kind": "question", "repo": "acme-svc", "session": "sess_a", "question": "Continue?",
+                           "why": "Review finished.", "blocks": "Delivery", "recommended": "wait",
+                           "options": [{"id": "wait", "label": "Wait", "consequence": "Delivery stays on hold."},
+                                       {"id": "go", "label": "Continue", "consequence": "Delivery resumes."}]})
         effects: dict[str, Callable[[], object]] = {
             "file": (self.home / "scratch").touch, "listener": lambda: self.events.append("told"), "job": self.drainer,
-            "approval": lambda: ledger.append("probe", lambda _: [ledger.New("decision.asked", "system", {"kind": "land"})]),
+            "approval": lambda: ledger.append("probe", lambda _: [ledger.New("decision.asked", "orchestrator", question)]),
             "stored": lambda: print("unaudited", file=held, flush=True)}  # opened before, so only the store shows it
         call_tool, raised = TestHost.call_tool, []
 
@@ -311,9 +344,16 @@ class TestRefusal(_Reads):
             with self.subTest(args=args), self.assertRaises(ArgumentError):
                 self.sdk(args)
         self.assertIsNone(self.sdk({"arena_id": self.names["open"]})["judge"])
-        tools = pins._tools()  # the controls: native accepts the same calls and has those effects
-        self.assertIs(json.loads(tools[PANEL]["handler"](split))["recorded"], True)
-        self.assertIs(json.loads(tools[ARENA]["handler"](judge, session_id="sess_a"))["spawned_judge"], True)
+        # Only the system records the round. Native can queue a summary, but neither read adds a verdict.
+        before = ledger.read("ws-p")
+        self.tool = pins._tools()[PANEL]
+        reply, added = self.call(split)
+        self.same(reply, pins.SPLIT)
+        self.assertNotIn("recorded", reply)
+        self.assertEqual(ledger.read("ws-p"), before)
+        self.assertEqual(set(added), {pins.SUMMARIES, pins.SUMMARIES_LOCK, pins.JOBS})
+        self.assertEqual((len(added[pins.SUMMARIES]), added[pins.JOBS]), (1, 1))
+        self.assertIs(json.loads(pins._tools()[ARENA]["handler"](judge, session_id="sess_a"))["spawned_judge"], True)
         self.assertIsNotNone(self.sdk({"arena_id": self.names["open"]})["judge"])
 
 
@@ -355,18 +395,18 @@ class TestWorker(_Reads):
 
     def test_read_worker_signals_each_hide_and_deny_every_tool(self) -> None:
         for services in ({"profile": "factonio"}, {"process_role": "worker"}):
-            with self.subTest(services=services), TestHost(plugin, services=FakeServices(**services)) as host:
+            with self.subTest(services=services), TestHost(plugin, services=trial_services(**services)) as host:
                 self._denied(host)
         for name, signal in self._signals():
-            with self.subTest(signal=name), signal, TestHost(plugin, services=FakeServices()) as host:
+            with self.subTest(signal=name), signal, TestHost(plugin, services=trial_services()) as host:
                 self._denied(host)
         for role in ("cli", "gateway", "tui", "serve"):
-            with self.subTest(role=role), TestHost(plugin, services=FakeServices(process_role=role)) as host:
+            with self.subTest(role=role), TestHost(plugin, services=trial_services(process_role=role)) as host:
                 self._answered(host)
 
     def test_read_worker_denial_starts_when_a_signal_appears_late(self) -> None:
         for name, signal in self._signals():
-            with self.subTest(signal=name), TestHost(plugin, services=FakeServices()) as host:
+            with self.subTest(signal=name), TestHost(plugin, services=trial_services()) as host:
                 self._answered(host)
                 with signal:
                     self._denied(host)

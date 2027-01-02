@@ -450,8 +450,8 @@ class TestExportProjection(unittest.TestCase):
             self.assertEqual("factonio.rigor" in _attrs(card), kept, rigor)
 
     def test_privacy_omits_barrier_text_and_never_uses_gen_ai_system(self):
-        for model, unit in (("see holdout/x", "holdout-peek"), ("m" * 257, " \x07bell "), ("/home/user", "/private/key")):
-            start = _event(1, "attempt.started", model=model, unit=unit, provider="hold_out")
+        for model, unit in (("see holdout/x", "holdout/peek"), ("m" * 257, " \x07bell "), ("/home/user", "/private/key")):
+            start = _event(1, "attempt.started", model=model, unit=unit, provider="hold_out/provider")
             spans = _spans(start, _event(2, "attempt.reported", start, why="holdout", card_id="/private/card"))
             self.assertEqual(spans[0].name, "build")
             for value in ("hold", "gen_ai.", "factonio.unit", "/private/", "/home/"):
@@ -505,7 +505,7 @@ class TestExportProjection(unittest.TestCase):
 
     def test_root_repository_facts_pass_the_information_barrier(self):
         cases = [("holdout/r", "https://h/holdout/r.git", (None, "r", None)),
-                 ("o/holdout", "https://h/o/holdout", (None, None, None)),
+                 ("o/holdout", "https://h/o/holdout", ("o/holdout", "holdout", "https://h/o/holdout")),
                  ("o/r", "https://h/o/r.git", ("o/r", "r", "https://h/o/r"))]
         for repo, url, expected in cases:
             with self.subTest(repo=repo):
@@ -538,12 +538,13 @@ class TestExportProjection(unittest.TestCase):
 
     def test_hidden_hooks_keep_distinct_ids_not_names(self):
         run = _event(1, "observation.recorded", kind="checks", result="pass", receipt=dict(duration_s=2,
-                     hook_results=[dict(name=n, ok=True, duration_s=1) for n in ("holdout", "[redacted]", "/home/x")]))
+                     hook_results=[dict(name=n, ok=True, duration_s=1) for n in ("holdout", "holdout/case", "[redacted]", "/home/x")]))
         spans = _spans(run)
-        self.assertEqual([s.name for s in spans], ["mechanical_verify", "hook", "hook", "hook"])
-        self.assertEqual(len({s.span_id for s in spans}), 4)
+        self.assertEqual([s.name for s in spans], ["mechanical_verify", "holdout", "hook", "hook", "hook"])
+        self.assertEqual(len({s.span_id for s in spans}), 5)
         self.assertEqual(_parse(_line(spans))["orphan_spans"], 0)
-        self.assertNotIn("holdout", _line(spans))
+        for private in ("holdout/case", "/home/x", "[redacted]"):
+            self.assertNotIn(private, _line(spans))
 
 
 class TestEncoding(unittest.TestCase):

@@ -78,7 +78,11 @@ class Repo:
     full: str  # canonical GitHub owner/name
     slug: str
     reviewers: tuple[SpecialistReviewer, ...]  # the validated policy, in declaration order
-    revision: Optional[str]  # its required-reviewer revision
+
+    @property
+    def revision(self) -> Optional[str]:
+        # Keyed revisions may create a key. Parsing must not touch the planned home before admission.
+        return required_policy_revision(list(self.reviewers))
 
     def round_order(self) -> list[str]:
         """Reviewer ids in the order a Verify round spawns them: required first (`specialists.policy_reviewers`)."""
@@ -306,7 +310,7 @@ def _repo(item: Any, where: str, identity: Callable[[str], tuple[str, str]]) -> 
         reviewers = validate_policy(list(raw))
     except ValueError as exc:  # the product validator names indexes and rules, never the values
         raise SeedError(f"{where}.specialist_reviewers is not a valid policy: {exc}") from None
-    return Repo(full, slug, tuple(reviewers), required_policy_revision(reviewers))
+    return Repo(full, slug, tuple(reviewers))
 
 
 # --- Cards -------------------------------------------------------------------------------------------------------

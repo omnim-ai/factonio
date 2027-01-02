@@ -14,20 +14,19 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from ..foundation.git_cli import clean_git_env
 from ..foundation.ports import EnvRunnerError, EnvSession
 from ..foundation.validators import validate_full_sha
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
+from ..foundation.private_text import for_reader
 from .journey_acceptance import ACCEPTED_KEY, accept_journey_loosening, accepted_digests
 from .journey_receipt import journey_receipt_fields
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
 from .failure_log import collect_hook_runs, failed_hook_runs, failure_log_fields, with_full_streams
 from .read_only_probes import read_only_commands
 from .mechanical_checks import (
-    classify_scenarios,
+    reader_inventory,
     failing_hook_error,
-    first_output_line, harness_flags, hook_evidence,
+    reader_output_line, harness_flags, hook_evidence,
     optional_hook_evidence, optional_not_run,
     public_gate as _gate,
     remove_temp_dir,
-    resolve_holdout_scope,
     supported_kwargs,
 )
 from .public_evidence import (
@@ -53,19 +52,17 @@ from .runtime import (
     snapshot_cache_env,
     strict_git_probe,
 )
+from .diagnostics import format_setup_failure_error, sanitize_mutation_paths
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
     DEFAULT_SETUP_TIMEOUT,
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
     VERIFY_MD_NAME,
-    format_setup_failure_error,
     normalize_setup_receipt,
     normalize_setup_steps,
     optional_unit_slug,
     safe_ref,
-    sanitize_mutation_paths,
-    scrub_worktree_paths,
     str_feature_map,
     validate_manifest,
     validate_setup_timeout,
@@ -123,23 +120,22 @@ def _commit_available(root: Path, sha: str) -> bool:
 
 
 def scenario_inventory(holdout_dir: Any, *, unit: Optional[str] = None
-               ) -> tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]:
+               ) -> tuple[Optional[list[dict[str, Any]]], Optional[tuple[str, ...]]]:
     """``(scenarios, hidden)`` from a read-only listing (nothing is executed): an absent directory has no
     scenarios (``[]``); an invalid directory, an unresolvable ``unit`` scope (`resolve_holdout_scope`) or a walk error
     is unclassified (``None``, so Behavior Check is required) and never fails Mechanical Verification itself."""
-    if holdout_dir is None or not os.path.lexists(os.path.expanduser(str(holdout_dir))):
+    if holdout_dir is None:
         return [], ()
-    hidden = tuple(dict.fromkeys([str(holdout_dir), str(Path(holdout_dir).expanduser())]))
     try:
-        scope = resolve_holdout_scope(holdout_dir, unit=unit)
+        Path(holdout_dir).expanduser().lstat()
+    except FileNotFoundError:
+        return [], ()
+    except OSError:
+        return None, None
+    try:
+        return reader_inventory(holdout_dir, unit)
     except ValueError:
-        return None, hidden
-    top: Optional[Path] = scope["scoped_dir"]
-    hidden = tuple(dict.fromkeys([*hidden, str(scope["root"]), *([str(top)] if top else [])]))
-    if top is None:
-        return None, hidden
-    scenarios, errors = classify_scenarios(top)
-    return (None if errors else scenarios), hidden
+        return None, None
 
 
 def _unpinned_result(root: Path, scenarios: Optional[list[dict[str, Any]]], why: str) -> dict[str, Any]:
@@ -506,7 +502,7 @@ def _raw_failure_text(chk: dict[str, Any]) -> list[str]:
             if isinstance(r, dict) and r.get("ok") is not True for stream in ("stdout", "stderr")]
 
 
-def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, PathSpellings],
+def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, Optional[PathSpellings]],
                     progress: _Progress = (None, None, None),
                     runner_session: Optional[EnvSession] = None, cache_root: Optional[str] = None) -> dict[str, Any]:
     """`check_harness` (schema, Doctor, every hook, read-only probes, formal specs, gate loosening vs ``base_ref``) in ``work``,
@@ -543,14 +539,13 @@ def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, Path
     }
 
 
-def _watched(paths: Any, hidden: tuple[str, ...]) -> list[str]:
+def _watched(paths: Any, hidden: Optional[tuple[str, ...]]) -> list[str]:
     """Non-blocking ``watched_file_changes`` as raw Git paths (never folded, so two distinct paths never merge; the
     receipt escapes them losslessly), each redacted whole when it names a hidden scenario or a holdout."""
-    return [HOLDOUT_REDACTED if any(h and h in str(p) for h in hidden) or contains_holdout_reference(p) else str(p)
-            for p in paths or []]
+    return [for_reader(str(p), names=hidden) for p in paths or []]
 
 
-def _absent_harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
+def _absent_harness_result(work: Path, base_ref: str, hidden: Optional[tuple[str, ...]]) -> dict[str, Any]:
     """No `.factonio/` file at HEAD: gate loosening vs ``base_ref`` still runs, so a harness removed since the base
     fails closed while a never-harnessed repository stays clean."""
     loosening = facade().detect_harness_gate_loosening(work, base_ref)
@@ -582,7 +577,7 @@ def _z_paths(out: str, *, status: bool) -> list[str]:
 
 
 def setup_mutation_error(work: Path, sha: str, index_before: Optional[str],
-                         public: tuple[PathSpellings, PathSpellings]) -> Optional[str]:
+                         public: tuple[PathSpellings, Optional[PathSpellings]]) -> Optional[str]:
     """Why ``setup_command`` broke the checked-out commit, or ``None`` when it changed no tracked file, no index
     entry or flag, no ``HEAD`` and nothing under ``.factonio/`` (any git failure fails closed, and so does a checkout
     or ``.factonio/`` it made unreadable). ``public`` is ``(worktree_paths, hidden)`` for per-path sanitizing.
@@ -605,12 +600,12 @@ def setup_mutation_error(work: Path, sha: str, index_before: Optional[str],
         changed += _z_paths(out, status=args[0] == "status")
     if not changed:
         return None
-    paths = sanitize_mutation_paths(changed, worktree_paths=public[0], hidden=public[1])
+    paths = sanitize_mutation_paths(changed, hidden=public[1])
     return (f"setup_command modified tracked files or {HARNESS_DIR_NAME}/ (setup must only add untracked or ignored "
             f"files such as dependencies): {paths}")
 
 
-def guarded_setup(work: Path, sha: str, public: tuple[PathSpellings, PathSpellings],
+def guarded_setup(work: Path, sha: str, public: tuple[PathSpellings, Optional[PathSpellings]],
                   run: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], Optional[str]]:
     """``(setup result, None or how it broke the checkout)`` of ``run`` in the private clone ``work``: a passed setup
     must leave the commit (`setup_mutation_error`) and the whole `private_clone_snapshot` (every ref, ``shallow``,
@@ -637,7 +632,7 @@ def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str,
     return None if verdict["approved"] else str(verdict["error"])
 
 
-def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
+def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, Optional[PathSpellings]],
                runner_session: Optional[EnvSession] = None, cache_root: Optional[str] = None,
                approval_key: Optional[str] = None) -> tuple[dict[str, Any], Optional[str], list[str]]:
     """``(setup receipt, public error or None, private raw stdout / stderr)``: runs the setup steps once in ``work`` (in ``runner_session``) with
@@ -655,14 +650,14 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
     if not setup["ok"]:
         return setup, format_setup_failure_error(
             exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=plan["timeout"],
-            first_output_line=first_output_line(res), worktree_paths=public[0], hidden=public[1],
+            shown_line=reader_output_line(res, public[1]),
             label=res["label"]), raw
     if mutation is None:
         return setup, None, []
     return normalize_setup_receipt({**setup, "status": "fail"}), f"{mutation}; {_FAILED_CLOSED}", []
 
 
-def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...],
+def _ref_tamper_gate(work: Path, ref: str, hidden: Optional[tuple[str, ...]],
                      stage: str = f"after setup_command broke git metadata or made {HARNESS_DIR_NAME}/ unreadable",
                      accepted: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """Gate loosening of ``work`` against ``ref``; loosened (fail closed) when setup broke ``work``'s git metadata
@@ -677,7 +672,7 @@ def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...],
     return _gate(accept_journey_loosening(loosening, accepted, head_sha=head), _removed_harness_files(work, ref), hidden)
 
 
-def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...], **how: Any) -> dict[str, Any]:
+def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: Optional[tuple[str, ...]], **how: Any) -> dict[str, Any]:
     """Strictly read-only gate loosening of the setup-tampered ``work`` against each of ``refs`` (the base, and the
     target commit so setup-only removals of gates the target added are named too), merged without duplicates."""
     gates = [_ref_tamper_gate(work, ref, hidden, **how) for ref in dict.fromkeys(refs)]
@@ -687,7 +682,7 @@ def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...], **h
     return {**merged, "loosened_journeys": list(journeys.values())} if journeys else merged
 
 
-def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gate: dict[str, Any]) -> dict[str, Any]:
+def _setup_failed(result: dict[str, Any], why: str, hidden: Optional[tuple[str, ...]], gate: dict[str, Any]) -> dict[str, Any]:
     """Fail closed before Doctor, hooks and read-only probes, still reporting what setup loosened (read-only)."""
     result["mechanical_checks"] = {"status": "fail", "ran": True, "ok": False, **dict.fromkeys(_HARNESS_FLAG_KEYS, False)}
     result["formal_spec"] = {**result["formal_spec"], "status": "fail", "in_sync": False}
@@ -696,7 +691,7 @@ def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gat
     return result
 
 
-def _unapproved(result: dict[str, Any], why: str, hidden: tuple[str, ...]) -> dict[str, Any]:
+def _unapproved(result: dict[str, Any], why: str, hidden: Optional[tuple[str, ...]]) -> dict[str, Any]:
     """Fail closed before ``setup_command``, Doctor, hooks and read-only probes: the owner has not approved their digest."""
     result["mechanical_checks"] = {"status": "fail", "ran": True, "ok": False, **dict.fromkeys(_HARNESS_FLAG_KEYS, False)}
     result["formal_spec"] = {**result["formal_spec"], "status": "fail", "in_sync": False}
@@ -713,7 +708,7 @@ def _base_moved(work: Path, base_ref: str, base_sha: str, who: str) -> Optional[
 
 
 def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
-                     scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
+                     scenario_info: tuple[Optional[list[dict[str, Any]]], Optional[tuple[str, ...]]],
                      worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None,
                      approval_key: Optional[str] = None, accepted: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """`_run_checks` plus the ``git_advisories`` of the pristine checkout (inspected before any repository command
@@ -762,7 +757,7 @@ def _teardown_failed(result: dict[str, Any], why: str, gate: dict[str, Any]) -> 
         result["public_errors"] = list(dict.fromkeys([*result["public_errors"], *merged["findings"]]))
 
 
-def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
+def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], public: tuple[PathSpellings, Optional[PathSpellings]],
                    progress: _Progress, session: Optional[EnvSession] = None,
                    cache_root: Optional[str] = None) -> dict[str, bool]:
     """`_harness_result` merged into ``result``; its harness flags. ``public`` is ``(worktree_paths, hidden)``,
@@ -774,7 +769,7 @@ def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], public: tu
 
 
 def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
-                       result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
+                       result: dict[str, Any], public: tuple[PathSpellings, Optional[PathSpellings]],
                        progress: _Progress, session: EnvSession,
                        cache_root: Optional[str] = None) -> Optional[dict[str, bool]]:
     """Setup (when ``plan``) then `check_harness` in ``work``, both in ``session`` (whose startup `open_runner_session`
@@ -800,7 +795,7 @@ def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: O
 
 
 def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
-                      result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
+                      result: dict[str, Any], public: tuple[PathSpellings, Optional[PathSpellings]],
                       progress: _Progress, manifest: Any
                       ) -> Optional[dict[str, bool]]:
     """`_checks_in_session` in ONE runner session of ``manifest``'s runtime and ONE `cache_root_scope` root keyed by
@@ -841,7 +836,7 @@ def _base_hooks(work: Path, base_sha: str) -> list[dict[str, Any]]:
 
 
 def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
-                scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
+                scenario_info: tuple[Optional[list[dict[str, Any]]], Optional[tuple[str, ...]]],
                 worktree_paths: PathSpellings, progress: _Progress = (None, None, None)) -> dict[str, Any]:
     """``refs`` is ``(base_ref on the registered checkout, the same base pinned in the clone, base_sha)``. Nothing
     runs in ``work`` unless the owner approved its command digest under ``progress[1]`` (the approval key); an invalid
@@ -981,20 +976,20 @@ def _worktree_paths(run: RunDir, wt: Path) -> PathSpellings:
                                 *work_root_spellings()]))
 
 
-def _scrub_worktree_paths(result: dict[str, Any], paths: PathSpellings, hidden: tuple[str, ...]) -> dict[str, Any]:
+def _scrub_worktree_paths(result: dict[str, Any], paths: PathSpellings, hidden: Optional[tuple[str, ...]]) -> dict[str, Any]:
     """No temp clone path or hidden scenario reference in ``public_errors``, ``gate_loosening.findings`` /
     ``loosened_journeys``, ``formal_spec.errors`` or the ``git_advisories`` path lists and hints,
     and no path-like name of a hook declared here or at the base (`withheld_names`) in any but the latter."""
     names = withheld_names(declared_names(result.pop("_declared_hooks", None)))
 
     def clean(text: Any) -> str:
-        return public_error(scrub_worktree_paths(str(text), paths), hidden, names)
+        return public_error(str(text), hidden, names)
 
     for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"), (result["formal_spec"], "errors")):
         holder[key] = [clean(text) for text in holder.get(key) or []]
     gate, advisories = result["gate_loosening"], result["git_advisories"]
     for key in _ADVISORY_LISTS:
-        advisories[key] = [public_error(scrub_worktree_paths(str(text), paths), hidden) for text in advisories.get(key) or []]
+        advisories[key] = [public_error(str(text), hidden) for text in advisories.get(key) or []]
     if "loosened_journeys" in gate:
         gate["loosened_journeys"] = [{k: clean(v) for k, v in j.items()} for j in gate["loosened_journeys"]]
     return result

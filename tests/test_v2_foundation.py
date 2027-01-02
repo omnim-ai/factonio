@@ -962,11 +962,11 @@ class TestV2Routes(unittest.TestCase):
         with isolated_hermes_home() as home:
             _, client = _client()
             cursor = self._get(client, "/v2/events").json()["cursor"]
-            for i, ws in enumerate(("Hold-Out-x", "a/b", "../up", str(home), "", None)):
+            for i, ws in enumerate(("Hold-Out-x", "holdout/x", "a/b", "../up", str(home), "", None)):
                 _card(home, f"t_{i}", ws)
             res = self._get(client, "/v2/events", params={"since": cursor})
         self.assertEqual([(e["entity"], e["id"]) for e in res.json()["events"]],
-                         [("inbox", "*"), ("insights", "*"), ("status", "*")])
+                         [("workstream", "Hold-Out-x"), ("inbox", "*"), ("insights", "*"), ("status", "*")])
         self.assertNotIn(str(home), res.text)
         self.assertNotIn("/home/", res.text)
 

@@ -10,14 +10,11 @@ request text ever appears in one.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from typing import Any, Literal, Optional
 
 from ..foundation.vocabulary import WORKER_PROFILE
-from ..ledger.events import recorded
 from . import interventions as iv
 
 # Events that may follow the block without touching the wait. Every other kind, known or not, refuses.
@@ -83,11 +80,6 @@ class Grant:
     landing: str
     event_id: int
     recovered: bool = False
-
-
-def terms_digest(request: iv.Request) -> str:
-    """The binding of a saved answer to the exact terms of a validated request (`interventions.validate_request`)."""
-    return hashlib.sha256(json.dumps(recorded(dict(request)), sort_keys=True).encode("utf-8")).hexdigest()
 
 
 # --- the board -------------------------------------------------------------------------------------------------------
@@ -275,6 +267,6 @@ def trail_refusal(wait: WorkerWait, trail: Row) -> Optional[str]:
     if not rows or not all(_is_revision(wait, *links) for links in chain):
         return "request_unproven"
     request, _ = iv.validate_request(rows[-1]["evidence"])
-    if rows[-1]["id"] != wait.request_id or request is None or terms_digest(request) != wait.terms_digest:
+    if rows[-1]["id"] != wait.request_id or request is None or not wait.terms_digest or trail.get("terms") != wait.terms_digest:
         return "request_changed"
     return None

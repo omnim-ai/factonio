@@ -10,7 +10,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Mapping, Optional, Union
 
 from ..foundation.validators import no_duplicate_keys
-from ..foundation.vocabulary import WORKER_PROFILE, contains_holdout_reference
+from ..foundation.private_text import for_record
+from ..foundation.vocabulary import WORKER_PROFILE
 from ..verification.panel_parts.stamps import classify_phase, parse_json_list
 
 RETENTION_DAYS = 30
@@ -29,16 +30,13 @@ _IDENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _PROVIDER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
 _MODEL_RE = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_-]{0,79}/)?[A-Za-z0-9][A-Za-z0-9_+-]*(?:\.[0-9][A-Za-z0-9_+-]*)*")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
-_SECRET_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9])(?:sk|pk|rk)[-_]|gh[pousr]_|github_pat_|xox[abposr]-|glpat-|AKIA|AIza|eyJ|"
-    r"(?i:bearer|secret|token|passw|api[-_]?key)|[A-Za-z0-9]{32,}")
 
 
 def safe_ident(value: Any) -> Optional[str]:
     """``value`` when it is a bounded public identifier (letters, digits, ``_.-``; no path, URL or control text)."""
     if not isinstance(value, str) or not _IDENT_RE.fullmatch(value) or ".." in value:
         return None
-    return None if _SECRET_RE.search(value) or contains_holdout_reference(value) else value
+    return None if for_record(value) != value else value
 
 
 def opaque_id(value: Any) -> Optional[str]:
@@ -57,7 +55,7 @@ def safe_label(value: Any, *, provider: bool = False) -> Optional[str]:
         return None
     if max(map(len, value.split("/"))) > 80 or not any(c.isalpha() for c in value):
         return None
-    if _SECRET_RE.search(value) or contains_holdout_reference(value):
+    if for_record(value) != value:
         return None
     return value
 

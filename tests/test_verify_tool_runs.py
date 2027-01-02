@@ -191,7 +191,7 @@ class TestDelayedPass(_ToolCase):
                 self.assertEqual(self._parents(card), [build])
                 self.assertEqual(_subscriptions(card), [("telegram", "chat-7", "42")])
             self.assertEqual(self.status(run_id), reply)
-            self.assertNotIn(str(home), json.dumps(reply))
+            self.assertIn(str(home), json.dumps(reply))
             self.assertEqual((len(_trail_rows("mechanical_verify")), _task_count()), (1, 3))
 
     @staticmethod
@@ -323,9 +323,12 @@ class TestStoppedRun(_ToolCase):
                 with self.subTest(exc=type(exc).__name__):
                     reply = self._delayed(SPAWN, raising(exc))
                     self.assertEqual({k: v for k, v in reply.items() if k not in ("error", "verify_run_id")},
-                                     {"ok": False, "state": "fail", **fields})
+                                     {"ok": False, "state": "fail", "workstream": WORKSTREAM, **fields})
                     self.assertIn(text, reply["error"])
-                    self.assertNotIn("secret.db", reply["error"])
+                    if isinstance(exc, ValueError):
+                        self.assertEqual(reply["error"], str(exc))
+                    else:
+                        self.assertNotIn("secret.db", reply["error"])
             for bad in ({"ok": "yes"}, {}, None):
                 with self.subTest(result=bad):
                     self.assertEqual(self._delayed(SPAWN, mock.Mock(return_value=bad))["state"], "fail")
@@ -403,7 +406,7 @@ class TestRunLookup(_ToolCase):
             self.assertEqual(self.spawn(change_id=7)["round"], 2)
             for _ in range(2):
                 self.assertEqual(self.status(first),
-                                 {"ok": True, "round": 1, "state": "pass", "verify_run_id": first})
+                                 {"ok": True, "round": 1, "workstream": WORKSTREAM, "state": "pass", "verify_run_id": first})
             self.assertEqual(later.call_count, 1)
 
     def test_the_caller_cannot_change_a_run_through_its_arguments(self) -> None:
@@ -476,7 +479,7 @@ class TestRunLookup(_ToolCase):
             self.assertEqual(self.status(live)["state"], "pass")
             self.assert_unknown(self.status(finished[1]))
 
-    def test_a_lookup_withholds_host_paths_and_keeps_the_outcome(self) -> None:
+    def test_a_lookup_keeps_local_paths_and_rechecks_current_scenarios(self) -> None:
         result = {"ok": False, "harness_path": "/home/me/r/.factonio/verify.md", "acceptance_path": None,
                   "public_errors": ["ruff failed in svc/core.py", "missing /home/me/r/x.py"],
                   "panel": {"lanes": [{"label": "a/b", "spec_path": "/home/me/spec.md"}]}}
@@ -484,11 +487,15 @@ class TestRunLookup(_ToolCase):
             run_id = self.assert_running(self.spawn())
             held.release()
         reply = self.status(run_id)
-        self.assertNotIn("/home/me", json.dumps(reply))
-        self.assertEqual((reply["acceptance_path"], reply["public_errors"][0], reply["panel"]),
-                         (None, "ruff failed in svc/core.py", {"lanes": [{"label": "a/b"}]}))
-        self.assertTrue(reply["public_errors"][1].startswith("missing "))
-        self.assertNotIn("harness_path", reply)
+        self.assertEqual({k: reply[k] for k in result}, result)
+        from factonio.config.config import contract_version_path
+
+        directory = contract_version_path(WORKSTREAM, "").parent.parent / "holdout"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "spec.md").touch()
+        self.assertNotIn("spec.md", json.dumps(self.status(run_id)))
+        (directory / "broken").symlink_to("missing")
+        self.assertNotIn("/home/me", json.dumps(self.status(run_id)))
 
     def test_a_status_read_does_not_wait_for_the_run(self) -> None:
         with _holding(SPAWN, self._echo):

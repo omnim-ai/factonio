@@ -174,7 +174,7 @@ def _commit_arena_spawn(
         vendor_tag = stamp_token(cand["vendor"], "unknown")
         cand["task_id"] = create_workstream_task(
             conn,
-            title=f"[{canon_target}] [arena:{vendor_tag}] {short_title}"[:120],
+            title=f"[{canon_target}] [arena:{vendor_tag}] {short_title}",
             body=body,
             assignee=WORKER_PROFILE,
             created_by=PLUGIN_ID,
@@ -324,7 +324,8 @@ def spawn_arena(
     canon_target, request_text, repo, slug = spec["target"], spec["request"], spec["repo"], spec["slug"]
     panel, judge = spec["panel"], spec["judge"]
 
-    short_title = single_line(title or request_text.splitlines()[0])[:72].strip() or "arena"
+    from ...foundation.store_kanban import notice_text
+    short_title = single_line(notice_text(title or request_text).splitlines()[0])[:72].strip() or "arena"
     workstream_arg = workstream
     workstream = workstream or validate_workstream_slug(make_workstream(slug, label=short_title))
     require_known_state(workstream, board)  # unknown state: refused before any preparation

@@ -13,7 +13,7 @@ from ..repos.forge import FORGE_ERRORS, entry_checkout, inspect_forge_change_bas
 from ..repos.git_ops import is_local_only_repo, merge_base
 from ..repos.roster_index import repo_spellings
 from ..ledger import checks
-from ..trail import scrub_public
+from ..foundation.private_text import for_record
 from ..verification.rerun_proof import landing_problem, published_as, published_problem, receipt_problem
 from ..verification.specialist_rerun import FULL_VERIFY
 from .mechanical_verify import git_ok, mv_base_ref, mv_journey_errors
@@ -37,7 +37,7 @@ class ForgeUnproven(ValueError):
 
 
 def _unproven(what: str, exc: BaseException) -> ForgeUnproven:
-    return ForgeUnproven(f"{what} could not be proven on its forge ({scrub_public(str(exc))}); nothing was started")
+    return ForgeUnproven(f"{what} could not be proven on its forge ({for_record(str(exc))}); nothing was started")
 
 
 def same_registration(repo: Row, judged: Row) -> bool:

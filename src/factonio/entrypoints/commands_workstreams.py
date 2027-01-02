@@ -163,6 +163,8 @@ def handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
         emit_json(res)
         return
     print(f"Started {res['mode']} workstream {res['workstream']} on {res['repo']}")
+    if res.get("message"):
+        print(res["message"])
     print(f"  Card: {res['task_id']} ({res['phase']}, skill {res['skill']})")
     if res.get("unit"):
         print(f"  Unit: {res['unit']}")
@@ -506,6 +508,8 @@ def print_publish(res: dict[str, Any]) -> None:
     if res.get("question_id"):
         print(f"{res['question_id']}: {res.get('directive') or res['label']} {res.get('note', '')}", file=sys.stderr)
         return
+    for notice in res.get("withheld", []):
+        print(notice, file=sys.stderr)
     if res.get("published"):
         state = "draft " if res.get("draft") else ""
         print(f"Published {state}change {res['repo']}#{res['change_id']}: {res['url'] or '(no URL)'}")

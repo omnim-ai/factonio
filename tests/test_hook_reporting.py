@@ -41,7 +41,7 @@ class TestHookReporting(unittest.TestCase):
         cards = _cards(workstream="check")
         detail = client.get(BASE + "/v2/workstreams/check")
         self.assertEqual(detail.status_code, 200)
-        for private in ("threshold-output", "threshold-outliers", "browser/e2e"):
+        for private in ("holdout%2Foutput", "holdout%2Foutliers", "browser/e2e"):
             self.assertFalse(private in json.dumps(cards) + detail.text, "unsafe hook label in public result")
         gate, = cards["workstreams"]["check"]["mechanical_verifications"]
         return gate, detail.json()["units"][0]["rounds"][0]["mechanical"]
@@ -86,7 +86,7 @@ class TestHookReporting(unittest.TestCase):
                 meta = dict(kind="formal_spec", covers=["svc/cli.py"], sync_commit=_git(root, "rev-parse", "HEAD"),
                             bounds="3 states", mutation_proof={"command": "false"})
                 lint, model = repo.hook("lint"), repo.hook("model", **meta)
-                first, second = "threshold-output", "threshold-outliers"
+                first, second = "holdout%2Foutput", "holdout%2Foutliers"
                 hooks = {
                     "collision": [repo.hook(first, **meta), repo.hook(second, 2)],
                     "same-kind": [repo.hook(first), repo.hook(second, 2, partner="go")],

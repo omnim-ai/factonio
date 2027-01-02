@@ -14,7 +14,7 @@ from ..markdown import effective_hooks_and_phases, split_sections
 from ..schema import (
     HARNESS_DIR_NAME, HARNESS_JSON_NAME, HOOK_KINDS, MAX_FILE_BYTES, MAX_OUTPUT_CHARS, REQUIRED_SECTIONS,
     SUPPORTED_HARNESS_SCHEMA_VERSIONS, VERIFY_MD_NAME, declared_selection, hook_report_version_errors, is_str_list,
-    schema_deprecation_error, validate_hooks, validate_sensitivity_probes, sanitize_mutation_paths,
+    schema_deprecation_error, validate_hooks, validate_sensitivity_probes,
     setup_command_errors, validate_manifest, version_key_errors,
 )
 from .fs_primitives import ABSENT_ERRNOS, path_is_file, read_confined_file
@@ -103,7 +103,8 @@ def setup_state_changes(before: tuple[Any, ...], after: tuple[Any, ...],
 def setup_mutation_message(changes: Sequence[str]) -> str:
     """`SETUP_MUTATION_ERROR` followed by the sorted, deduplicated, capped and sanitized `sanitize_mutation_paths` of
     ``changes`` (the bare constant when there are none)."""
-    return f"{SETUP_MUTATION_ERROR}: {sanitize_mutation_paths(changes)}" if changes else SETUP_MUTATION_ERROR
+    from ..diagnostics import sanitize_mutation_paths
+    return f"{SETUP_MUTATION_ERROR}: {sanitize_mutation_paths(changes, hidden=())}" if changes else SETUP_MUTATION_ERROR
 
 
 UNREADABLE_HARNESS_ERROR = (f"{HARNESS_DIR_NAME}/ harness files are unreadable (permission or I/O error, a symlink or a "

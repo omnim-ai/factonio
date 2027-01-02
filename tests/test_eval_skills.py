@@ -69,17 +69,17 @@ class TestSanitize(unittest.TestCase):
         for leaked in ("claude", "gemini", "openrouter", "GPT", "o3-mini", "deepseek", "anthropic",
                        "command-r", "t_e1c9c120", "alice", "bob", "skill-v2", "baseline"):
             self.assertNotIn(leaked.lower(), out.lower(), leaked)
-        self.assertIn("~/dev/repo/x.py", out)
-        self.assertEqual(res["redacted_categories"], ["candidate_label", "card_id", "home_path", "model_vendor"])
+        self.assertNotIn("dev/repo/x.py", out)
+        self.assertEqual(res["redacted_categories"], ["candidate_label", "card_id", "model_vendor"])
         self.assertEqual(res["redaction_count"], sum(res["category_counts"].values()))
         self.assertEqual(res["category_counts"]["card_id"], 1)
-        self.assertEqual(res["category_counts"]["home_path"], 2)
+        self.assertNotIn("~/.hermes", sanitize_transcript("~/.hermes")["sanitized_text"])
         self.assertEqual(res["category_counts"]["candidate_label"], 2)
 
     def test_keeps_ordinary_words_that_share_ambiguous_aliases(self):
         from factonio.evals.eval_skills import sanitize_transcript
 
-        text = "Run the command `hermes factonio eval` together with a custom meta vertex; ~/.hermes stays."
+        text = "Run the command `hermes factonio eval` together with a custom meta vertex."
         res = sanitize_transcript(text)
         self.assertEqual(res["sanitized_text"], text)
         self.assertEqual((res["redaction_count"], res["redacted_categories"]), (0, []))
@@ -769,9 +769,10 @@ class TestFixRound1Cli(unittest.TestCase):
     SCRIPT = PLUGIN_ROOT / "tools" / "eval_skills.py"
 
     def _standalone(self, *args: str, home: Path) -> subprocess.CompletedProcess:
-        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
-        return subprocess.run([sys.executable, "-S", str(self.SCRIPT), *args], capture_output=True, text=True,
+        env = {**os.environ, "HOME": str(home.parent), "HERMES_HOME": str(home), "PYTHONPATH": ""}
+        if args[0] == "ab":  # it shows texts, so it needs Hermes's filter
+            env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+        return subprocess.run([sys.executable, *(["-S"] if args[0] != "ab" else []), str(self.SCRIPT), *args], capture_output=True, text=True,
                               cwd=str(PLUGIN_ROOT), env=env, timeout=60)
 
     def _files(self, root: Path) -> tuple[Path, Path]:
@@ -981,9 +982,8 @@ class TestFixRound4DefaultLabelRedaction(unittest.TestCase):
         with isolated_hermes_home() as home:
             (home / "A.json").write_text(json.dumps({"transcript": self.PROSE_A}))
             (home / "B.json").write_text(json.dumps({"transcript": self.PROSE_B}))
-            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-            env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
-            run = subprocess.run([sys.executable, "-S", str(self.SCRIPT), "ab", "A.json", "B.json", "--phase",
+            env = {**os.environ, "HOME": str(home.parent), "HERMES_HOME": str(home), "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+            run = subprocess.run([sys.executable, str(self.SCRIPT), "ab", "A.json", "B.json", "--phase",
                                   "implement", "--seed", "7", "--json"], capture_output=True, text=True,
                                  cwd=str(home), env=env, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)
@@ -1037,9 +1037,8 @@ class TestFixRound6DefaultIdentityHeadings(unittest.TestCase):
         with isolated_hermes_home() as home:
             (home / "A.json").write_text(json.dumps({"transcript": self.TEXT_A}))
             (home / "B.json").write_text(json.dumps({"transcript": self.TEXT_B}))
-            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-            env.update({"HOME": str(home.parent), "HERMES_HOME": str(home)})
-            run = subprocess.run([sys.executable, "-S", str(self.SCRIPT), "ab", "A.json", "B.json", "--phase",
+            env = {**os.environ, "HOME": str(home.parent), "HERMES_HOME": str(home), "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+            run = subprocess.run([sys.executable, str(self.SCRIPT), "ab", "A.json", "B.json", "--phase",
                                   "verify-blackbox", "--json"], capture_output=True, text=True, cwd=str(home),
                                  env=env, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)

@@ -1358,10 +1358,10 @@ class _Checkout:
     """A registered real-git checkout with owned `.worktrees/t_<hex>` worktrees; every git argv is recorded."""
 
     def __init__(self, home: Path, repo: str = "acme/sample") -> None:
-        from factonio.repos import add_repo, git_ops
+        from factonio.repos import add_repo, push_messages
         from tests._repo_fixtures import _commit, _git
 
-        self.git, self.commit, self.real, self.calls = _git, _commit, git_ops.run_git_default, []
+        self.git, self.commit, self.real, self.calls = _git, _commit, push_messages.run_git_default, []
         self.path = home / "work" / "sample"
         self.path.mkdir(parents=True)
         _git(self.path, "init", "-q", "-b", "main")

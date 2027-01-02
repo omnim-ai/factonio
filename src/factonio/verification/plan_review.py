@@ -10,13 +10,13 @@ decision (`revision_stamp`), due until a newer plan is requested, whatever the a
 
 from __future__ import annotations
 
-import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar, Union
 
+from ..foundation.private_text import for_reader, names_a_scenario_path
 from ..foundation.vocabulary import (
-    INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, barrier_text, is_utf8_text,
+    INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, WITHHELD_BARRIER, is_utf8_text,
 )
 from .decision_host import Terms, terms_digest
 
@@ -135,19 +135,19 @@ class Checkpoint:
 
 @dataclass(frozen=True)
 class Plan:
-    """One Workstream's current plan: ``result`` is its producer, or why none can be reviewed. ``places`` maps the host
-    directories a display shortens to their labels."""
+    """One Workstream's current plan, including the listing checked when its documents were read."""
 
     target: Target
     result: Union[Producer, NotReady]
     documents: tuple[Document, ...] = ()
-    places: Mapping[str, str] = field(default_factory=dict)
+    scenarios: Optional[Sequence[str]] = None
     checkpoint: Checkpoint = Checkpoint()
     version: Optional[str] = None
     adopted: bool = False
     has_ui: Optional[bool] = None
     direct: bool = False
     definition_text: str = ""
+    definition_digest: str = ""
     request: str = ""
 
     units: tuple[str, ...] = ()
@@ -337,13 +337,14 @@ CHOICE_EFFECTS: Mapping[str, str] = {
 CHOICE_NOTES: Mapping[str, str] = {REQUEST_CHANGES: " New Design work waits with Build."}
 
 
-def feedback_failure(why: Any) -> Optional[str]:
-    """Why ``why`` cannot be sent to Define exactly as given, or ``None``. The message never repeats it."""
+def feedback_failure(why: Any, *, projected: bool = False) -> Optional[str]:
+    """Check the note Define can read. A projected note has already faced the current scenario list."""
     if isinstance(why, str) and why.strip() and len(why) <= FEEDBACK_MAX_CHARS and is_utf8_text(why) \
-            and all(char == "\n" or _inert_char(char) == char for char in why) and barrier_text(why) == why:
+            and all(char == "\n" or _inert_char(char) == char for char in why) \
+            and (why != WITHHELD_BARRIER if projected else not names_a_scenario_path(why)):
         return None
     return (f"A note must be 1 to {FEEDBACK_MAX_CHARS} characters of visible text (line breaks and tabs are fine) "
-            "without a secret, a URL, an absolute host path or private verification material.")
+            "without private verification material.")
 
 
 def revision_stamp(version: str, decision_id: str) -> str:
@@ -355,7 +356,7 @@ def revision_section(plan: Plan, request: OwnerChoice) -> str:
     """What a revision Card asks of Define. Each feedback line is quoted, so it can never pass for a Card heading or
     stamp."""
     assert isinstance(plan.result, Producer) and request.why is not None
-    quoted = "\n".join(f"> {line}" for line in request.why.split("\n"))
+    quoted = "\n".join(f"> {line}" for line in for_reader(request.why, plan.scenarios).split("\n"))
     return (
         "## Owner Revision Request\n"
         f"The owner reviewed the plan Define Card `{plan.result.card_id}` delivered and requested changes (decision "
@@ -386,28 +387,17 @@ def policy_terms(repository: str, old: str, period: Optional[str], new: str) -> 
 
 # --- inert display ---------------------------------------------------------------------------------------------------
 
-_OTHER_HOME_RE = re.compile(r"(?<![\w.])/(?:home|Users)/[^/\s`'\"<>()]+|(?<![\w./])/root(?=/)")
-OTHER_HOME = "<home>"
-
-
 def _inert_char(char: str) -> str:
     hidden = unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp", "Co", "Cn") or ord(char) in INVISIBLE_CODE_POINTS
     return f"<U+{ord(char):04X}>" if hidden and char != "\t" else char
 
 
-def inert_lines(text: str, places: Mapping[str, str]) -> tuple[list[str], int]:
-    """``(every line of text, how many host locations were shortened)``. Control, format and invisible characters show
-    as ``<U+XXXX>``; each host location of ``places`` (absolute directory -> label) and any other home directory shows
-    as its label with the rest of the path kept. Nothing else is changed or left out."""
-    count = 0
-    for root in sorted(places, key=len, reverse=True):
-        text, n = re.subn(re.escape(root) + r"(?![\w-])", places[root], text)
-        count += n
-    text, n = _OTHER_HOME_RE.subn(OTHER_HOME, text)
+def inert_lines(text: str) -> list[str]:
+    """Display control and invisible characters without substituting host paths."""
     lines = [line.removesuffix("\r") for line in text.split("\n")]
     if lines[-1] == "":
         lines.pop()
-    return ["".join(map(_inert_char, line)) for line in lines], count + n
+    return ["".join(map(_inert_char, line)) for line in lines]
 
 
 _KIND_LABEL = {DEFINE: "Define Card", SYNTHESIS: "Define Arena synthesis Card"}
@@ -418,7 +408,7 @@ def render_review(plan: Plan, choice: Optional[str] = None) -> str:
     text can never pass for the review's own lines."""
     target, producer, documents = plan.target, plan.result, plan.documents
     assert isinstance(producer, Producer)
-    shown = {d.name: inert_lines(d.text, plan.places) for d in documents if d.text is not None}
+    shown = {d.name: inert_lines(for_reader(d.text, plan.scenarios)) for d in documents if d.text is not None}
     head = [
         "Plan review: preview only. Nothing is recorded, approved or started." if choice is None else
         f"Plan review: read this exact plan before you confirm '{choice}'. Nothing is recorded until you do.",
@@ -430,11 +420,8 @@ def render_review(plan: Plan, choice: Optional[str] = None) -> str:
     ]
     for d in documents:
         head.append(f"{d.name}: not delivered by this Define result" if d.text is None else
-                    f"{d.name}: sha256 {str(d.sha256)[:12]}, {len(d.text.encode('utf-8'))} bytes, {len(shown[d.name][0])} lines")
-    shortened = sum(count for _, count in shown.values())
-    if shortened:
-        head.append(f"{shortened} host location(s) are shortened to a <label>; the rest of each path is shown.")
+                    f"{d.name}: sha256 {str(d.sha256)[:12]}, {len(d.text.encode('utf-8'))} bytes, {len(shown[d.name])} lines")
     head.append("Each document line starts with '| '. Control and invisible characters show as <U+XXXX>.")
-    for name, (lines, _) in shown.items():
+    for name, lines in shown.items():
         head += ["", f"===== {name} =====", *(f"| {line}" for line in lines), f"===== end of {name} ====="]
     return "\n".join(head) + "\n"

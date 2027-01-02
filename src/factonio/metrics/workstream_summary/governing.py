@@ -9,20 +9,18 @@ from collections.abc import Mapping
 from typing import Any, Optional
 
 from ...foundation.validators import FULL_SHA_RE, validate_change_id, validate_default_branch
-from ...foundation.vocabulary import contains_holdout_reference
+from ...foundation.vocabulary import WITHHELD_BARRIER
 
 
 # --- Public governing-trail projection (``workstreams[ws].governing_trail``) ---------------------
 
 # Exactly the row keys and the per-decision ``evidence`` keys the panel (`compute_panels`, Desktop `panels.ts`),
 # design-approval (`design_awaiting`, `designApprovalState`) and merged-PR (`isUnitMerged`) readers use. Every value
-# must also pass a strict grammar (safe ID, path-free text, non-negative count, canonical repo / PR URL); anything
-# else (``why`` / ``actor`` outside review acceptance rows, supersession links, host paths anywhere inside a
-# string) never leaves the server.
+# must also pass a strict grammar (safe ID, visible text, non-negative count, canonical repo / PR URL).
+# Only review acceptance rows carry the owner's explanation. Local prose may include host paths.
 _GOVERNING_ROW_KEYS = ("id", "ts", "workstream", "repo_slug", "phase", "card_id", "decision", "result")
 _SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
-# Any slash, backslash or tilde (``/srv/x``, ``file://``, ``~/``, ``C:\``, ``\\host``) or control character.
-_UNSAFE_TEXT_RE = re.compile(r"[/\\~\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 # A forge change URL: GitHub ``/pull/<n>`` or GitLab ``/-/merge_requests/<n>`` on any host (nested group paths).
 _CHANGE_URL_RE = re.compile(
     r"\Ahttps://[a-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9_.-]+){2,}/(?:pull|-/merge_requests)/[1-9][0-9]{0,9}\Z"
@@ -35,8 +33,11 @@ def _pub_id(value: Any) -> Optional[str]:
 
 
 def _pub_text(value: Any) -> Optional[str]:
-    ok = isinstance(value, str) and value.strip() and len(value) <= 500 and not _UNSAFE_TEXT_RE.search(value)
-    return value if ok else None
+    from ...foundation.private_text import for_reader
+    from ...trail.reader_text import clip
+    if not isinstance(value, str) or not value.strip() or _CONTROL_RE.search(value):
+        return None
+    return clip(for_reader(value, names=()), 500)
 
 
 def _pub_count(value: Any) -> Optional[int]:
@@ -110,18 +111,16 @@ def _public_governing_evidence(decision: Any, ev: Any) -> dict[str, Any]:
 
 def _pub_row_value(value: Any) -> Any:
     finite = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-    return value if finite or value == "" or _pub_text(value) is not None else None
+    return value if finite or value == "" or _pub_text(value) == value else None
 
 
 def public_governing_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    """The allowlisted public shape of one governing Decision Trail entry: `_GOVERNING_ROW_KEYS` path-free scalars,
-    (``None`` when missing or unsafe), ``is_superseded`` and the decision-specific ``evidence``; a
-    review acceptance row also carries its owner ``actor`` (``owner``) and path-free ``why``."""
+    """Governing fields travel intact or not at all. Review acceptance includes the owner's local explanation."""
     out = {k: _pub_row_value(row.get(k)) for k in _GOVERNING_ROW_KEYS}
     out["is_superseded"] = row.get("is_superseded") is True
     out["evidence"] = _public_governing_evidence(row.get("decision"), row.get("evidence"))
     if row.get("decision") == "review_rejected":
         actor, why = row.get("actor"), _pub_text(row.get("why"))
         out["actor"] = actor if actor == "owner" else None
-        out["why"] = why if why is not None and not contains_holdout_reference(why) else None
+        out["why"] = None if why == WITHHELD_BARRIER else why
     return out

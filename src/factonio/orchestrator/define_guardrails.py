@@ -24,7 +24,8 @@ from ..foundation.git_cli import clean_git_env, parse_status_z, run_git_ro
 from ..foundation.run_files import private_names, read_public_document
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.vocabulary import SPEC_MODES, contains_holdout_reference
-from ..verification.define_outputs import INVESTIGATE_MODE, DefineCard, HandoffState, define_card_from_row, references_scenarios
+from ..trail.reader_text import references_scenario
+from ..verification.define_outputs import INVESTIGATE_MODE, DefineCard, HandoffState, define_card_from_row
 from ..verification.definition import Definition, DefinitionRefused, decode_definition, specification_view
 from ..verification.retry_assessment import promise_changed_failures, promise_digest
 from .guards import PRIVATE_PROMISE, promise_change_allowed, public_promise
@@ -89,6 +90,22 @@ _cached_define_card = functools.lru_cache(maxsize=64)(_read_define_card)
 clear_define_card_cache = _cached_define_card.cache_clear
 
 
+def _unreadable_change(card: DefineCard, definition: Definition) -> bool:
+    from .. import ledger
+    from ..ledger.plans import amendment_request, governing_plan
+    from .run_documents import recorded_promise
+
+    if not card.amendment or not card.amendment.digest or promise_digest(definition) == card.amendment.digest:
+        return False
+    events = ledger.read(card.workstream)
+    request = amendment_request(events, card.card_id)
+    prior = governing_plan(events[:request.n - 1]).submission if request else None
+    if not prior:
+        return True
+    before, digest = recorded_promise(prior)
+    return digest != card.amendment.digest or public_promise(before, definition, digest) is None
+
+
 def private_promise_refusal(card_id: str) -> Optional[str]:
     """Do not let an amendment stop on a question the owner cannot read. Leaves the cached Card to the guards that own it."""
     card = _read_define_card(str(resolve_kanban_db_path()), card_id)
@@ -97,7 +114,7 @@ def private_promise_refusal(card_id: str) -> Optional[str]:
             _, definition = read_definition(card.primary_path.parent)
         except DefinitionRefused:
             return PRIVATE_PROMISE
-        if promise_digest(definition) != card.amendment.digest and public_promise(definition) is None:
+        if _unreadable_change(card, definition):
             return PRIVATE_PROMISE
     return None
 
@@ -136,8 +153,6 @@ def _document_failures(card: DefineCard, state: HandoffState) -> list[str]:
     if not definition:
         return [state.problem or "definition.json is missing or empty."]
     failures = promise_changed_failures(card.amendment_stamped, card.amendment, definition, approved=state.promise_approved)
-    if failures and public_promise(definition) is None:
-        return ["promise_changed: " + PRIVATE_PROMISE]
     for needed, field in ((card.mode == "bug", "regression"), (card.escaped, "gap_analysis"),
                           (card.arena == "judge", "synthesis")):
         if needed and not getattr(definition, field):
@@ -198,8 +213,16 @@ def read_definition(folder: Path) -> tuple[str, Definition]:
         raise DefinitionRefused(f"definition.json {why or 'is missing or empty'}.")
     definition = decode_definition(text.encode())
     root = folder / "holdout"
-    if references_scenarios(specification_view(definition), root, private_names(root)):
-        raise DefinitionRefused("definition.json refers to private verification material.")
+    specification = specification_view(definition)
+    names = {str(root)}
+    for rel, kind in private_names(root):
+        if kind != "dir":
+            names.update((rel, rel.rsplit("/", 1)[-1]))
+    if references_scenario(specification, names):
+        reason = "definition.json refers to private verification material."
+        if str(root) in specification:
+            reason = f"definition_references_private_material: {reason}"
+        raise DefinitionRefused(reason)
     return text, definition
 
 
@@ -213,7 +236,10 @@ def read_handoff_state(card: DefineCard) -> HandoffState:
         text, definition = read_definition(card.primary_path.parent)
     except DefinitionRefused as exc:
         return HandoffState(problem=str(exc), scenario_entries=entries)
+    # The approval names the promise by its digest. What a later filter would hide in it takes nothing back.
     approved = promise_change_allowed(card.card_id, card.workstream, card.unit, card.amendment, definition)
+    if not approved and _unreadable_change(card, definition):
+        return HandoffState(problem="promise_changed: " + PRIVATE_PROMISE, scenario_entries=entries)
     return HandoffState(text, definition, scenario_entries=entries, promise_approved=approved)
 
 

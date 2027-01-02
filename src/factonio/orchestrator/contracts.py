@@ -19,6 +19,12 @@ from ..trail import contains_holdout_reference
 from .common import facade, shell_block
 
 
+def card_words(workstream: str, *fields: str | None) -> Any:
+    """Project the variable parts of one Card against a single current inventory."""
+    from ..trail.readers import local_reply
+    return local_reply(list(fields), workstream)
+
+
 IMPL_PREFLIGHT_COMMANDS: tuple[str, ...] = (
     "hermes factonio harness check . --json",
     "hermes factonio harness audit . --json",

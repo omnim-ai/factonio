@@ -42,7 +42,7 @@ from ..metrics import otlp
 from ..setup.profile_setup import run_doctor
 from . import memo, specialists
 from .actions import approve_harness_action, revoke_harness_action
-from .host_paths import checkout_path, entry_aliases, home_aliases, public_tree, redact_host_paths, registry_aliases
+from .host_paths import checkout_path
 from .watermark import StoreUnavailableError
 
 PRECEDENCE: tuple[str, ...] = ("repo", "global", "default")
@@ -237,10 +237,6 @@ def phase_models(models: Mapping[str, Mapping[str, Any]], profile_model: str) ->
 # --- command display (pure) ---------------------------------------------------------------------------------------
 
 
-def _public(value: Any, aliases: Iterable[str]) -> Any:
-    return redact_host_paths(value, aliases) if isinstance(value, str) else value
-
-
 def command_text(command: Any) -> str:
     """One harness command as displayed: a shell string as is, an argv list shell-joined, anything else (a v3 setup
     step, ``cache_env``, ``runtime``, a report entry) as its canonical JSON identity."""
@@ -251,12 +247,10 @@ def command_text(command: Any) -> str:
     return approval.command_key(command)
 
 
-def _command_texts(commands: Iterable[Any], aliases: Iterable[str]) -> list[str]:
-    """The display text of each distinct command; a structured identity is redacted value by value first, since its
-    compact JSON reads as one token that a single host path would blank out."""
-    aliases = tuple(aliases)
-    unique = {approval.command_key(c): public_tree(c, aliases) if isinstance(c, dict) else c for c in commands}
-    return [redact_host_paths(command_text(c), aliases) for c in unique.values()]
+def _command_texts(commands: Iterable[Any]) -> list[str]:
+    """Deduplicate by identity, not display text. The response is projected at delivery."""
+    unique = {approval.command_key(c): c for c in commands}
+    return [command_text(c) for c in unique.values()]
 
 
 # --- harness trust (pure) ----------------------------------------------------------------------------------------
@@ -303,10 +297,9 @@ def harness_actions(slug: str, *, live_digest: Optional[str], approved: bool, ap
     return out
 
 
-def harness_view(slug: str, facts: HarnessFacts, *, worker: bool, aliases: Iterable[str] = ()) -> dict[str, Any]:
+def harness_view(slug: str, facts: HarnessFacts, *, worker: bool) -> dict[str, Any]:
     """`GET /v2/repos/{slug}/harness`: the live command digest vs its grant (else the latest grant, for comparison
     only), every approved digest, the command diff and its actions."""
-    aliases = tuple(aliases)
     live_digest = facts.digest if facts.checkout and facts.present and not facts.unreadable else None
     grants = list(facts.grants)
     record = approval.select_grant(grants, live_digest) or {}
@@ -318,15 +311,14 @@ def harness_view(slug: str, facts: HarnessFacts, *, worker: bool, aliases: Itera
     granted = approval.flatten_commands(record.get("commands"))
     live_keys, granted_keys = ({approval.command_key(c) for c in group} for group in (shown, granted))
     return {
-        "present": facts.present, "approved": approved, "reason": _public(reason, aliases),
+        "present": facts.present, "approved": approved, "reason": reason,
         "live_digest": live_digest, "approved_digest": approved_digest, "approved_digests": approval.grant_digests(grants),
         "approved_at": record.get("approved_at") if isinstance(record.get("approved_at"), str) else None,
         "approved_by": record.get("actor") if isinstance(record.get("actor"), str) else None,
-        "commands": _command_texts(live, aliases),
-        "added_commands": _command_texts((c for c, display in zip(live, shown, strict=True)
-                                          if approval.command_key(display) not in granted_keys), aliases),
-        "removed_commands": _command_texts((c for c in granted if approval.command_key(c) not in live_keys),
-                                           aliases),
+        "commands": _command_texts(live),
+        "added_commands": _command_texts(c for c, display in zip(live, shown, strict=True)
+                                         if approval.command_key(display) not in granted_keys),
+        "removed_commands": _command_texts(c for c in granted if approval.command_key(c) not in live_keys),
         "actions": harness_actions(slug, live_digest=live_digest, approved=approved, worker=worker,
                                    approved_digest=approved_digest if facts.checkout else None),
     }
@@ -348,17 +340,15 @@ def _text(entry: Mapping[str, Any], key: str) -> Optional[str]:
 
 
 def repo_view(slug: str, entry: Mapping[str, Any], settings: Mapping[str, Any], *,
-              models: dict[str, dict[str, Any]], harness: dict[str, Any], aliases: Iterable[str] = (),
+              models: dict[str, dict[str, Any]], harness: dict[str, Any],
               specialist_policy: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """One registered repository: identity (no checkout path), every policy field with its source, per-phase models,
     harness trust, the specialist reviewer counts and (detail only, `list_view` drops it) the full
     ``specialist_policy``."""
-    aliases = tuple(aliases)
     url = _text(entry, "url")
     policy = {}
     for spec in POLICY_SPECS:
-        field = resolve_policy(spec, entry, settings)
-        policy[spec.name] = {**field, "value": _public(field["value"], aliases)}
+        policy[spec.name] = resolve_policy(spec, entry, settings)
     return {
         "slug": slug, "repo": _text(entry, "repo"), "forge": _forge(entry), "host": _text(entry, "host"),
         "url": url if url is not None and url.startswith(("https://", "http://")) else None,
@@ -405,15 +395,14 @@ def doctor_view(report: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def verify_panel_view(panel: Mapping[str, Any], aliases: Iterable[str] = ()) -> dict[str, Any]:
-    aliases = tuple(aliases)
+def verify_panel_view(panel: Mapping[str, Any]) -> dict[str, Any]:
     entries = [e for e in panel.get("entries") or [] if isinstance(e, Mapping)]
     return {
         "source": "default" if panel.get("source") == "unset" else "global",
         "valid": panel.get("valid") is True,
-        "warning": _public(panel.get("warning"), aliases) if isinstance(panel.get("warning"), str) else None,
-        "advisories": [redact_host_paths(a, aliases) for a in panel.get("advisories") or [] if isinstance(a, str)],
-        "members": [{"label": redact_host_paths(str(e.get("label") or e.get("model")), aliases),
+        "warning": panel.get("warning") if isinstance(panel.get("warning"), str) else None,
+        "advisories": [a for a in panel.get("advisories") or [] if isinstance(a, str)],
+        "members": [{"label": str(e.get("label") or e.get("model")),
                      "vendor": e.get("vendor") if isinstance(e.get("vendor"), str) else None,
                      "model_short": str(e.get("model") or "").rsplit("/", 1)[-1] or None,
                      "reasoning_effort": _effort(e.get("reasoning_effort"))} for e in entries],
@@ -511,7 +500,8 @@ def read_harness_facts(slug: str, entry: Mapping[str, Any], grants: Mapping[str,
     if manifest is None and md is None:
         return HarnessFacts(checkout=True, grants=granted)
     digest, commands = approval.compute_harness_command_digest(manifest, md)
-    return HarnessFacts(checkout=True, present=True, digest=digest, commands=commands, grants=granted)
+    return HarnessFacts(checkout=True, present=True, digest=digest, commands=commands,
+                        grants=tuple(approval.live_grants(granted, digest, commands)))
 
 
 def _models(slug: Optional[str], reads: Optional[config.ConfigReads] = None) -> dict[str, dict[str, Any]]:
@@ -527,21 +517,14 @@ def _compute_repos(settings: dict[str, Any], registry: dict[str, dict[str, Any]]
     grants = read_approval_grants()
     repos = []
     for slug, entry in registry.items():
-        aliases = entry_aliases(entry)
-        harness = harness_view(slug, read_harness_facts(slug, entry, grants), worker=worker, aliases=aliases)
+        harness = harness_view(slug, read_harness_facts(slug, entry, grants), worker=worker)
         try:
             policy = specialists.policy_view(slug, entry, worker=worker, reads=reads)
         except (OSError, ValueError):
             raise StoreUnavailableError(SETTINGS_UNAVAILABLE) from None
         repos.append(repo_view(slug, entry, settings, models=repo_models(_models(slug, reads), global_models),
-                               harness=harness, aliases=aliases, specialist_policy=policy))
-    return public_tree({"repos": repos, "defaults": _public_defaults(settings)}, registry_aliases(registry))
-
-
-def _public_defaults(settings: Mapping[str, Any]) -> dict[str, Any]:
-    aliases = home_aliases()
-    return {name: {**field, "value": _public(field["value"], aliases)}
-            for name, field in resolve_defaults(settings).items()}
+                               harness=harness, specialist_policy=policy))
+    return {"repos": repos, "defaults": resolve_defaults(settings)}
 
 
 def load_repos() -> dict[str, Any]:
@@ -602,15 +585,14 @@ def clear_doctor_memo() -> None:
 
 
 def _compute_policy(settings: dict[str, Any]) -> dict[str, Any]:
-    aliases = home_aliases()
     try:
         panel = config.resolve_verify_panel()
     except (OSError, ValueError):
         raise StoreUnavailableError(SETTINGS_UNAVAILABLE) from None
     return {
-        "defaults": _public_defaults(settings),
+        "defaults": resolve_defaults(settings),
         "phase_models": phase_models(_models(None), config.profile_default_model()[1]),
-        "verify_panel": verify_panel_view(panel, aliases),
+        "verify_panel": verify_panel_view(panel),
         "precedence": list(PRECEDENCE),
         "watchdog": watchdog_view(settings),
     }
@@ -644,4 +626,4 @@ def load_policy(plugin_dir: Path) -> dict[str, Any]:
     version = _version(registry)
     policy = memo.get_or_compute(("v2.policy",), version, lambda: _compute_policy(settings))
     live = {"telemetry": telemetry_policy(settings, os.environ), "doctor": doctor_summary(plugin_dir)}
-    return public_tree({**policy, **live}, registry_aliases(registry))
+    return {**policy, **live}

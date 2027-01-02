@@ -295,7 +295,7 @@ class TestReviewCorrectionHistoryBarrier(unittest.TestCase):
         claim = {"finding_ids": ["t_c1#1"], "scope": "holdout/u1/x.md t_c1#2", "proof": "KEPT-PROOF /home/me/x"}
         text = rc.render_review_history("code", self.BEH, [], self._claims(claim), [])
         self.assertIn(f'- Build Card `t_b2`: `t_c1#1`: scope "{fl.WITHHELD_BARRIER}"; proof "KEPT-PROOF '
-                      f'{rc.barrier_text("/home/me/x")}"', text)
+                      '/home/me/x"', text)
         self.assertNotIn("withheld from Code Check", text)
 
     def test_review_correction_a_behavior_card_known_only_from_its_report_still_marks_its_ids(self):

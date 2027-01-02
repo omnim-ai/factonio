@@ -10,6 +10,7 @@ Usage, for a Define Card:
 Exit 0 on success, 1 with the reasons on stderr when refused, 2 on a usage error. A refusal leaves the previous documents
 as they were, or says `views_unrestored`. No command writes anything else, needs a board or a forge, runs a submitted check, or repeats what it refused.
 `validate` checks the definition alone: a document generated from it can still be refused as larger than 1 MiB.
+`public` needs Hermes's Python: without its filter for secrets it checks the contract and does not print it.
 """
 
 from __future__ import annotations
@@ -68,7 +69,12 @@ def _validate(_: str) -> list[str]:
 
 def _public(unit: str) -> list[str]:
     typed = _load("verification.definition")
-    _print(_bounded("the contract of this Unit", typed.unit_acceptance_view(typed.decode_definition(_submitted()), unit)))
+    contract = _bounded("the contract of this Unit", typed.unit_acceptance_view(typed.decode_definition(_submitted()), unit))
+    from hermes_filter import bind_filter
+
+    checked = bind_filter(package=_PKG)
+    _print(_load("foundation.private_text").for_record(contract) if checked else
+           "The contract is valid. It is not shown, because this Python has no Hermes to check it for secrets.\n")
     return []
 
 
@@ -81,8 +87,13 @@ def _views(directory: Path) -> tuple[str, dict[str, str]]:
         raise typed.DefinitionRefused(f"definition_unreadable: definition.json {problem or 'is missing or empty'}.")
     definition = typed.decode_definition(source.encode("utf-8"))
     texts = dict(zip(_VIEWS, (typed.specification_view(definition), typed.acceptance_view(definition)), strict=True))
+    names = {str(directory / "holdout")}
+    for rel, kind in entries:
+        if kind != "dir":
+            names.update((rel, rel.rsplit("/", 1)[-1]))
+    rule = _load("foundation.private_text")
     for name, text in texts.items():
-        if _load("verification.define_outputs").references_scenarios(_bounded(name, text), directory / "holdout", entries):
+        if rule.names_a_scenario_path(_bounded(name, text), names):
             raise typed.DefinitionRefused("definition_references_private_material: the definition names private verification "
                                           "material; describe the behaviour instead.")
     return source, texts

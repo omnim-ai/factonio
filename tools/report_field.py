@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Print one top-level field of the complete JSON report on stdin (stdlib only, no Hermes install needed).
+"""Print one top-level field of the complete JSON report on stdin. Run it with Hermes's Python, as the worker's section says.
 
 Usage:
     <report command> | python3 tools/report_field.py --field KEY [--partial]
 
 Prints `found <JSON scalar>` or `absent` and exits 0. Any other report is refused as a whole with exit 1: `incomplete`
 (`--partial`, or stdin failed), `invalid` (not one well-formed JSON value with unique keys), `withheld` (something in it is
-restricted: a credential, a URL, a rooted path or a barrier reference) or `unsupported` (not an object, not a scalar, or
+restricted: a credential or a barrier reference; or Hermes cannot be asked) or `unsupported` (not an object, not a scalar, or
 over a limit). It takes no path and never quotes the report or its arguments.
 """
 
@@ -29,6 +29,9 @@ def _load_core() -> types.ModuleType:
         pkg = types.ModuleType(_PKG)
         pkg.__path__ = [str(SOURCE)]
         sys.modules[_PKG] = pkg
+        from hermes_filter import bind_filter
+
+        bind_filter(package=_PKG)
     return importlib.import_module(f"{_PKG}.foundation.worker_execution")
 
 

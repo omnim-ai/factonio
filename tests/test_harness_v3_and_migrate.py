@@ -73,7 +73,8 @@ class TestApprovalCoverage(unittest.TestCase):
         self.assertEqual(sorted(commands), sorted(ha.COMMAND_SOURCES))
         expected = {"schema_version": 1, "setup_command": ["uv", "sync"], "doctor": ["true"], "hooks": ["x"],
                     "mutation_proofs": [], "sensitivity_probes": [], "read_only_probe_commands": []}
-        self.assertEqual(digest, _digest(expected))
+        from tests._harness_fixtures import old_digest
+        self.assertEqual(old_digest((digest, commands)), _digest(expected))
 
     def test_v3_covers_setup_steps_cache_env_and_runtime(self) -> None:
         v3 = _v3(setup_steps=[{"cwd": ".", "argv": ["make"]}], cache_env={"UV_CACHE_DIR": "{cache_dir}/uv"},

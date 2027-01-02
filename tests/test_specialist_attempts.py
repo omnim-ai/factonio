@@ -921,7 +921,7 @@ class TestStatusCli(_Home):
                           for a in sdk["attempts"]],
                          [(1, "orchestrator", "reject", "reject", "checked the diff", ["sdk finding"]),
                           (2, "cli", "crashed", None, None, []), (3, "cli", "pass", "pass", "checked the diff", [])])
-        self.assertEqual([a["why"] for a in sdk["attempts"]], [None, why, "see <path>\nkeep this line"])
+        self.assertEqual([a["why"] for a in sdk["attempts"]], [None, why, f"see {os.environ['HERMES_HOME']}/notes\nkeep this line"])
         code, text, _ = _cli()("specialists", "status", REPO, "--change", "21", "--head-sha", SHA, "--base-branch", "main")
         self.assertEqual(code, 0)
         self.assertIn(f"Attempt 1: reject, Card {cards['sdk']}", text)
@@ -930,7 +930,7 @@ class TestStatusCli(_Home):
         for shown in ("x" * 3900, "the end", "finding: sdk finding", "diff_base_sha: not recorded", "diff_base_sha: unknown",
                       "head_sha: match", "generation sg1_"):
             self.assertIn(shown, text)
-        self.assertNotIn(os.environ["HERMES_HOME"], text)
+        self.assertIn(f"{os.environ['HERMES_HOME']}/notes", text)
 
     def test_an_unrostered_reviewer_has_no_attempt(self):
         lg._round(TWO[:1], revision=lg._revision(TWO))

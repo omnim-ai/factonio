@@ -29,6 +29,19 @@ BEHAVIOR_PLUGIN_CONFIG = PLUGIN_CONFIG + "  load_timeout_seconds: 600\n"
 NO_GIT_MAINTENANCE = "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n[receive]\n\tautogc = false\n"
 
 
+# Put before the code of a child process that runs Factonio without Hermes around it.
+BIND_FILTER = f"import sys; sys.path.append({str(PLUGIN_ROOT / 'tools')!r}); from hermes_filter import bind_filter; bind_filter()\n"
+
+
+def bind_filter(host: Any = None) -> None:
+    """Hermes's own secret filter, bound as the tools bind it. Hermes has a package `tools` too, so this one is found by its directory."""
+    if str(PLUGIN_ROOT / "tools") not in sys.path:
+        sys.path.append(str(PLUGIN_ROOT / "tools"))
+    from hermes_filter import bind_filter as bind
+
+    bind(host)
+
+
 def _is_within(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 
@@ -128,7 +141,7 @@ def _adapter_gh(args: list[str], **kwargs: Any) -> Any:
     serves it too, so a landing under that double never reaches the live tool through the adapter."""
     from factonio.foundation.git_cli import run_gh
     from factonio.repos import _run_gh
-    from factonio.repos.git_ops import run_gh_default
+    from factonio.repos.push_messages import run_gh_default
 
     if _run_gh is run_gh_default:
         return run_gh(args, **kwargs)
@@ -252,6 +265,8 @@ def record_start(stream: str, repository: str | None = None, *, define: str | No
         entry = found
     request = dict(repo=entry["slug"], repository=entry["repo"], board=board_id(), mode="feature" if define else "quick",
                    request="The fixture's change behaves.", title=stream, skip_define=not define, card_id=define)
+    from factonio.config.config.settings import private_digest
+    request["request_mark"] = private_digest(request["request"])
     ledger.append(stream, lambda _: [ledger.New("request.accepted", "orchestrator", request)])
 
 

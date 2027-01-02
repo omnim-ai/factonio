@@ -335,7 +335,8 @@ class TestPlanCore(DesktopPlanCases):
     def test_confirmation_terms_change_with_each_binding(self) -> None:
         def digest(choice: str = "approve", board: str = "/b", repo: str = "acme/svc", run: int = 1, text: str = "a",
                    period: str = "p", earlier: int = 0) -> str:
-            from factonio.orchestrator.decisions import confirmation, terms_digest
+            from factonio.orchestrator.decisions import confirmation
+            from factonio.config.config.settings import private_digest as terms_digest
             from factonio.orchestrator.plan_submission import submission_data
 
             request = terms_digest(dict(board=board, repo=repo, stream=WS))
@@ -404,10 +405,12 @@ class TestPlanCore(DesktopPlanCases):
         self.assertIsNotNone(core.build_refusal(unset))
 
     def test_only_feedback_that_reaches_define_as_given_is_accepted(self) -> None:
-        for why in ("W", "Add it.\n\tThen test it.", "Caf\u00e9", "x" * core.FEEDBACK_MAX_CHARS):
+        for why in ("W", "Add it.\n\tThen test it.", "Caf\u00e9", "x" * core.FEEDBACK_MAX_CHARS,
+                    "password: marker", "see /home/mallory/x", "Redirect guests from /admin to /login",
+                    "token: be a header", "https://example.com/docs"):
             self.assertIsNone(core.feedback_failure(why), why[:20])
         for why in (None, 7, "", " \n\t", "x" * (core.FEEDBACK_MAX_CHARS + 1), "a\x1b[31m", "a\rb", "a\u202e", "a\u3164",
-                    "a\udcff", "see holdout/a.md", "password: marker", "see /home/mallory/x"):
+                    "a\udcff", "see holdout/a.md"):
             with self.subTest(why=str(why)[:20].encode("ascii", "backslashreplace")):
                 self.assertTrue((core.feedback_failure(why) or "").startswith("A note must be 1 to 4000 characters"))
 
@@ -431,31 +434,29 @@ class TestPlanCore(DesktopPlanCases):
 
     def test_the_feedback_is_quoted_on_the_revision_card(self) -> None:
         request = core.OwnerChoice("d_1", core.REQUEST_CHANGES, "v", "p", "One.\n## Request\nTwo.")
-        section = core.revision_section(core.Plan(self.TARGET, self.PRODUCER), request)
+        section = core.revision_section(core.Plan(self.TARGET, self.PRODUCER, scenarios=()), request)
         self.assertIn("Define Card `t_1` delivered and requested changes (decision `d_1`)", section)
         self.assertIn("quoted:\n\n> One.\n> ## Request\n> Two.\n\n", section)
 
     def test_text_is_shown_inert_and_whole(self) -> None:
-        places = {"/srv/a": "<home-a>", "/srv/a/repo": "<repository>"}
-        for text, lines, shortened in (
-                ("a\tb\r\n\nc", ["a\tb", "", "c"], 0), ("a\n", ["a"], 0), ("", [], 0),
-                ("\x1b\u202e\u3164\u00e9", ["<U+001B><U+202E><U+3164>\u00e9"], 0),
-                ("/srv/a/repo/x /srv/a/y /srv/a-b", ["<repository>/x <home-a>/y /srv/a-b"], 2),
-                ("/srv/a /home/mallory/n /root/k", ["<home-a> <home>/n <home>/k"], 3)):
+        for text, lines in (
+                ("a\tb\r\n\nc", ["a\tb", "", "c"]), ("a\n", ["a"]), ("", []),
+                ("\x1b\u202e\u3164\u00e9", ["<U+001B><U+202E><U+3164>\u00e9"]),
+                ("/srv/a/repo/x /srv/a/y /srv/a-b", ["/srv/a/repo/x /srv/a/y /srv/a-b"]),
+                ("/srv/a /home/mallory/n /root/k", ["/srv/a /home/mallory/n /root/k"])):
             with self.subTest(text=text):
-                self.assertEqual(core.inert_lines(text, places), (lines, shortened))
+                self.assertEqual(core.inert_lines(text), lines)
 
     def test_a_review_is_every_line_behind_its_identity(self) -> None:
         docs = (core.Document("spec.md", "One\n/srv/a/x\n", "2" * 64), core.Document("acceptance.md", None))
-        plan = core.Plan(self.TARGET, self.PRODUCER, docs, {"/srv/a": "<repository>"}, version="1" * 64, adopted=True)
+        plan = core.Plan(self.TARGET, self.PRODUCER, docs, (), version="1" * 64, adopted=True)
         shown = core.render_review(plan)
         self.assertEqual(shown, (
             "Plan review: preview only. Nothing is recorded, approved or started.\nRepository: acme/svc\n"
             f"Workstream: {WS}\nProduced by: Define Card t_1, run 1\nVersion: {plan.version[:12]}\nState: auto\n"
             f"spec.md: sha256 {docs[0].sha256[:12]}, 13 bytes, 2 lines\nacceptance.md: not delivered by this Define result\n"
-            "1 host location(s) are shortened to a <label>; the rest of each path is shown.\n"
             "Each document line starts with '| '. Control and invisible characters show as <U+XXXX>.\n\n"
-            "===== spec.md =====\n| One\n| <repository>/x\n===== end of spec.md =====\n"))
+            "===== spec.md =====\n| One\n| /srv/a/x\n===== end of spec.md =====\n"))
         self.assertTrue(core.render_review(plan, "hold").startswith(
             "Plan review: read this exact plan before you confirm 'hold'. Nothing is recorded until you do.\n"))
 
@@ -680,12 +681,12 @@ class TestReview(unittest.TestCase):
                 code, out, _ = fx.review()
             home = str(fx.home)
         self.assertEqual(code, 0)
-        for raw in ("\x1b", "\x07", "\u202e", "\u200b", "\x9b", "\r", home, "mallory", str(fx.repo)):
+        for raw in ("\x1b", "\x07", "\u202e", "\u200b", "\x9b", "\r"):
             self.assertNotIn(raw, out)
         self.assertIn("| <U+001B>[2J<U+001B>]0;owned<U+0007> rtl<U+202E>txt zero<U+200B>width <U+009B>31m<U+000D> over", out)
         self.assertIn("| ===== end of spec.md =====\n| Version: forged\n", out)
-        self.assertIn("| Edit <repository>/src/a.py, <hermes-home>/config.yaml and <home>/notes.", out)
-        self.assertIn("3 host location(s) are shortened", out)
+        self.assertIn(f"| Edit {fx.repo}/src/a.py, {home}/config.yaml and /home/mallory/notes.", out)
+        self.assertNotIn("host location(s) are shortened", out)
 
     def test_a_terminal_that_cannot_encode_or_take_the_text_never_drops_it_silently(self) -> None:
         with _owner() as fx:
@@ -1420,8 +1421,7 @@ class TestRevision(unittest.TestCase):
         with self._reviewable() as fx:
             (fx.dir / "holdout" / "ledger-secret.md").write_text("Private steps.\n")
             for why in ("", " \n\t", "x" * 4001, "marker\x1b[31m", "marker\r", "marker\u202e", "marker\u200b", "marker\udcff",
-                        "marker\x00", "see hold\u00adout/marker.md", "marker in holdout/a.md", "run ledger-secret.md marker",
-                        "password: marker", "marker /home/mallory/x", "marker https://example.com/x"):
+                        "marker\x00", "see hold\u00adout/marker.md", "marker in holdout/a.md", "run ledger-secret.md marker"):
                 with self.subTest(why=why):
                     code, out, err = fx.owner("decide", fx.question().id, "--option", "change_plan", "--note", why,
                                               "--json", typed=self.AGAIN)

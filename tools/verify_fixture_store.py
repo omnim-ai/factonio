@@ -457,7 +457,9 @@ def materialize(plan: Plan, owned: Owned) -> None:
     process's environment): prove every destination fresh, initialize the stores, write, then prove what was written.
     Only a directory this process created can be ``owned``: no destination is ever taken from a caller."""
     from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_filter import bind_filter
 
+    bind_filter()
     prove_fresh(owned)
     with connect_closing():
         pass

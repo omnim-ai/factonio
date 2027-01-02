@@ -49,7 +49,7 @@ from ..projections.guarded_resume import (
     landing_allowed,
     released_event,
 )
-from ..projections.worker_wait import board_facts as _board_facts, history_refusal
+from ..projections.worker_wait import board_facts as _board_facts, history_refusal, terms_digest as terms_digest
 from contextlib import ExitStack
 from ..ledger.store import held_history
 

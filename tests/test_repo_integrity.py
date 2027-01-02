@@ -1208,7 +1208,8 @@ class TestHermesSecurityScan(unittest.TestCase):
         self.assertEqual((code, report["verdict"]), (1, "dangerous"))
         self.assertEqual([(f["severity"], f["file"], f["line"]) for f in report["findings"]],
                          [("critical", "k.py", 7), ("high", "h.py", 4)])
-        self.assertIn("CRITICAL critical_id k.py:7: ABCD...[24 chars redacted]\n", text)
+        self.assertIn("CRITICAL critical_id k.py:7: 24 characters withheld\n", text)
+        self.assertNotIn("ABCD", text)
         self.assertIn("HIGH high_id h.py:4: a\\x1b[31mb\n", text)
         self.assertNotIn("z" * 20, text + json.dumps(report))
         self.assertNotIn("\x1b", text)

@@ -17,7 +17,8 @@ from ..config.config import (
     resolve_publish_policy,
 )
 from ..foundation.store_kanban import forge_gate_refusal, resolve_env_workstream
-from ..foundation.vocabulary import contains_holdout_reference, scrub_public
+from ..foundation.vocabulary import contains_holdout_reference, WITHHELD_BARRIER
+from ..trail.readers import local_reply
 from ..projections.interventions import parse_run_id
 from .agent_tools_common import (
     flag_problems, json_err, json_ok, passthrough, present, refuse_problems, strict_int, text_problems,
@@ -268,6 +269,30 @@ def completion_barrier_directive(ctx: Any, tool_name: str, args: Any) -> Optiona
     return decide_completion_barrier_gate(is_worker=is_worker_profile(ctx), args=args)
 
 
+# Hermes isolates hook contexts. Pair its successful completion with this exact Card run.
+_plan_notices: dict[tuple[str, int], str] = {}
+
+
+def plan_handoff_result(tool_name: str, result: str, **_: Any) -> str | None:
+    """Hermes owns kanban_complete. Add the notice to its successful reply, not the Card."""
+    if tool_name != "kanban_complete" or not _plan_notices:
+        return None
+    try:
+        reply = json.loads(result)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        return None
+    card, run = reply.get("task_id"), reply.get("run_id")
+    if not isinstance(card, str) or not isinstance(run, int):
+        return None
+    notice = _plan_notices.pop((card, run), None)
+    if not notice:
+        return None
+    reply["message"] = f"{reply.get('message', '')} {notice}".strip()
+    return json.dumps(reply)
+
+
 def define_handoff_directive(args: Any = None) -> Optional[dict[str, Any]]:
     """Block a Define handoff until its checks pass and its plan is recorded."""
     from ..orchestrator import define_guardrails
@@ -293,14 +318,19 @@ def define_handoff_directive(args: Any = None) -> Optional[dict[str, Any]]:
 
 def _submit_define(card: define_guardrails.DefineCard, state: Any, args: Any) -> Optional[dict[str, Any]]:
     from ..foundation.vocabulary import StateUnknown
-    from ..orchestrator.plan_submission import record_plan
+    from ..orchestrator.plan_submission import plan_notice, record_plan
 
     supplied = args.get("metadata") if isinstance(args, dict) else None
     metadata = {} if supplied is None else completion_metadata(args)
     if not isinstance(metadata, dict):
         return {"action": "block", "message": "BLOCKED: kanban_complete metadata must be a JSON object."}
     try:
-        record_plan(card, state, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
+        notice = plan_notice(state.text)
+        run = record_plan(card, state, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
+        if notice:
+            _plan_notices[card.card_id, run] = notice
+        else:
+            _plan_notices.pop((card.card_id, run), None)
     except StateUnknown:
         reason = "The Workstream record is unavailable. Try again when it can be read and written."
     except ValueError as exc:
@@ -361,6 +391,14 @@ def role_drift_directive(card_id: str) -> Optional[dict[str, Any]]:
     return {"action": "block", "message": define_guardrails.role_drift_message(drift)}
 
 
+def _gate_error(exc: Exception) -> str:
+    try:
+        stream = resolve_env_workstream()
+    except Exception:
+        return WITHHELD_BARRIER
+    return str(local_reply(str(exc), stream or None))
+
+
 def role_drift_gate(tool_name: str) -> Optional[dict[str, Any]]:
     """`role_drift_directive` for every tool but ``kanban_block`` in a Kanban worker (``None`` with no Card id, before
     any read); any exception blocks."""
@@ -371,7 +409,7 @@ def role_drift_gate(tool_name: str) -> Optional[dict[str, Any]]:
         out = role_drift_directive(card_id)
     except Exception as exc:
         out = {"action": "block", "message": (
-            f"BLOCKED: role_drift guard failed closed: {scrub_public(str(exc))}. Call kanban_block with kind "
+            f"BLOCKED: role_drift guard failed closed: {_gate_error(exc)}. Call kanban_block with kind "
             '"needs_input" and reason "role_drift: guard failed closed".')}
     if out is not None:
         note_drift_refusal(card_id)
@@ -403,7 +441,7 @@ def completion_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[s
             out = gate()
         except Exception as exc:
             return {"action": "block", "message": (
-                f"BLOCKED: {tool_name} {label} gate failed closed: {scrub_public(str(exc))}")}
+                f"BLOCKED: {tool_name} {label} gate failed closed: {_gate_error(exc)}")}
         if out is not None:
             return out
     return verify_handoff_gate(args)
@@ -443,7 +481,7 @@ def paused_push_directive(args: Any) -> Optional[dict[str, Any]]:
         if refusal is None:
             return None
     except Exception as exc:
-        refusal = f"the paused-workstream push guard failed closed: {scrub_public(str(exc))}."
+        refusal = f"the paused-workstream push guard failed closed: {_gate_error(exc)}."
     return {"action": "block", "message": (
         f"BLOCKED: {refusal} Commit locally, keep that local commit and do not push. Then report back: complete your "
         "Card with local-only metadata (branch, head_sha), or, when your Card requires a published Change, call "
@@ -845,6 +883,7 @@ def _json_tool_handler(spec: ToolSpec, ctx: Any = None) -> Callable[..., str]:
     def handler(args: dict[str, Any], **kwargs: Any) -> str:
         if ctx is not None:
             kwargs["plugin_ctx"] = ctx
+        workstream = args.get("workstream") if isinstance(args, dict) else None
         try:
             if "tenant" in args:  # retired spelling: fail closed before any side effect, even with `workstream`
                 raise ValueError("tenant is no longer accepted: pass workstream.")
@@ -853,10 +892,11 @@ def _json_tool_handler(spec: ToolSpec, ctx: Any = None) -> Callable[..., str]:
             payload = spec.handler(args, **kwargs)
         except Exception as exc:
             from ..foundation.vocabulary import StateUnknown
-            if isinstance(exc, StateUnknown) and exc.workstream is None and isinstance(args.get("workstream"), str):
-                exc.workstream = args["workstream"]
-            return json_err(exc)
-        return json_ok(payload)
+            if isinstance(exc, StateUnknown) and exc.workstream is None and isinstance(workstream, str):
+                exc.workstream = workstream
+            return json_err(exc, workstream=workstream if isinstance(workstream, str) and workstream else resolve_env_workstream())
+        stream = workstream or payload.get("workstream") or resolve_env_workstream()
+        return json_ok(payload, workstream=stream)
 
     handler.__name__ = f"handle_{spec.name}"
     return handler

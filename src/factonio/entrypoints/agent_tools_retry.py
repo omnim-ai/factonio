@@ -3,20 +3,19 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Optional
 
 from ..foundation.vocabulary import AMENDMENT_REASONS
 from .agent_tools_common import completion_metadata, ToolSpec, UNIT_SCHEMA
 
 
-def public_words(meta: dict[str, Any], restricted: Optional[list[str]], folders: Sequence[str] = ()) -> Callable[[str], str]:
-    """What the record and the next Build may hold of the worker's words: web routes stay, secrets, folders here and hidden tests do not."""
-    from ..foundation.private_text import review_text
+def public_words(meta: dict[str, Any], restricted: Optional[list[str]]) -> Callable[[str], str]:
+    """Include names disclosed by siblings as well as today's listing."""
+    from ..foundation.private_text import for_reader
     from ..foundation.vocabulary import hidden_names
-    from ..ledger.events import stored_text
 
     hidden = hidden_names(meta, restricted)
-    return lambda value: stored_text(review_text(value, hidden, folders), "worker")
+    return lambda value: for_reader(value, hidden)
 
 
 def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
@@ -28,7 +27,7 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     from ..ledger.observations import assessment_assignments, handoff
     from ..orchestrator.guards import restricted_scenario_names
     from ..verification.retry_assessment import assessment_data, assessment_handoff_failures
-    from .agent_tools_verify_handoff import assigned_run, host_folders
+    from .agent_tools_verify_handoff import assigned_run
 
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_assessment_card(card_id) if card_id else None
@@ -36,7 +35,6 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
         return None
     assigned_run(card, "assessment")
     stream = card["workstream"]
-    restricted, folders = restricted_scenario_names(stream), host_folders()
     meta = completion_metadata(args)
 
     def write(events: list[ledger.Event]) -> list[ledger.New]:
@@ -46,8 +44,10 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
         failures = assessment_handoff_failures(meta, assignment["open_ids"])
         if failures:
             raise ValueError("; ".join(failures))
-        data = {**assignment, **assessment_data(card, meta, public_words(meta, restricted, folders))}
-        return handoff(events, data, closed=card["status"] in INACTIVE_CARD_STATUSES)
+        from ..config.config.settings import private_digest
+        mark = private_digest([assignment, meta])
+        data = {**assignment, **assessment_data(card, meta, public_words(meta, restricted_scenario_names(stream)))}
+        return handoff(events, data, closed=card["status"] in INACTIVE_CARD_STATUSES, original_mark=mark)
 
     try:
         ledger.append(stream, write)

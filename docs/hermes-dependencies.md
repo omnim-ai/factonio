@@ -22,7 +22,7 @@ When an import goes away, remove its finding from the baseline and correct its r
 | **Native entry point:** `__init__.py` | 2 |
 
 - **Native entry point.** Both findings say one thing: the package exports `register(ctx)`, not an SDK `Plugin`.
-  - *Stays because* the SDK trial covers three read tools and three observers, offline. It does not cover hook order and vetoes, the CLI, model slots, skills, the prompt section or automation blueprints. The Hermes that CI pins, `050b618b`, has no SDK.
+  - *Stays because* the SDK trial covers three read tools and three observers, offline. It does not cover hook order and vetoes, the CLI, model slots, skills, the prompt section or automation blueprints.
   - *Fails by* refusing to load when a required registration raises. Model slots, blueprints and the worker observer are optional and are skipped. On an unsupported platform only a CLI that explains the error is registered.
   - *Retired by* one real installation, copied and linked, that keeps the plugin identity, permissions, tools, hook order, vetoes, CLI and stores through discovery, reload, upgrade and rollback. Two live entry points are never an intermediate step.
 
@@ -90,6 +90,7 @@ When an import goes away, remove its finding from the baseline and correct its r
 | --- | --- |
 | **Benchmarks:** `tools/bench_discovery_child.py`, `tools/bench_scope.py`, `tools/bench_scope_seed.py` | 10 |
 | **Security and integrity checks:** `tools/check_hermes_security_scan.py`, `tools/check_repo_integrity.py` | 2 |
+| **Secret filter for tools:** `tools/hermes_filter.py` | 1 |
 | **Journey and backend probes:** `tools/journeys/cold_sidebar_probe.py`, `tools/journeys/history_workload.py`, `tools/rail_backend_probe.py` | 22 |
 | **Verification fixtures:** `tools/verify_fixture.py`, `tools/verify_fixture_store.py` | 6 |
 
@@ -101,6 +102,10 @@ When an import goes away, remove its finding from the baseline and correct its r
   - *Stays because* only Hermes decides what its scanner calls safe.
   - *Fails by* exiting with an error when the scanner cannot be loaded or run.
   - *Retired by* a public scanner command with the same verdict on the same committed files.
+- **Secret filter for tools.** The method that the plugin calls on its context, for a program that runs without Hermes around it.
+  - *Stays because* only Hermes decides what a secret is, and its public service needs a loaded plugin.
+  - *Fails by* withholding every text and refusing every record.
+  - *Retired by* a public way to ask the filter from a plain program.
 - **Journey and backend probes.** They write a synthetic history through the board's own functions, in a temporary home.
   - *Stays because* raw rows could describe a board that Hermes never produces.
   - *Fails by* ending the probe without evidence.
@@ -116,7 +121,7 @@ The validator does not measure these, and they are not part of the 98. Fewer fin
 
 | Dependency | Where | How it fails | What would retire it |
 | --- | --- | --- | --- |
-| Context methods and callbacks: registration, `llm`, `profile_name`, `inject_message`, and the fields of each hook | `src/factonio/__init__.py`, `agent_tools.py`, `summaries/worker.py` | As the entry point. Without `inject_message` nobody is woken | The entry point and the durable wake |
+| Context methods and callbacks: registration, `llm`, `profile_name`, `inject_message`, `redact_text`, and the fields of each hook | `src/factonio/__init__.py`, `agent_tools.py`, `summaries/worker.py`, `foundation/private_text.py` | As the entry point. Without `inject_message` nobody is woken. Without `redact_text` every text is withheld | The entry point and the durable wake |
 | Host sources read by name: six modules compared with reviewed fingerprints, and a check that `hermes_cli.dashboard_auth` exists | `guarded_resume.py`, `decision_host.py` | Guarded resume refuses. The report names the missing sign-in | The conditional board write, and a public capability read |
 | Modules the Dashboard imports early, by name in a loop. The validator also leaves out `dashboard/plugin_api.py` itself | `dashboard/plugin_api.py` | Ignored. Each reader keeps its own fallback | The runtime groups that use them |
 | Shared stores: tables and columns of `kanban.db` read directly, `config.yaml`, the profile directories and `plugin-data/` | `foundation/store_kanban.py` and the readers above it | Strict reads report an unreadable store. Guarded resume refuses an unknown schema | The [shared state](#shared-state) proof |

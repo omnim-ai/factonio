@@ -26,7 +26,7 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..summaries import enqueue_best_effort
-from ..trail import contains_holdout_reference, recall_decisions
+from ..trail import recall_decisions
 from ..foundation.worker_execution import definition_command
 from ..foundation.validators import canonical_workstream_mode, make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
@@ -63,8 +63,10 @@ def definition_recall(repo_ids: list[str], request: str, workstream: str) -> tup
         recall = recall_decisions(repo=repo_ids, query=request, exclude_workstream=workstream, limit=8)
         if not recall.get("ok") or not recall.get("items"):
             return "", 0
-        section = facade().render_recall_markdown(recall, max_chars=RECALL_SECTION_MAX_CHARS)
-        if contains_holdout_reference(section):  # information barrier: fail closed, never inject
+        from .contracts import card_words
+        [section] = card_words(workstream, facade().render_recall_markdown(recall, max_chars=RECALL_SECTION_MAX_CHARS))
+        from ..foundation.vocabulary import WITHHELD_BARRIER
+        if section == WITHHELD_BARRIER:
             facade().logger.warning("factonio recall dropped for %s: holdout reference survived redaction", workstream)
             return "", 0
         return section, len(recall["items"])
@@ -233,6 +235,9 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
         canon_mode, report_path=report_path, repro_dir=repro_dir
     )
     acceptance_path = facade().acceptance_file_path(workstream) if not (go_direct or read_only) else None
+    from .contracts import card_words
+
+    request, escaped_from = card_words(workstream, request, escaped_from)
     ctx = {
         "repo": repo,
         "full_repo": full_repo,
@@ -321,9 +326,14 @@ def start_workstream(
     slug = str(repo["slug"])
     full_repo = str(repo["repo"])
     project_slug = str(repo.get("project_slug") or slug)
-    short_title = (title or request.strip().splitlines()[0])[:72].strip()
+    from ..foundation.store_kanban import notice_text
+    from ..trail.reader_text import clip
+    from .common import hidden_notice, own_label
+
+    visible_title = notice_text(title or request)
+    short_title = clip(visible_title.strip().partition("\n")[0], 72).strip()
     workstream = validate_workstream_slug(
-        make_workstream(slug, issue_number=issue_number, label=short_title if issue_number is None else None))
+        make_workstream(slug, issue_number=issue_number, label=own_label(title or request, short_title) if issue_number is None else None))
     go_direct = skip_define or canon_mode == "quick"
     if go_direct:
         refuse_direct_start(repo, workstream)
@@ -395,6 +405,7 @@ def start_workstream(
 
     return {
         "ok": True,
+        **hidden_notice(("the request", request, ctx["request"]), ("the title", title, visible_title if title else title)),
         **({"replayed": True} if replay else {}),
         "task_id": task_id,
         "phase": phase,

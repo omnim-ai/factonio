@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, record_start
+from tests._env import BIND_FILTER, PLUGIN_ROOT, isolated_hermes_home, record_start
 from tests._harness_fixtures import _commit_all, _git, _make_repo, approval_stub, fake_env_runner, harness_cli
 from tests.test_define_executable_tests import _task
 
@@ -81,7 +81,7 @@ class Run:
         self.out = test.home / f"{mode}-{name}.json"
         env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(PLUGIN_ROOT / "src"), str(PLUGIN_ROOT),
                                                              *filter(None, sys.path)])}
-        self.proc = subprocess.Popen([sys.executable, "-c", RUN, mode, str(repo), head, str(self.out)], env=env)
+        self.proc = subprocess.Popen([sys.executable, "-c", BIND_FILTER + RUN, mode, str(repo), head, str(self.out)], env=env)
         test.addCleanup(self.proc.wait)
         test.addCleanup(self.proc.kill)
 

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
+from tests._env import BIND_FILTER, BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 from tests.test_watchdog_metrics_api import _kanban_conn
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -321,7 +321,7 @@ class TestObservationPublicHook(_HookCase):
 
     def test_observation_callbacks_do_no_filesystem_io_and_reject_private_dimensions(self):
         samples = ("api.example.test:8443/v1", "127.0.0.1:8000/v1", "user:pass@example.test", "demo@example.test",
-                   "x/notes.txt", "example.test", "ghp_short", "sk-demo")
+                   "x/notes.txt", "example.test", "ghp_" + "fake1" * 7, "sk-" + "demo2" * 7)
         callbacks = {name: next(cb for cb in self.mgr.iter_hook_callbacks(name)
                                 if "worker_observation" in cb.__module__) for name in _HOOKS}
         operations = []
@@ -352,7 +352,7 @@ class TestObservationPublicHook(_HookCase):
             dump = "".join(conn.iterdump())
         for sample in samples:
             self.assertNotIn(sample, dump)
-        for value in ("ghp_short", "sk-demo"):
+        for value in ("ghp_" + "fake1" * 7, "sk-" + "demo2" * 7):
             self.assertIsNone(obs.worker_binding(_env(HERMES_KANBAN_BOARD=value), "factonio", WS))
             self.assertIsNone(obs.worker_binding(_env(), "factonio", value))
 
@@ -1396,7 +1396,7 @@ class TestObservationRetention(unittest.TestCase):
         self.assertNotEqual(self.ctx.key, other.key)
 
 
-_POSITIVE_CONTROL = """
+_POSITIVE_CONTROL = BIND_FILTER + """
 import atexit, json, sqlite3, sys, threading, time
 from hermes_cli.plugins import PluginManager
 from factonio.metrics import observation as obs, observation_store as store, worker_observation as wo
@@ -1536,12 +1536,13 @@ class TestObservationPureRules(unittest.TestCase):
             self.assertIsNone(obs.call_fact({**_call("a", now=now), **bad}), bad)  # rejected, never raised
             self.assertIsInstance(obs.call_or_lost({**_call("a", now=now), **bad}), obs.LostEvent)
         self.assertIsNone(obs.call_or_lost({**_call("a", now=now), "session_id": 10**400}))  # nothing to attribute
-        for label in ("https://x.test", "/usr/bin/model", "a/b/c", "~/m", "../m", "x" * 81, SECRET, "ghp_abc",
-                      "my-token", "a\nb", "mo del", "holdout/s1"):
+        for label in ("https://x.test", "/usr/bin/model", "a/b/c", "~/m", "../m", "x" * 81, SECRET, "ghp_" + "abcd1234" * 4,
+                      "a\nb", "mo del", "holdout/s1"):
             self.assertIsNone(obs.safe_label(label), label)
             fact = obs.call_fact({**_call("a", now=now), "provider": label, "model": label})
             self.assertEqual((fact.provider, fact.model), ("unknown", "unknown"))  # type: ignore[union-attr]
-        self.assertEqual(obs.safe_label("anthropic/claude-sonnet-4.5"), "anthropic/claude-sonnet-4.5")
+        for ordinary in ("anthropic/claude-sonnet-4.5", "my-token", "ghp_abc"):
+            self.assertEqual(obs.safe_label(ordinary), ordinary)
 
     def test_observation_markers_reject_bad_ids_and_in_place_compaction(self):
         self.assertEqual(obs.turn_marker(_turn()), obs.TurnMarker(MAIN, TURN))

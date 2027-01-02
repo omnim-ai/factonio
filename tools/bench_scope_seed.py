@@ -89,7 +89,7 @@ class Seeder:
         self.ws, self.session = "", ""
         policy = validate_policy(POLICY)
         self.revision = required_policy_revision(policy)
-        self.repos = {full: Repo(full, slug, *(((), None) if full == PLAIN else (tuple(policy), self.revision)))
+        self.repos = {full: Repo(full, slug, () if full == PLAIN else tuple(policy))
                       for full, slug in REPOS.items()}
 
     def head(self) -> str:
@@ -338,7 +338,9 @@ def seed_home(count: int, seed: int) -> dict[str, Any]:
     from hermes_cli.kanban_db_connect import connect_closing
 
     from factonio.config.config import save_repos_store
+    from hermes_filter import bind_filter
 
+    bind_filter()
     claim_home()
     rng = random.Random(seed)
     save_repos_store({slug: {"repo": repo, "forge": "github", "default_branch": "main",

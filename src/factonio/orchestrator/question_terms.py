@@ -6,14 +6,39 @@ import re
 from typing import Any
 
 from ..foundation.vocabulary import is_utf8_text
-from ..ledger.events import stored_text
-from ..ledger.questions import FIELDS
+from ..ledger import Event
+from ..ledger.questions import FIELDS, Conflict, Question, questions
+
+
+def get_question(events: list[Event], identity: str) -> Question:
+    if not isinstance(identity, str) or not (q := questions(events).get(identity)):
+        raise Conflict("This question is no longer available. Review the open questions.")
+    return q
+
+
+def check_note_length(note: str) -> None:
+    if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
+        raise ValueError("A note can have at most 4000 characters and no NUL.")
 
 
 def text(value: Any, field: str) -> str:
     if not is_utf8_text(value) or not value.strip() or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value):
         raise ValueError(f"{field} needs nonempty text without control characters.")
-    return stored_text(value.strip(), "orchestrator")
+    return str(value.strip())
+
+
+# A question is about records, commits and digests. These fields only show them: the version pins the excerpt, the file
+# set every name, the request or report its words, and the two digests a promise. A later filter can hide other words.
+_DISPLAY = {"plan": ("excerpt",), "design": ("names",), "worker_question": ("headline", "why", "options", "recommendation"),
+            "retry_limit": ("why", "recommendation"), "promise_change": ("before", "promise")}
+
+
+def same_facts(kind: str, old: dict[str, Any], live: dict[str, Any]) -> bool:
+    """Whether both name the same originals. The text shown to the owner never decides it."""
+    dropped = {k for k in _DISPLAY.get(kind, ()) if k in old and k in live}
+    if kind == "retry_limit" and "evidence" not in old:
+        dropped |= {"context", "evidence"}  # the older digest covered shown text, and `review` pins the round that was decided on
+    return {k: v for k, v in old.items() if k not in dropped} == {k: v for k, v in live.items() if k not in dropped}
 
 
 def terms(args: dict[str, Any]) -> dict[str, Any]:

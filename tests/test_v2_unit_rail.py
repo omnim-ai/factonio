@@ -408,7 +408,7 @@ class TestServedLocalChange(unittest.TestCase):
         self.assertEqual((change["head_sha"], change["state"], change["merged_ms"]),
                          (OTHER_SHA, "merged", int((T0 + 25) * 1000)))
 
-    def test_a_merged_local_unit_with_a_withheld_branch_still_serves_its_merged_change(self):
+    def test_a_merged_local_unit_serves_its_exact_branch_and_merged_change(self):
         target = {"repo": "acme/api", "branch": "/srv/checkouts/acme/feat", "head_sha": SHA, "base_branch": "main"}
         entry = {"repo": "acme/api", "number": None, "change_id": target["branch"], "head_sha": SHA,
                  "base_branch": "main", "ts": T0 + 100}
@@ -416,10 +416,10 @@ class TestServedLocalChange(unittest.TestCase):
                        host_roots=("/srv/checkouts/acme",))
         detail = ws.project_workstream(facts)
         unit = detail["units"][0]
-        self.assertEqual(unit["change"], {"forge": "local", "change_id": "[redacted]", "url": None, "head_sha": SHA,
+        self.assertEqual(unit["change"], {"forge": "local", "change_id": target["branch"], "url": None, "head_sha": SHA,
                                           "state": "merged", "merged_ms": int((T0 + 100) * 1000)})
         self.assertEqual((unit["merge_state"], unit["badge"], unit["activity"]), ("merged", "Merged", "merged"))
-        self.assertNotIn("/srv/checkouts", json.dumps(detail))
+        self.assertIn(target["branch"], json.dumps(detail))
         _schemas().WorkstreamDetailResponse.model_validate(detail)
         _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(ws.with_attention(detail, {}), []))
 

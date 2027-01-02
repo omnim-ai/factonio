@@ -30,13 +30,14 @@ from ..repos.rebase_core import RebaseRefused, RebaseUnreadable, RebaseRequest
 from ..repos.rebase_provenance import Target, fetch_target, read_target
 from ..ledger.merges import merge_history
 from .. import ledger
-from ..ledger.events import recorded
-from ..ledger.questions import Conflict, questions
+from ..config.config.settings import digest_matches, private_digest
+from ..ledger.questions import Conflict, bound_terms, questions
+from ..verification.decision_host import terms_digest
 from ..verification.findings_ledger import unfinished_verify_cards
 from ..verification.merge_only import (
     CAP, REASONS, Admission, MergeOnlyMoved, MergeOnlyRefused, MergeOnlyRequest, MergeOnlyUnavailable,
-    binding, change_key, grant_problem, integration_problem, key_digest, of_change, open_questions, merge_terms as merge_terms,
-    parse_request, replayed, request_terms, standing_question,
+    change_key, grant_problem, integration_problem, of_change, open_questions, merge_terms as merge_terms,
+    parse_request, request_terms, same_terms, standing_question,
 )
 from .common import (
     pinned,
@@ -48,7 +49,7 @@ from .plan_checkpoint import (
 )
 from .plan_design import DESIGN_LINE, admit_build, design_files
 
-from .merge_admissions import Rows, checked_admissions as _admissions, recorded_rows as _rows
+from .merge_admissions import Rows, binding, checked_admissions as _admissions, key_digest, recorded_rows as _rows, replayed
 
 _READ_ERRORS = (sqlite3.Error, OSError, ValueError)
 
@@ -126,6 +127,7 @@ def _eligible(repo: Mapping[str, Any], req: MergeOnlyRequest, board: Optional[st
         raise MergeOnlyRefused(f"Verify Card {', '.join(unfinished)} of this Unit is unfinished; wait for its round")
     terms = request_terms(change, req, unit=target.source.unit, head_branch=target.branch,
                           base_branch=target.base_branch, prior=prior)
+    terms["original"] = private_digest({k: v for k, v in terms.items() if k != "reason"})
     return _Eligible(repo, target, terms, prior, approved)
 
 
@@ -152,7 +154,9 @@ def _grant(found: _Eligible, rows: Rows, session: Optional[str]) -> tuple[Option
     q = next((q for q in reversed(history.values()) if q.asked.data["kind"] == "merge_only"
               and q.asked.data["facts"] == facts), None)
     choice = None
-    if q and q.end and q.end.type == "decision.made" and q.end.actor == "owner" and q.asked.data["digest"] == digest:
+    if q and q.end and q.end.type == "decision.made" and q.end.actor == "owner" \
+            and terms_digest(bound_terms(q.asked.data)) == q.asked.data["digest"]:
+        digest = q.asked.data["digest"]  # the facts are the same. A later filter can show the question differently
         fields = {"request_id": q.asked.id}
         choice = dict(q.end.data, id=q.end.id)
     problem = grant_problem(facts, digest, choice, found.terms, found.prior)
@@ -238,11 +242,10 @@ def _evidence(found: _Eligible, req: MergeOnlyRequest, floor: str, branch: str, 
 
 def _unchanged(found: _Eligible, req: MergeOnlyRequest) -> None:
     """Inside the reservation transaction: compare the judged history and delivery key across boards."""
-    key = key_digest(req.idempotency_key)
-    rows = _rows(req.workstream, repo=found.repo["repo"], change_id=req.change_id, key=key)
+    rows = _rows(req.workstream, repo=found.repo["repo"], change_id=req.change_id, key=req.idempotency_key)
     every = _admissions(rows, req.workstream)
     now = of_change(every, found.terms["change"])
-    if now != found.prior or any(a.key_digest == key for a in every):
+    if now != found.prior or any(digest_matches(a.key_digest, req.idempotency_key) for a in every):
         raise MergeOnlyRefused("another merge-only request was admitted meanwhile; no Build Card was created. "
                                "Send the request again")
 
@@ -277,7 +280,7 @@ def _create(found: _Eligible, req: MergeOnlyRequest, board: Optional[str], sessi
 
             def create() -> str:
                 card_id = create_workstream_task(
-                    conn, title=f"[build] Merge {found.target.base_branch} into #{req.change_id}"[:120], body=body,
+                    conn, title=f"[build] Merge {found.target.base_branch} into #{req.change_id}", body=body,
                     assignee=WORKER_PROFILE, created_by=PLUGIN_ID, workspace_kind="worktree",
                     workspace_path=str(repo["path"]), project_id=project, workstream=req.workstream, parents=[],
                     idempotency_key=req.idempotency_key, skills=["factonio:build"], goal_mode=False,
@@ -335,7 +338,7 @@ def _spawn(req: MergeOnlyRequest, board: Optional[str], session_id: Optional[str
     repo = _repo(req.repo)
     with state_unknown_boundary(req.workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock():
         preflight_card_creation(req.workstream, board)
-        rows = _rows(req.workstream, repo=repo["repo"], change_id=req.change_id, key=key_digest(req.idempotency_key))
+        rows = _rows(req.workstream, repo=repo["repo"], change_id=req.change_id, key=req.idempotency_key)
         original = _replay(req, repo, board, rows)
         if original is not None:
             return original
@@ -387,7 +390,7 @@ def current_limit(facts: dict[str, Any], *, local: bool) -> bool:
         with kanban_spawn_lock(resolve_kanban_db_path(None)), plan_approval_lock():
             rows = _rows(req.workstream, repo=facts["repository"], change_id=req.change_id)
             live = _eligible(_repo(req.repo), req, None, rows)
-            return recorded(live.terms) == terms and live.repo["repo"] == facts["repository"]
+            return same_terms(terms, live.terms) and live.repo["repo"] == facts["repository"]
     except MergeOnlyMoved:
         return False
     except (*_READ_ERRORS, KeyError) as exc:

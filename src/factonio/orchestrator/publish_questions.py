@@ -16,4 +16,6 @@ def publish_terms(d: dict[str, Any]) -> dict[str, Any]:
 
 
 def same_publish(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    return all(a[k] == b[k] for k in ("slug", "repo", "branch", "head", "base", "remote", "target", "title", "body", "draft"))
+    from ..ledger.questions import same_delivery
+    return (same_delivery(a, b)
+            and all(a.get(k) and a[k] == b.get(k) for k in ("branch", "base", "head", "remote")))

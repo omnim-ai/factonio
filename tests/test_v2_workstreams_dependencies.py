@@ -1054,7 +1054,8 @@ class TestStackParent(unittest.TestCase):
                 cards = {"ws-a": [(repo, n) for n in (1, 2, 3)], "ws-b": []}
                 found = trail.merged_prs_from_trail(["ws-a", "ws-b"], card_prs_by_workstream=cards, repo_aliases=aliases)
                 self.assertEqual({ws: [(m["repo"], m["number"]) for m in rows] for ws, rows in found.items()},
-                                 {"ws-a": [(None, n) for n in numbers], "ws-b": []}, repo)
+                                 {"ws-a": [(aliases[key], n) for n, key in enumerate(aliases, 1) if n in numbers],
+                                  "ws-b": []}, repo)
 
     def test_the_wire_model_rejects_an_inconsistent_parent(self):
         model = _schemas().QueueReasonV2

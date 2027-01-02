@@ -233,17 +233,28 @@ class TestKeptOut(LedgerCase):
 
     def test_what_is_replaced_leaves_the_rest_of_the_sentence(self) -> None:
         token = "ghp_" + "a1B2" * 9
+        for sentence in (f"The helper in {self.home}/app/helper.py is not needed.",
+                         "Read '/home/someone/My Files/plan.md' first, then stop."):
+            [note] = ledger.append("w", lambda _, s=sentence: [ledger.New("note.recorded", "owner", {"text": s})])  # type: ignore[misc]
+            self.assertEqual(note.data["text"], sentence)
         for text, gone, kept in (
-                (f"The helper in {self.home}/app/helper.py is not needed.", str(self.home), ("The helper in", "is not needed.")),
-                ("Read '/home/someone/My Files/plan.md' first, then stop.", "My Files", ("Read", "first, then stop.")),
-                (f"Used {token} to check, then dropped the helper.", token, ("Used", "to check, then dropped the helper.")),
-                ("Set password: hunter2 and then restart.", "hunter2", ("and then restart.",)),
-                ("Compare runs/w/holdout/value.md, then take option b.", "holdout/value", ("Compare", "then take option b."))):
+                (f"Used {token} to check, then dropped the helper.", token, ("Used «redacted", "then dropped the helper.")),
+                ("Compare runs/w/holdout/value.md, then take option b.", "holdout/value", ("[withheld: barrier]",))):
             with self.subTest(text=text[:30]):
                 [event] = ledger.append("w", lambda _, t=text: [ledger.New("note.recorded", "owner", {"text": t})])  # type: ignore[misc]
                 self.assertNotIn(gone, event.data["text"])
                 for words in kept:
                     self.assertIn(words, event.data["text"])
+
+    def test_one_deep_fact_cannot_stop_later_reads(self) -> None:
+        deep: Any = "x"
+        for _ in range(300):
+            deep = [deep]
+        with self.assertRaisesRegex(ValueError, "nested more than 100 levels"):
+            ledger.append("w", lambda _: [ledger.New("note.recorded", "owner", {"text": "ok", "more": deep})])
+        self.assertEqual(list(ledger.read("w")), [])
+        ledger.append("w", lambda _: [ledger.New("note.recorded", "owner", {"text": "ok", "more": [[["x"]]]})])
+        self.assertEqual(len(list(ledger.read("w"))), 1)
 
     def test_ordinary_words_and_addresses_are_kept_as_written(self) -> None:
         for text in ("Drop the holdout idea and ship it.", "Use /api/v2/decide, not /api/v1.", "See https://example.com/a/b for why.",

@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from .. import ledger
-from ..foundation.vocabulary import is_host_path_value, scrub_host_paths, scrub_public
 from ..ledger import checks, closures
 from ..ledger.landings import landing_rows
 from ..ledger.publications import publication_rows
@@ -78,7 +77,7 @@ def _description(event: ledger.Event, parent: ledger.Event | None, evidence: Row
     elif kind == "check.reported":
         result = d["verdict"]
         label = f"{_words(d['lane']).title()} Check: {result}"
-        evidence.update({k: d[k] for k in ("model", "vendor", "verdict") if k in d})
+        evidence.update({k: d[k] for k in ("model", "vendor", "verdict", "findings") if k in d})
     elif kind == "attempt.started":
         label += f" (attempt {d['number']})"
         if isinstance(d.get("repro_linked"), bool):
@@ -208,12 +207,5 @@ def history_rows(histories: Histories) -> list[Row]:
         rows = [r for events in histories.values() for r in stream_rows(events)]
     except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
         raise ledger.LedgerUnavailable("An event record is damaged.") from exc
-    for row in rows:
-        if is_host_path_value(row.get("repo_slug")):
-            row["repo_slug"] = "[path]"
-    public = []
-    for row in sorted(rows, key=lambda r: -r["seq"]):
-        # Redaction may remove a whole field. Keep the row shape without restoring withheld text.
-        clean = scrub_host_paths(row)
-        public.append(scrub_public({k: clean.get(k) for k in row}))
-    return public
+    # Commands and audits use facts, never a presentation that changes with the scenario directory.
+    return sorted(rows, key=lambda r: -r["seq"])

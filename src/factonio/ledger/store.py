@@ -27,7 +27,7 @@ from ..foundation import store_kanban as board
 from ..foundation.shared_reads import lock_store
 from ..foundation.store_kanban import get_root_hermes_home_path, sqlite_entry_problem, sqlite_problem
 from ..foundation.vocabulary import PLUGIN_ID, WORKER_PROFILE, StateUnknown, now_iso
-from .events import Cause, EVENT_VERSION, PREVIOUS, TYPES as TYPES, Event, New, check_stream, decode, encode
+from .events import Cause, EVENT_VERSION, PREVIOUS, TYPES as TYPES, Event, New, check_stream, decode, encode, event_key, same_event
 
 _WAIT = 5.0
 _SCHEMA_VERSION = 1
@@ -440,7 +440,7 @@ def asked_handoffs() -> set[tuple[str, str, int | None, int | None]]:
 
 def key_used(key: str) -> bool:
     with page_snapshot() as db:
-        return db is not None and db.execute("SELECT 1 FROM events WHERE key=?", (key,)).fetchone() is not None
+        return db is not None and db.execute("SELECT 1 FROM events WHERE key IN (?,?)", (event_key(key), key)).fetchone() is not None
 
 
 def new_id() -> str:
@@ -581,14 +581,14 @@ def _write(db: sqlite3.Connection, stream: str, known: set[str], pending: list[N
 
 def _insert(db: sqlite3.Connection, stream: str, n: int, new: New, cause: str | None) -> Event:
     data = encode(new.type, new.actor, new.data, new.key)
-    if new.key is not None:
-        row = db.execute("SELECT * FROM events WHERE key=?", (new.key,)).fetchone()
+    if (key := event_key(new.key)) is not None:
+        row = db.execute("SELECT * FROM events WHERE key IN (?,?)", (key, new.key)).fetchone()
         if row:
             prior = decode(row)
-            if (prior.stream, prior.type, prior.actor, prior.cause, row[-1]) != (stream, new.type, new.actor, cause, data):
+            if (prior.stream, prior.type, prior.actor, prior.cause) != (stream, new.type, new.actor, cause) or not same_event(prior, new):
                 raise KeyReused("Another event already uses this key.")
             return prior
-    fields = (new.identity or new_id(), stream, n, new.type, EVENT_VERSION, now_iso(), new.actor, cause, new.key, data)
+    fields = (new.identity or new_id(), stream, n, new.type, EVENT_VERSION, now_iso(), new.actor, cause, key, data)
     return decode(db.execute("INSERT INTO events VALUES (NULL,?,?,?,?,?,?,?,?,?,?) RETURNING *", fields).fetchone())
 
 

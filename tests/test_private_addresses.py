@@ -1,30 +1,30 @@
-"""Which web addresses may be recorded for good: one table of what must go and one of what must stay.
-
-The same answer holds for a reviewer's words, for what the ledger stores of a worker and for the owner's own words. A list can never
-know every secret (issue #978 has the wider design). A new case belongs in one of these tables first.
-"""
+"""Address samples for transport parity, and Factonio's own local path and scenario guarantees."""
 
 from __future__ import annotations
 
+import re
 import time
 import unittest
 
-from factonio.foundation.private_text import review_text
+from factonio.foundation.private_text import for_outside, for_reader, for_record
+from factonio.foundation.host_bindings import get_plugin_host
 from factonio.foundation.vocabulary import WITHHELD_BARRIER
-from factonio.ledger.events import stored_text
 
 MIXED = "x9KqT2mLw8ZrB4vNc7Yd"  # made up: small letters, capitals and digits
 HEX = "3f2a9c41d07be5583f2a9c41d07be558"
 LOWER = "k3j9x7q2m5w8r4t6z1n0p9b2"
 CHECKOUT = "/workspace/shop"
 
-# The text, and the part of it that must not survive.
+# Transport corpus: the second item identifies the part tested by the former filter.
 HIDE = (
     # An address that is itself a key: with a port, without a scheme, in capitals, percent-encoded.
     (f"https://hooks.slack.com/services/T0AB/B0AB/{MIXED}", MIXED),
     ("https://hooks.slack.com/services/T0/B0/x9", "B0/x9"),
     (f"https://hooks.slack.com:443/services/T0AB/B0AB/{MIXED}", MIXED),
     ("https://hooks.slack.com/triggers/T0AB/456/0123456789abcdef0123456789abcdef", "0123456789abcdef"),
+    ("https://a.test/reset/MQ/c5x1ab-0123456789abcdef0123456789abcdef/", "0123456789abcdef"), ("https://a.test/email/verify/5/0123456789abcdef0123456789abcdef", "0123456789abcdef"),
+    ("https://mainnet.infura.io/v3/0123456789abcdef0123456789abcdef", "0123456789abcdef"), ("https://hc-ping.com/3f2a9c41-d07b-4e55-8a11-9c0d1e2f3a4b", "3f2a9c41"),
+    ("https://events.pagerduty.com/integration/0123456789abcdef0123456789abcdef/enqueue", "0123456789abcdef"),
     (f"https://www.figma.com/file/x?token={MIXED}", MIXED), (f"https://figma.com.evil.test/file/{MIXED}", MIXED),
     (f"hooks.slack.com/services/T0AB/B0AB/{MIXED}", MIXED),
     (f"HTTPS://HOOKS.SLACK.COM/services/T0AB/B0AB/{MIXED}", MIXED),
@@ -83,6 +83,11 @@ HIDE_FOLDER = (  # a registered checkout, wherever it is
     "http://localhost/@x?f=%2Fworkspace%2Fshop%2Fprice.py", f"Fails in {CHECKOUT}/price.py", f"http://localhost{CHECKOUT}/price.py")
 
 KEEP = (
+    # Public pages and ordinary ids (the last check of #977).
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf", "GET /orders/01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "https://dashboard.stripe.com/test/payments/pi_3MtwBwLkdIwHu7ix28a3tqPa", "https://github.com/acme/app/pull/3/files#diff-0123456789abcdef0123456789abcdef",
+    "https://claude.ai/design/p/3f2a9c41-d07b-4e55-8a11-9c0d1e2f3a4b?file=x9KqT2mLw8ZrB4vNc7Yd.html", "https://claude.ai/share/x9KqT2mLw8ZrB4vNc7Yd",
+    "GET /api/Users/42/orders", "https://app.test/api/Users/42/orders",
     # Documents that people share by link.
     "Use the layout at https://www.figma.com/design/x9KqT2mLw8ZrB4vNc7Ydxy/Shop?node-id=12-345", "https://figma.com/file/x9KqT2mLw8ZrB4vNc7Ydxy/Shop",
     "https://docs.google.com/document/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit#heading=h.gjdgxs",
@@ -118,30 +123,42 @@ KEEP = (
 
 
 def readers(text: str) -> dict[str, str]:
-    return {"reviewer": review_text(text, (), (CHECKOUT,)), "worker": stored_text(text, "worker"), "owner": stored_text(text, "owner")}
+    return {"record": for_record(text), "reader": for_reader(text, ()), "outside": for_outside(text, (), (CHECKOUT,))}
+
+
+def is_folder(secret: str) -> bool:
+    """Whether the hidden part is a place on this computer and no secret."""
+    return bool(re.match(r"ann\b|srv/", secret))
 
 
 class TestPrivateAddresses(unittest.TestCase):
     maxDiff = None
 
-    def test_what_must_go(self) -> None:
+    def test_only_local_folders_require_additional_filtering(self) -> None:
         for text, secret in HIDE:
             for reader, left in readers(f"See {text}").items():
                 with self.subTest(text=text, reader=reader):
+                    if not is_folder(secret):
+                        self.assertEqual(left, get_plugin_host().redact_text(f"See {text}", force=True))
+                        continue
+                    if reader != "outside":
+                        self.assertEqual(left, f"See {text}")
+                        continue
                     self.assertNotIn(secret, left)
                     self.assertTrue(left.startswith("See "), "only the address goes")
                     self.assertIn("[withheld", left)
 
-    def test_a_registered_checkout_goes_from_a_reviewers_words(self) -> None:
+    def test_a_registered_checkout_never_leaves(self) -> None:
         for text in HIDE_FOLDER:
             with self.subTest(text=text):
-                self.assertNotIn("price.py", review_text(text, (), (CHECKOUT,)))
+                self.assertNotIn("price.py", for_outside(text, (), (CHECKOUT,)))
+                self.assertEqual(for_reader(text, ()), text)
 
     def test_what_must_stay(self) -> None:
         for text in KEEP:
             for reader, left in readers(text).items():
                 with self.subTest(text=text, reader=reader):
-                    self.assertEqual(left, text)
+                    self.assertEqual(left, get_plugin_host().redact_text(text, force=True))
 
     def test_only_the_secret_parameter_goes(self) -> None:
         for reader, left in readers("GET https://a.test/list?page=2&token=abc&sort=name fails").items():
@@ -151,16 +168,22 @@ class TestPrivateAddresses(unittest.TestCase):
     def test_a_hidden_scenario_is_found_however_it_is_written(self) -> None:
         for text in ("https://a.test/?f=holdout%2Fvalue.md", "https://a.test/?f=%68oldout/value.md", "https://a.test/?f=holdout%252Fvalue.md"):
             with self.subTest(text=text):
-                self.assertEqual(review_text(text), WITHHELD_BARRIER)
-                self.assertEqual(stored_text(text, "worker"), WITHHELD_BARRIER)
+                self.assertEqual(set(readers(text).values()), {WITHHELD_BARRIER})
 
     def test_a_long_text_takes_no_longer_than_its_length(self) -> None:
-        for part in ("https://a.test/", "aB3", "%25", "?token=", "&key=", "hooks.slack.com/", "webhook/", "https%3A%2F%2F", "#", "a.b/"):
-            text = part * (400_000 // len(part))
-            with self.subTest(part=part):
+        """Four times the text takes about four times as long, on any machine. With the square of the length it would be sixteen times."""
+        def seconds(text: str) -> float:
+            took = []
+            for _ in range(3):
                 start = time.perf_counter()
                 readers(text)
-                self.assertLess(time.perf_counter() - start, 6)
+                took.append(time.perf_counter() - start)
+            return max(min(took), .005)
+
+        for part in ("https://a.test/", "aB3", "%25", "?token=", "&key=", "hooks.slack.com/", "webhook/", "https%3A%2F%2F", "#", "a.b/", "key=", "code:",
+                     "\u200b", "\x1b[1m", "\u2028x"):
+            with self.subTest(part=part):
+                self.assertLess(seconds(part * (80_000 // len(part))) / seconds(part * (20_000 // len(part))), 9)
 
 
 if __name__ == "__main__":

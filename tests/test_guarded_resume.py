@@ -62,10 +62,12 @@ class TestDecision(unittest.TestCase):
         self.trail: dict[str, Any] = {
             "boards": [{"decision": "request.accepted", "evidence": {"board": "/b/kanban.db"}}],
             "requests": [_request_row("d_old", run=5), _request_row("d_1", by=("d_2",)), _request_row("d_2", after="d_1")]}
+        from factonio.config.config.settings import private_digest
+        self.trail["terms"] = private_digest(self.trail["requests"][-1]["evidence"])
         request, _ = iv.validate_request(self.trail["requests"][-1]["evidence"])
         assert request is not None
         self.wait = core.SavedWait(board="/b/kanban.db", generation="g", device=3, workstream="ws", card_id="t_a",
-                                   block_event_id=20, run_id=7, request_id="d_2", terms_digest=core.terms_digest(request),
+                                   block_event_id=20, run_id=7, request_id="d_2", terms_digest=self.trail["terms"],
                                    comment_id=4)
         self.board: dict[str, Any] = {
             "task": {"id": "t_a", "workstream": "ws", "assignee": "factonio", "status": "blocked",
@@ -208,7 +210,9 @@ class TestDecision(unittest.TestCase):
                    "revision": [first, {**last, "superseded_by": ["d_3"]}, _request_row("d_3", after="d_2")]}
         for name, rows in changed.items():
             with self.subTest(name):
-                self.assertEqual(core.trail_refusal(self.wait, {**self.trail, "requests": rows}), "request_changed")
+                from factonio.config.config.settings import private_digest
+                trail = dict(self.trail, requests=rows, terms=private_digest(rows[-1]["evidence"]))
+                self.assertEqual(core.trail_refusal(self.wait, trail), "request_changed")
 
     def test_only_a_proven_loop_can_be_specified_and_promoted(self):
         old, claim, block, comment = self.board["events"]
@@ -406,6 +410,7 @@ class TestGuardedResume(unittest.TestCase):
 
     def _saved(self, card: str, run: int, comment: int) -> core.SavedWait:
         """The snapshot the answer owner saves with an answer."""
+        from factonio import ledger
         from factonio.foundation.store_kanban import board_mark
         with contextlib.closing(sqlite3.connect(self.board)) as conn:
             generation = json.dumps(board_mark(conn))
@@ -417,7 +422,7 @@ class TestGuardedResume(unittest.TestCase):
         return core.SavedWait(
             board=str(self.board), generation=generation, device=os.stat(self.board).st_dev,
             workstream=row["workstream"], card_id=card, block_event_id=blocks[-1], run_id=run, request_id=row["id"],
-            terms_digest=core.terms_digest(request), comment_id=comment)
+            terms_digest=shell.terms_digest(ledger.read(row["workstream"]), row["id"]), comment_id=comment)
 
     def _requests(self, card: str) -> list[dict[str, Any]]:
         from factonio import trail

@@ -432,6 +432,13 @@ def spawn_build_locked(
     )
     delivery_section = _delivery_section(repo, target_base, publish_policy, publication)
     contract_section = facade()._format_impl_verification_contract(repo_path)
+    from ..foundation.store_kanban import notice_text
+    from ..trail.readers import local_reply
+    from .common import hidden_notice
+
+    brief = unit_body
+    unit_body, contract_section = local_reply([unit_body, contract_section], workstream)
+    notice = hidden_notice(("the Build brief", brief, unit_body), ("the Build title", unit_title, notice_text(unit_title)))
     contract_block = f"{contract_section}\n" if contract_section else ""
 
     body = (
@@ -466,7 +473,7 @@ def spawn_build_locked(
     branch_seeded = bool(branch_kwargs)
     worktrees_excluded = False if replay else bool(ensure_worktrees_excluded(repo_path).get("excluded"))
 
-    card_title = f"[build] {_LEADING_BUILD_TAGS_RE.sub('', unit_title.strip())}"[:120]
+    card_title = f"[build] {_LEADING_BUILD_TAGS_RE.sub('', unit_title.strip())}"
     with open_board(board) as conn:
         effective_session_id = card_session(session_id, start)
         task_id = _create_build(
@@ -514,6 +521,7 @@ def spawn_build_locked(
         "ok": True,
         "task_id": task_id,
         "phase": "build",
+        **notice,
         "workstream": workstream,
         "repo": full_repo,
         "model": model_info["resolved"],

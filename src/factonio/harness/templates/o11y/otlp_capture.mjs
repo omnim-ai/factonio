@@ -164,7 +164,7 @@ function main(argv) {
     demoCapture().write(argv[1]);
     return 0;
   }
-  process.stderr.write("usage: otlp_capture.mjs [--out <path>]\n");
+  process.stderr.write("usage: otlp_capture.mjs [--out FILE]\n");
   return 2;
 }
 

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ...foundation.git_cli import run_gh
+from .common import outgoing
 from ...foundation.ports import (
     ChangeBase,
     ChangeCheck,
@@ -180,6 +181,13 @@ def _listed(repo: RepoIdentity, data: Mapping[str, Any]) -> ChangeSummary:
 
 
 class GitHubForgeAdapter:
+    @staticmethod
+    def bind_forge_boundary(project: Any, check_arguments: Any) -> None:
+        """Install the same host policy for all three built-in adapters before registration."""
+        from . import common
+        common.project = project
+        common.check_arguments = check_arguments
+
     id = "github"
     default_host: Optional[str] = DEFAULT_GITHUB_HOST
     workflow_globs: tuple[str, ...] = (".github/workflows/*.yml", ".github/workflows/*.yaml")
@@ -218,6 +226,8 @@ class GitHubForgeAdapter:
     def _gh(self, repo: RepoIdentity, args: list[str], *, timeout: float = 30,
             input_text: Optional[str] = None) -> subprocess.CompletedProcess:
         # A spawn failure or timeout becomes a failed result, so merge / close still read the outcome back.
+        from .common import check_forge
+        check_forge(repo, args)
         return run_gh(args, host=repo.host, input_text=input_text, timeout=timeout, capture_errors=True)
 
     def _pr_view(self, repo: RepoIdentity, ref: str, fields: str, *, timeout: float = 30) -> dict[str, Any]:
@@ -349,10 +359,11 @@ class GitHubForgeAdapter:
         source = cross_source(self, req)
         if source is not None:
             head = f"{self._head_owner(req.repo, source)}:{head}"
+        title, body = outgoing([req.title, req.body])
         args = ["pr", "create", "--repo", self._repo_arg(req.repo), "--base", base, "--head", head,
-                "--title", req.title, "--body-file", "-", *(["--draft"] if req.draft else [])]
+                "--title", title, "--body-file", "-", *(["--draft"] if req.draft else [])]
         # The body travels on stdin, never in argv (readable by every local process).
-        proc = self._gh(req.repo, args, timeout=60, input_text=req.body)
+        proc = self._gh(req.repo, args, timeout=60, input_text=body)
         created = _PR_URL_RE.search(str(proc.stdout or "").strip())
         if created is None:
             require_ok(proc, "gh pr create")
@@ -401,7 +412,7 @@ class GitHubForgeAdapter:
             return land_refusal(req, number, f"HEAD drift: #{number} is at {before.get('headRefOid')}, not {sha}", url)
         args = ["pr", "merge", str(number), "--repo", self._repo_arg(req.repo), f"--{req.method}",
                 "--match-head-commit", sha, *(["--delete-branch"] if req.delete_branch else []),
-                *(["--subject", req.commit_title] if req.commit_title else [])]
+                *(["--subject", outgoing(req.commit_title)] if req.commit_title else [])]
         proc = self._gh(req.repo, args, timeout=120)
         failure = command_error(proc, "gh pr merge") if proc.returncode != 0 else None
         try:
@@ -441,7 +452,7 @@ class GitHubForgeAdapter:
             return CloseChangeResult(ok=False, change_id=number, closed=False, head_sha=head,
                                      error=f"HEAD drift: #{number} is at {head}, not {sha}")
         args = ["pr", "close", str(number), "--repo", self._repo_arg(req.repo),
-                *(["--comment", req.comment] if req.comment else []), *(["--delete-branch"] if req.delete_branch else [])]
+                *(["--comment", outgoing(req.comment)] if req.comment else []), *(["--delete-branch"] if req.delete_branch else [])]
         proc = self._gh(req.repo, args, timeout=60)
         failure = command_error(proc, "gh pr close") if proc.returncode != 0 else None
         # `gh pr close` closes before it deletes the branch, so read the state back even after a failure.

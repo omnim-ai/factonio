@@ -17,6 +17,22 @@ FIELD: dict[str, str] = {"land": "landing", "publish": "publication"}
 POLICY: dict[str, str] = {"land": "merge_policy", "publish": "publish_policy"}
 
 
+def bound(data: Row) -> Row:
+    """The fields whose equality lets a direct command answer an open proposal."""
+    from ..ledger.questions import delivery_terms
+    return dict(data, delivery_mark=digest_of(delivery_terms(data)))
+
+
+def recorded_offer(data: Row) -> Row:
+    """The owner may approve projected prose but must be able to act on the original destination."""
+    from ..ledger.events import recorded
+    offer = recorded(bound(data))
+    if any(offer.get(k) != data.get(k) for k in (
+            "repo", "slug", "host", "target", "remote", "source", "branch", "head", "base", "base_sha", "change_id", "card_id", "fetch")):
+        raise ValueError("The destination, branch or commit cannot be recorded intact. Check the delivery target.")
+    return offer
+
+
 def related(kind: str, prior: Row, new: Row) -> bool:
     if prior["slug"] != new["slug"]:
         return False
@@ -41,7 +57,7 @@ def command(stream: str, data: Row) -> tuple[str, str]:
             if q.end or q.asked.data["kind"] != kind:
                 continue
             proposal = q.asked.data[FIELD[kind]]
-            if SAME[kind](proposal, ledger.events.recorded(data)):
+            if SAME[kind](proposal, bound(data)):
                 return q.asked.id, q.asked.data["digest"]
             if (proposal["repo"], proposal["head"]) == (data["repo"], data["head"]):
                 raise Conflict(f"Answer the open {FIELD[kind]} question {q.asked.id} first.")

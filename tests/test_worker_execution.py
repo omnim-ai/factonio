@@ -18,7 +18,7 @@ from tests._env import BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.foundation import worker_execution as we
+from factonio.foundation import private_text, worker_execution as we
 from tests import worker_execution_replay as replay
 
 COMMAND = PLUGIN_ROOT / "tools" / "report_field.py"
@@ -71,18 +71,31 @@ class TestFieldEvidence(unittest.TestCase):
 
     def test_restricted_material_anywhere_withholds_the_whole_report(self):
         for label, extra in {
-            "barrier": {"a": ["see holdout/one.md"]}, "folded barrier": {"a": "ho\u200bldout/one.md"}, "barrier key": {"holdout": 1},
+            "barrier": {"a": ["see holdout/one.md"]}, "folded barrier": {"a": "ho\u200bldout/one.md"}, "barrier key": {"holdout/one.md": 1},
             "credential": {"a": {"api_key": "synthetic"}}, "numeric credential": {"password": 12345678},
-            "under a credential": {"credentials": {"user": ["synthetic"]}}, "dotted key": {"db.password": "synthetic"},
-            "string tokens": {"refresh_tokens": "synthetic"}, "nested tokens": {"a": [{"accessTokens": {"b": ["synthetic"]}}]},
-            "credential under tokens": {"tokens": {"password": 12345678}}, "tokens under a credential": {"secret": {"tokens": 5}},
-            "token shape": {"a": "ghp_" + "a" * 20}, "folded token": {"a": "g\u200bhp_" + "a" * 20},
-            "host path": {"a": "/home/someone/x"}, "url": {"a": "https://example.invalid/x"}, "path key": {"/etc/passwd": 1},
+            "dotted key": {"db.password": "synthetic"}, "credential under tokens": {"tokens": {"password": 12345678}},
+            "token shape": {"a": "ghp_" + "a" * 20},
+            "URL credential": {"a": "https://example.invalid/x?token=synthetic"},
         }.items():
             with self.subTest(label):
                 self.assertEqual(lookup(report({"total": 7, **PAD, **extra})), ("withheld", ""))
                 self.assertEqual(lookup(report({**PAD, **extra}), "missing"), ("withheld", ""))
-        safe = {"max_tokens": 5, "password": None, "token": "", "has_secret": False, "path": "tests/a.py"}
+        # Hermes's filter does not know these (docs/THREAT_MODEL.md). When it learns one, it moves up.
+        for label, missed in {"under a credential": {"credentials": {"user": ["synthetic"]}}, "string tokens": {"refresh_tokens": "synthetic"},
+                              "nested tokens": {"a": [{"accessTokens": {"b": ["synthetic"]}}]}, "tokens under a credential": {"secret": {"tokens": 5}},
+                              "password key": {"/etc/passwd": 1}}.items():
+            with self.subTest(missed=label):
+                self.assertEqual(lookup(report({"total": 7, **PAD, **missed})), ("found", "7"))
+        # Hermes 1.1.2 learned a token with an invisible character in it. The report follows the Hermes that runs.
+        token = "g\u200bhp_" + "a" * 20
+        expected = ("found", "7") if private_text.for_record(token) == token else ("withheld", "")
+        self.assertEqual(lookup(report({"total": 7, **PAD, "a": token})), expected)
+
+    def test_without_hermes_nothing_is_read_from_a_report(self):
+        with mock.patch.object(private_text, "plugin_host", lambda: None):
+            self.assertEqual((lookup('{"total": 7}'), lookup('{"total": 7}', "missing")), (("withheld", ""),) * 2)
+        safe = {"max_tokens": 5, "password": None, "token": "", "has_secret": False, "path": "tests/a.py",
+                "local": "/home/someone/x", "url": "https://example.invalid/x", "/etc/hosts": 1, "holdout": 1}
         self.assertEqual(lookup(report({"total": 7, **safe})), ("found", "7"))
         counts = {"used_tokens": 0, "tokens": {"input": 5, "output": [0, 1.5]}, "old_tokens": None, "new_tokens": ""}
         self.assertEqual(lookup(report({"total": 7, **counts})), ("found", "7"))
@@ -92,8 +105,8 @@ class TestFieldEvidence(unittest.TestCase):
         raw = report({"a": {"b": 1}, "a.b": 2, "used_tokens": 3})
         self.assertEqual([lookup(raw, key) for key in ("a.b", "$.a", "used_tokens")],
                          [("found", "2"), ("absent", ""), ("found", "3")])
-        for key, status in (("", "unsupported"), (" \t", "unsupported"), ("\udc80", "unsupported"), ("holdout", "withheld"),
-                            ("api_key", "withheld"), ("/etc/passwd", "withheld")):
+        for key, status in (("", "unsupported"), (" \t", "unsupported"), ("\udc80", "unsupported"), ("holdout", "absent"),
+                            ("api_key", "withheld"), ("/etc/passwd", "absent"), ("/etc/hosts", "absent"), ("holdout/one.md", "withheld")):
             self.assertEqual(lookup(raw, key), (status, ""), key)
 
     def test_limits_and_unsupported_shapes_refuse_instead_of_clipping(self):
@@ -119,8 +132,8 @@ class TestFieldEvidence(unittest.TestCase):
 
 class TestReportFieldCommand(unittest.TestCase):
     def run_command(self, raw: bytes, *argv: str) -> tuple[int, str, str]:
-        with isolated_hermes_home() as home:  # any directory but the plugin's, and no site-packages
-            done = subprocess.run([sys.executable, "-S", "-B", str(COMMAND), *argv], input=raw, capture_output=True, cwd=home,
+        with isolated_hermes_home() as home:  # any directory but the plugin's
+            done = subprocess.run([sys.executable, "-B", str(COMMAND), *argv], input=raw, capture_output=True, cwd=home,
                                   timeout=60, check=False)
         return done.returncode, done.stdout.decode("utf-8"), done.stderr.decode("utf-8")
 

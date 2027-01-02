@@ -15,7 +15,8 @@ from ..foundation.store_kanban import WORKSTREAM_SELECT, open_board_ro, query_wo
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
-from ..ledger.events import Cause, stored_text
+from ..foundation.private_text import for_record
+from ..ledger.events import Cause
 from ..ledger.questions import Conflict, Question, questions
 from ..ledger.reviews import KIND
 from ..ledger.store import review_versions
@@ -103,7 +104,7 @@ def _line(name: str, verdict: str, meta: Row) -> str:
     if len(parts) > 3:
         quoted.append(f"and {len(parts) - 3} more.")
     detail = " ".join(quoted) or "No finding text is available."
-    text = stored_text(f"{name} · {'Rejected' if verdict == 'reject' else 'Inconclusive'}: {detail}", "worker")
+    text = for_record(f"{name} · {'Rejected' if verdict == 'reject' else 'Inconclusive'}: {detail}")
     return re.sub(r"[a-fA-F0-9]{40,64}", lambda m: m[0][:8], "\n".join(" ".join(line.split()) for line in text.splitlines()))
 
 
@@ -256,12 +257,20 @@ def _read(stream: str, *, local: bool, retired: dict[tuple[str, str], str] | Non
         raise StateUnknown(_UNKNOWN, stream) from exc
 
 
+def _pins(f: Row) -> Row:
+    """Without the words shown to the owner: the round, its reports and each reviewer's id and brief name the originals."""
+    return {**{k: v for k, v in f.items() if k not in ("findings", "failing", "review_reason")},
+            "reruns": {rid: attempt["attempt"] for rid, attempt in f["reruns"].items()}}
+
+
 def _same(old: Row, new: Row) -> bool:
     # The round selector proves the publication link. Only specialist terms also pin the target itself.
+    if old.get("deciding_reports") != new.get("deciding_reports"):
+        return False
     if old["after"] == "accept_review" and old["review"] == new["review"]:
         # A take-back stays available while this exact acceptance still clears the gate.
         return True
-    return old == dict(new, after=old["after"], change_id=old["change_id"], before_publication=old["before_publication"])
+    return _pins(old) == _pins(dict(new, after=old["after"], change_id=old["change_id"], before_publication=old["before_publication"]))
 
 
 def _withdraw(q: Question, successor: str | None = None) -> New:
@@ -292,7 +301,7 @@ def authorize(q: Question, choice: dict[str, str], events: list[Event]) -> Row:
     stream, data = q.asked.stream, q.asked.data
     require_active_board(stream, events)
     f = data["facts"]
-    if ledger.events.recorded(terms(f)) != q.terms() or not any(_same(f, live) for live in _read(stream, local=False)):
+    if not any(_same(f, live) for live in _read(stream, local=False)):
         ledger.append(stream, lambda current: [_withdraw(q)] if events == current else [])
         raise Conflict(_MOVED)
     if choice["id"].startswith("retry_"):
@@ -366,15 +375,17 @@ class SpecialistAttempt:
         return "attempt"
 
     def perform(self, step: str) -> str:
+        from ..config.config.settings import digest_matches, private_digest
         f, rid = self.asked.data["facts"], self.request.data["reviewer"]
+        note = self.decision.data["note"]
+        why = note or "Owner requested a fresh review."
+        mark = self.decision.data["note_mark"] if note and "note_mark" in self.decision.data else private_digest(why)
         request = parse_request(dict(repo=f["slug"], workstream=self.asked.stream, unit=f["unit"], change_id=f["change_id"],
                                      reviewer_id=rid, round_id=f["round"], expected_attempt=f["reruns"][rid]["attempt"],
-                                     idempotency_key=self.request.id, why=self.decision.data["note"] or "Owner requested a fresh review."))
+                                     idempotency_key=self.request.id, why=why), why_mark=mark)
         try:
-            import hashlib
-            key = hashlib.sha256(self.request.id.encode()).hexdigest()
             started = any(e.type == "action.requested" and e.data["kind"] == "specialist_card"
-                          and e.data["key"] == key for e in ledger.read(self.asked.stream))
+                          and digest_matches(e.data["key"], self.request.id) for e in ledger.read(self.asked.stream))
             if not started and not any(_same(f, live) for live in _read(self.asked.stream, local=False)):
                 raise ValueError(_MOVED)
             self.result = facade().review_rerun(request, "human", None, None, dict(f["review"], unit=f["unit"]))

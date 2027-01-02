@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from ..foundation.vocabulary import (  # re-exports: barrier helpers and trail vocabularies live in `vocabulary`
         AUDIT_FINDING_KINDS as AUDIT_FINDING_KINDS,
         GATE_LOOSENING_TOKENS as GATE_LOOSENING_TOKENS,
-        HOLDOUT_RE as HOLDOUT_RE,
         HOLDOUT_REDACTED as HOLDOUT_REDACTED,
         RECALL_CATEGORIES as RECALL_CATEGORIES,
         StateUnknown as StateUnknown,
@@ -25,9 +24,7 @@ if TYPE_CHECKING:
         contains_holdout_reference as contains_holdout_reference,
         fold_text as fold_text,
         fold_text_plain as fold_text_plain,
-        has_holdout_reference as has_holdout_reference,
         norm_token_text as norm_token_text,
-        redact_holdout_text as redact_holdout_text,
         scrub_loosening_hints as scrub_loosening_hints,
         scrub_public as scrub_public,
     )
@@ -114,21 +111,17 @@ if TYPE_CHECKING:
     _publications = publications
     _GATE_LOOSENING_TOKENS = GATE_LOOSENING_TOKENS
     _norm_token_text = norm_token_text
-    _HOLDOUT_RE = HOLDOUT_RE
     _HOLDOUT_REDACTED = HOLDOUT_REDACTED
     _recall_fold = fold_text
     _recall_fold_plain = fold_text_plain
-    _recall_has_holdout = has_holdout_reference
-    _recall_redact_text = redact_holdout_text
 else:
     __getattr__ = lazy_exports(globals(), {
         "..config.config": "PLUGIN_ID WORKSTREAM_MODES get_root_hermes_home_path normalize_repo",
-        "..foundation.vocabulary": "AUDIT_FINDING_KINDS GATE_LOOSENING_TOKENS HOLDOUT_RE HOLDOUT_REDACTED "
+        "..foundation.vocabulary": "AUDIT_FINDING_KINDS GATE_LOOSENING_TOKENS HOLDOUT_REDACTED "
         "RECALL_CATEGORIES StateUnknown TRAIL_PHASES TRAIL_SIGNALS contains_holdout_reference fold_text fold_text_plain "
-        "has_holdout_reference norm_token_text redact_holdout_text scrub_loosening_hints scrub_public "
-        "_GATE_LOOSENING_TOKENS=GATE_LOOSENING_TOKENS _norm_token_text=norm_token_text _HOLDOUT_RE=HOLDOUT_RE "
-        "_HOLDOUT_REDACTED=HOLDOUT_REDACTED _recall_fold=fold_text _recall_fold_plain=fold_text_plain "
-        "_recall_has_holdout=has_holdout_reference _recall_redact_text=redact_holdout_text",
+        "norm_token_text scrub_loosening_hints scrub_public "
+        "_GATE_LOOSENING_TOKENS=GATE_LOOSENING_TOKENS _norm_token_text=norm_token_text "
+        "_HOLDOUT_REDACTED=HOLDOUT_REDACTED _recall_fold=fold_text _recall_fold_plain=fold_text_plain",
         "..ledger.checks": "all_runs checked_streams runs summary _checked_streams=checked_streams _check_runs=runs _all_check_runs=all_runs "
         "_check_summary=summary",
         "..ledger.publications": "publications _publications=publications",
@@ -170,7 +163,6 @@ __all__ = [
     "DEFAULT_LIMIT",
     "DecisionNotFoundError",
     "GATE_LOOSENING_TOKENS",
-    "HOLDOUT_RE",
     "HOLDOUT_REDACTED",
     "IdempotencyConflictError",
     "LiveCheckTracker",
@@ -192,7 +184,6 @@ __all__ = [
     "get_decision",
     "get_root_hermes_home_path",
     "governing_decisions_from_trail",
-    "has_holdout_reference",
     "log_decision",
     "log_decision_idempotent",
     "log_decision_once",
@@ -208,7 +199,6 @@ __all__ = [
     "read_live_check_progress",
     "recall_decisions",
     "record_transition",
-    "redact_holdout_text",
     "render_recall_markdown",
     "render_recall_text",
     "render_trail_audit_markdown",

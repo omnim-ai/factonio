@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import hashlib
 import io
 import json
 import os
@@ -19,7 +18,8 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import approve_harness
+from tests._harness_fixtures import approve_harness, old_digest
+from factonio.config.config.settings import private_digest
 from tests._harness_fixtures import (
     _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_cli_json, approve_test_repo, as_v2_manifest,
     fake_env_runner, harness_cli,
@@ -161,7 +161,7 @@ class TestCommandDigest(unittest.TestCase):
             {"name": "traces", "kind": "o11y_check", "command": "make traces", "optional": False,
              "report": {"parser": "otel_traces", "path": "build/traces.json", "required_attributes": ["service.name"],
                         "required_events": [{"name": "ready", "attributes": ["k"]}]}}]}
-        self.assertEqual(compute_harness_command_digest(legacy)[0],
+        self.assertEqual(old_digest(compute_harness_command_digest(legacy)),
                          "b7f172c1353b90f12281a16a009e8bad0692e1c164992e2717eb21d74cc6ff46")
         from tests.test_journey_contracts import hook, journey, report
 
@@ -215,7 +215,7 @@ class TestCommandDigest(unittest.TestCase):
         digest, commands = compute_harness_command_digest(MANIFEST)
         canonical = json.dumps({"schema_version": 1, **commands}, sort_keys=True, separators=(",", ":"),
                                ensure_ascii=True)
-        self.assertEqual(digest, hashlib.sha256(canonical.encode("ascii")).hexdigest())
+        self.assertEqual(digest, private_digest(canonical.encode("ascii")))
         md_digest, md_commands = compute_harness_command_digest(None, MD_ONLY)
         self.assertEqual((md_commands["doctor"], md_commands["hooks"]), (["true"], ["make lint"]))
         self.assertNotEqual(md_digest, compute_harness_command_digest(None, None)[0])
@@ -301,11 +301,11 @@ class TestReportApproval(unittest.TestCase):
         from factonio.harness.approval import read_live_harness
 
         self.assertNotIn("hook_reports", extract_harness_commands(MANIFEST))
-        self.assertEqual(compute_harness_command_digest(MANIFEST)[0], REPORT_FREE_MANIFEST_DIGEST)
+        self.assertEqual(old_digest(compute_harness_command_digest(MANIFEST)), REPORT_FREE_MANIFEST_DIGEST)
         manifest, md = read_live_harness(PLUGIN_ROOT)
         digest, commands = compute_harness_command_digest(manifest, md)
         self.assertEqual(commands["hook_reports"], DOGFOOD_HOOK_REPORTS)
-        self.assertEqual(digest, DOGFOOD_DIGEST)
+        self.assertEqual(old_digest((digest, commands)), DOGFOOD_DIGEST)
 
     def test_adding_changing_or_removing_a_report_moves_the_digest(self):
         from factonio.harness import compute_harness_command_digest, extract_harness_commands
@@ -335,7 +335,7 @@ class TestReportApproval(unittest.TestCase):
         from factonio.harness import compute_harness_command_digest, extract_harness_commands
 
         # Pinned before `required_attributes` existed: undeclared, every existing report keeps its canonical bytes.
-        self.assertEqual(compute_harness_command_digest(_with_report(MANIFEST))[0],
+        self.assertEqual(old_digest(compute_harness_command_digest(_with_report(MANIFEST))),
                          "fe6202248d2a53daabb86e461712d64adf01740dda1e48219c0351d787f94ff8")
 
         def traces(**report: Any) -> dict[str, Any]:
@@ -366,8 +366,8 @@ class TestReportApproval(unittest.TestCase):
 
         # Both digests were 7dd8671e... while the default was 0: an explicit 0 keeps its approval, an omitted
         # key now canonicalizes to null (one-time re-approval).
-        explicit = compute_harness_command_digest(health(thresholds={"max_dry_failed": 0}))[0]
-        self.assertEqual(explicit, "7dd8671ecf407518bf1ef9b5110f9693a98031513092ed3ab1f25c4a8542ccc0")
+        explicit, commands = compute_harness_command_digest(health(thresholds={"max_dry_failed": 0}))
+        self.assertEqual(old_digest((explicit, commands)), "7dd8671ecf407518bf1ef9b5110f9693a98031513092ed3ab1f25c4a8542ccc0")
         implicit = compute_harness_command_digest(health())[0]
         self.assertNotEqual(implicit, explicit)
         self.assertEqual(implicit, compute_harness_command_digest(health(thresholds={"max_dry_failed": None}))[0])
@@ -1171,14 +1171,18 @@ class TestHardenedBoundaries(unittest.TestCase):
             data = home / "plugin-data" / "factonio"
             moved = target / "factonio"
             data.rename(moved)
-            snapshot = {p.name: p.read_bytes() for p in moved.iterdir()}
+            def snapshot_store():
+                return {p.relative_to(moved): p.stat() if p.is_dir() or p.parent.name == "digest-key" else p.read_bytes()
+                        for p in moved.rglob("*")}
+
+            snapshot = snapshot_store()
             data.symlink_to(moved, target_is_directory=True)
             self._assert_store_refused(home, repo, marks)
             data.unlink()
             data.mkdir()
             (data / "ledger.db").symlink_to(moved / "ledger.db")
             self._assert_store_refused(home, repo, marks)
-            self.assertEqual({p.name: p.read_bytes() for p in moved.iterdir()}, snapshot)
+            self.assertEqual(snapshot_store(), snapshot)
             self.assertEqual([p.name for p in data.iterdir()], ["ledger.db"])  # no lock or temp file
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
@@ -1609,6 +1613,7 @@ class TestApproveDryRunWritesNothing(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
             store = _store_path(home)
+            private_digest(b"")  # Provision the home's key before measuring approval writes.
             fresh = self.assert_dry_run_unwritten(home, repo)
             self.assertEqual(_approval_events(), [])
             real = approve_cli_json(self, str(repo))

@@ -117,7 +117,7 @@ class TestPluginRegistration(unittest.TestCase):
             self.assertEqual(registered, set(manifest.provides_hooks))
             self.assertEqual(set(manifest.provides_hooks), {
                 "on_kanban_dispatch_tick", "kanban_task_blocked", "kanban_task_completed", "on_kanban_worker_exited",
-                "pre_tool_call", "pre_llm_call", "post_compaction", "post_api_request"})
+                "pre_tool_call", "transform_tool_result", "pre_llm_call", "post_compaction", "post_api_request"})
             # 4b. The merge/publish policy gate is live: other tools pass, an unapproved `ask` merge is vetoed.
             self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={}), [])
             vetoes = mgr.invoke_hook("pre_tool_call", tool_name="factonio_land_change", args={"repo": "acme/x"})
@@ -128,7 +128,8 @@ class TestPluginRegistration(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker123"}):
                 vetoes = mgr.invoke_hook("pre_tool_call", tool_name="kanban_complete", args=leak)
                 self.assertEqual([v["action"] for v in vetoes], ["block"])
-                self.assertIn("[redacted]", vetoes[0]["message"])
+                self.assertIn("withhold the whole field", vetoes[0]["message"])
+                self.assertNotIn("s1.md", vetoes[0]["message"])
                 self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="kanban_complete", args=clean), [])
             self.assertEqual(mgr.invoke_hook("post_approval_response", pattern_key="plugin_rule:x", choice="once"), [])
             self.assertIn("factonio:retro", mgr._automation_blueprints)
@@ -277,7 +278,7 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         manifest = self._manifest()
         self.assertEqual(manifest["provides_hooks"], [
             "on_kanban_dispatch_tick", "kanban_task_blocked", "kanban_task_completed", "on_kanban_worker_exited",
-            "pre_tool_call", "pre_llm_call", "post_compaction", "post_api_request"])
+            "pre_tool_call", "transform_tool_result", "pre_llm_call", "post_compaction", "post_api_request"])
         self.assertEqual(len(manifest["provides_tools"]), 23)
         self.assertEqual(len(set(manifest["provides_tools"])), 23)
         for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_land_change",
@@ -1781,7 +1782,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.foundation.vocabulary import DESIGN_PROVIDERS, LEGACY_DESIGN_PROVIDERS
 
         manifest = self._manifest()
-        self.assertEqual(manifest["requires_hermes"], ">=0.23.0")
+        self.assertEqual(manifest["requires_hermes"], ">=1.1.0")
         schema = manifest["config_schema"]["design_provider"]
         self.assertEqual(schema["default"], "hermes")
         self.assertEqual(schema["choices"], ["hermes", "claude-design", "off"])
@@ -1952,6 +1953,8 @@ class TestUnsupportedPlatform(unittest.TestCase):
         from contextlib import redirect_stderr, redirect_stdout
         ctx, msg, body = mock.Mock(spec=["register_cli_command"]), "unsupported host", '{\n  "ok": false,\n  "error": "unsupported host"\n}\n'
         with mock.patch.object(factonio, "UNSUPPORTED_PLATFORM_ERROR", msg), self.assertLogs("factonio", "ERROR") as logs:
+            from tests._env import bind_filter
+            bind_filter(ctx)
             factonio.register(ctx)
         (name,), kw = ctx.register_cli_command.call_args
         self.assertEqual((logs.output, name, kw["help"], kw["description"]), ([f"ERROR:factonio:{msg}"], "factonio", msg, msg))

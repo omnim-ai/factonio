@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Optional, Sequence
 
-from ..foundation.private_text import review_text
+from ..foundation.private_text import for_reader
 from ..foundation.vocabulary import WITHHELD_BARRIER, hidden_names
 from ..verification.findings_ledger import recorded_severity
-from .served import served_text
+from .served import preview
 
 FINDING_MAX_CHARS = 280
 # A recorded finding's own statement, by what recorded it; a Behavior Check serves only its symptom fields.
@@ -31,8 +31,8 @@ def finding_texts(items: Any, roots: Sequence[str], *, behavior: bool = False) -
         if recorded_severity(item) != "blocking":
             continue
         said = _statement(item, behavior)
-        safe = review_text(said, hidden_names(item, ())) if said else WITHHELD_BARRIER
-        line = None if safe == WITHHELD_BARRIER else served_text(safe, FINDING_MAX_CHARS, roots)
+        safe = for_reader(said, names=hidden_names(item, ())) if said else WITHHELD_BARRIER
+        line = preview(safe, FINDING_MAX_CHARS)
         if line is not None:
             out.append(line)
     return out

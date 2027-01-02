@@ -10,16 +10,16 @@ from typing import Any, Mapping, Optional
 from .. import ledger
 from ..arena.arena.manifests import runs_root
 from ..config.config import design_dir_path, live_plan_approval, resolve_design_provider
-from ..config.config.settings import private_digest
+from ..config.config.settings import digest_matches, private_digest
 from ..foundation.confined_fs import observed_absent, read_confined
 from ..foundation.run_files import DOCUMENT_MAX_BYTES
 from ..foundation.store_kanban import WORKSTREAM_SELECT, query_workstream_cards, read_task_row, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, barrier_text, hidden_names
+from ..foundation.private_text import for_reader
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
 from ..ledger.builds import builds
 from ..ledger.observations import design_assignments, handoff, observations
 from ..ledger.questions import questions
-from ..verification.decision_host import terms_digest
 from ..verification.plan_review import (
     AUTO, CANDIDATE, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, PlanUnavailable, Producer, due_design,
     linked_design, newest_completed,
@@ -60,7 +60,7 @@ def _files(stream: str, design: DesignFacts) -> dict[str, Any]:
                 limit = DOCUMENT_MAX_BYTES if path == directory / "DESIGN.md" else _PICTURE_MAX_BYTES
                 data = read_confined(root, str(path.relative_to(root)), limit + 1)
                 if len(data) > limit:
-                    raise PlanRefused(f"The Design file {barrier_text(name, hidden_names([name], restricted_scenario_names(stream)))} is larger "
+                    raise PlanRefused(f"The Design file {for_reader(name, restricted_scenario_names(stream))} is larger "
                                       f"than {limit >> 20} MB. Make it smaller, then hand over the Design again.")
                 if path == directory / "DESIGN.md" and not data.strip():
                     raise PlanRefused("Write a nonblank DESIGN.md before handing over the Design.")
@@ -71,8 +71,7 @@ def _files(stream: str, design: DesignFacts) -> dict[str, Any]:
         raise PlanRefused("Write the Design files before handing over the Design.") from exc
     if "DESIGN.md" not in files:
         raise PlanRefused(f"Design Card {design.card_id} needs its own readable DESIGN.md.")
-    hidden = hidden_names(list(files), restricted_scenario_names(stream))
-    return dict(files=terms_digest(files), names=[barrier_text(name, hidden) for name in sorted(files)])
+    return files
 
 
 def record_design(card_id: str, run_id: int) -> None:
@@ -84,9 +83,20 @@ def record_design(card_id: str, run_id: int) -> None:
     stream, design = row["workstream"], _assignment(asked, row["status"])
     data = dict(kind="design", card_id=card_id, run_id=run_id, seq=row["seq"], created_at=row["created_at"],
                 repository=asked["repository"], unit=None, version=design.version, key=design.key, role=design.kind, arena=design.arena_id)
-    if design.kind != CANDIDATE:
-        data.update(_files(stream, design))
-    ledger.append(stream, lambda events: handoff(events, data, closed=row["status"] in INACTIVE_CARD_STATUSES))
+    files = _files(stream, design) if design.kind != CANDIDATE else {}
+    if files:
+        hidden = restricted_scenario_names(stream)
+        data.update(files=private_digest(files),
+                    names=[for_reader(name, hidden) for name in sorted(files)])
+
+    def submit(events: list[ledger.Event]) -> list[ledger.New]:
+        prior = next((e.data for e in observations(events, "design") if e.data["card_id"] == card_id), None)
+        if files and prior and digest_matches(prior.get("files"), files):
+            data.update(files=prior["files"], names=prior["names"])  # replay only, never written again
+        mark = private_digest({k: v for k, v in data.items() if k != "names"})
+        return handoff(events, data, original_mark=mark, closed=row["status"] in INACTIVE_CARD_STATUSES)
+
+    ledger.append(stream, submit)
 
 
 def _designs(events: list[ledger.Event], version: str = "", pending: list[dict[str, Any]] | None = None) -> list[DesignFacts]:
@@ -105,7 +115,7 @@ def _designs(events: list[ledger.Event], version: str = "", pending: list[dict[s
 
 def _identity(events: list[ledger.Event], design: DesignFacts) -> dict[str, Any]:
     event = next(e for e in observations(events, "design") if e.data["card_id"] == design.card_id)
-    if _files(event.stream, design)["files"] != event.data["files"]:
+    if not digest_matches(event.data["files"], _files(event.stream, design)):
         raise PlanRefused("The Design files changed after handoff. Start a new Design.")
     return {k: event.data[k] for k in ("card_id", "run_id", "version", "key", "files", "names")}
 

@@ -19,7 +19,7 @@ tags:
   - kanban
   - verification
   - automation
-requires_hermes: ">=0.23.0"
+requires_hermes: ">=1.1.0"
 provides_tools:
   - factonio_add_repo
   - factonio_update_repo
@@ -50,6 +50,7 @@ provides_hooks:
   - kanban_task_completed
   - on_kanban_worker_exited
   - pre_tool_call
+  - transform_tool_result
   - pre_llm_call
   - post_compaction
   - post_api_request

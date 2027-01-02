@@ -30,6 +30,19 @@ HAND_VERIFY_MD = (
 )
 
 
+def old_digest(result):
+    """Keep the pins for legacy command bytes; new approvals must bind those bytes with the local key."""
+    import hashlib
+    from factonio.config.config.settings import private_digest
+    from factonio.harness.approval import commands_match
+    digest, commands = result
+    payload = {"schema_version": 1, **commands}
+    old = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if digest != private_digest(payload) or not commands_match(old, commands):
+        raise AssertionError("the new or historical command binding is broken")
+    return old
+
+
 def _git(repo: Path, *args: str) -> str:
     """``git`` in ``repo``, never redirected by an inherited ``GIT_DIR``-style variable (a caller's Git hook)."""
     from factonio.foundation.git_cli import clean_git_env

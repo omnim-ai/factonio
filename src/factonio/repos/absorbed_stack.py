@@ -239,7 +239,7 @@ def settle_absorbed_children(entry: EntryLookup, repo_spec: str, change_id: Any,
     try:
         discovered = _discover(entry, change_id, res)
     except _DISCOVERY_ERRORS as exc:
-        logger.warning("factonio: absorbed-stack lookup for #%s skipped: %s", change_id, exc)
+        logger.warning("factonio: absorbed-stack lookup for #%s skipped: %s", change_id, type(exc).__name__)
         return
     if discovered is None:
         return
@@ -249,7 +249,7 @@ def settle_absorbed_children(entry: EntryLookup, repo_spec: str, change_id: Any,
         try:
             outcome = _settle_one(found, repo_spec, parent_row, parent, number, tracked, actor)
         except _CHILD_ERRORS as exc:
-            logger.warning("factonio: absorbed Change #%s left unsettled: %s", number, exc)
+            logger.warning("factonio: absorbed Change #%s left unsettled: %s", number, type(exc).__name__)
             continue
         if outcome is not None:
             settled.append(outcome)

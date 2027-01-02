@@ -18,7 +18,6 @@ from typing import Any, Mapping, Optional
 from ..config.config import WORKER_PROFILE, list_repos
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
 from ..summaries import enqueue_best_effort, kick_drainer_if_pending, resolve_explicit_summary_model
-from ..foundation.vocabulary import scrub_public
 
 logger = logging.getLogger("factonio.summary_hooks")
 
@@ -78,7 +77,7 @@ def _guarded(handler: Any, kwargs: Mapping[str, Any]) -> Optional[str]:
     try:
         return handler(kwargs)
     except Exception as exc:
-        logger.debug("factonio summary hook %s skipped: %s", getattr(handler, "__name__", handler), exc)
+        logger.debug("factonio summary hook %s skipped: %s", getattr(handler, "__name__", handler), type(exc).__name__)
         return None
 
 
@@ -163,7 +162,7 @@ def on_arena_evaluated(event: Mapping[str, Any]) -> None:
     `needs_attention` Arena (failed / cancelled card, or an untrusted judge outcome)."""
     if event.get("status") != "needs_attention":
         return
-    advisories = [scrub_public(a) for a in event.get("advisories") or [] if isinstance(a, str)]
+    advisories = [a for a in event.get("advisories") or [] if isinstance(a, str)]
     for task_id, role, status in _arena_attention_cards(event):
         enqueue_best_effort("card_attention", task_id,
                             {"event": "arena_needs_attention", "title": event.get("title"), "phase": event.get("target"),
@@ -179,4 +178,4 @@ def on_dispatch_tick_drain(**kwargs: Any) -> None:
     try:
         kick_drainer_if_pending()
     except Exception as exc:
-        logger.debug("factonio summary drainer kick skipped: %s", exc)
+        logger.debug("factonio summary drainer kick skipped: %s", type(exc).__name__)

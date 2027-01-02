@@ -700,6 +700,20 @@ def preflight_card_creation(workstream: str, board: Optional[str] = None) -> Non
         check_card_creation(conn, workstream)
 
 
+_NOTICE_TEXT: list[Callable[[Any], Any]] = []
+
+
+def register_notice_text(project: Callable[[Any], Any]) -> None:
+    _NOTICE_TEXT[:] = [project]
+
+
+def notice_text(text: str) -> str:
+    """Hermes quotes the title and completion handoff, never the Card body."""
+    if not _NOTICE_TEXT:
+        raise CardStateUnknown("Cannot prepare the Card's notification.")
+    return str(_NOTICE_TEXT[0](text))
+
+
 def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Optional[str] = None,
                            resume_of: Optional[str] = None, pause_hold: bool = False, fence: Optional[Callable[[Any, str], None]] = None, **kwargs: Any) -> str:
     """Hermes ``kanban_db.create_task`` for one Workstream (Hermes spells the kwarg ``tenant``): the only Card
@@ -721,6 +735,13 @@ def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Opti
     card = {**{k: kwargs.get(k) for k in ("title", "skills", "body")}, "parents": list(kwargs.get("parents") or ())}
     _require_card_creation(conn, workstream, resume_of=resume_of, pause_hold=pause_hold, card=card)
     _refuse_earlier_key(conn, kwargs.get("idempotency_key"))
+    if "title" in kwargs:
+        # The phase stamp routes the Card even when no prose may be shown.
+        stamp, space, label = kwargs["title"].partition(" ")
+        if space and stamp in {"[define]", "[design]", "[build]", "[verify]", "[assess]", "[pause]"}:
+            kwargs["title"] = f"{stamp} {notice_text(label)}"[:120]
+        else:
+            kwargs["title"] = notice_text(kwargs["title"])[:120]
     exempt = pause_hold or resume_of is not None  # both act on a recorded pause's board
     if fence is None and (exempt or not _CARD_ORIGIN):
         task_id = kb.create_task(conn, tenant=workstream, **kwargs)

@@ -21,7 +21,7 @@ from ..foundation.validators import (
     require_clean_str, validate_branch_field, validate_change_id, validate_decision_id, validate_idempotency_key,
     validate_unit_slug, validate_workstream_slug,
 )
-from ..foundation.vocabulary import SENSITIVE_TEXT_RE, WITHHELD_SENSITIVE
+from ..foundation.private_text import for_record
 from .retry_charges import fresh_used
 from .retry_assessment import decision_effect, early_wait, repeat_reason
 from .rounds import MAX_RERUN_WHY_CHARS, RoundCard, RoundRecord, RoundSubject, subject_rounds
@@ -52,6 +52,8 @@ class RerunRequest:
 
     def terms(self, unit: Optional[str], slug: str) -> dict[str, Any]:
         """What an idempotency key is bound to besides the public reason and the origin, for the resolved ``unit``."""
+        if not self.why_sha256:
+            raise ValueError("The original rerun reason is not pinned.")
         return {"repo": slug, "workstream": self.workstream, "unit": unit, "change_id": self.change_id,
                 "reviewer_id": self.reviewer_id, "round_id": self.round_id, "expected_attempt": self.expected_attempt,
                 "why_sha256": self.why_sha256}
@@ -67,18 +69,16 @@ def _change_id(value: Any) -> int | str:
     return validate_change_id(value)
 
 
-def _why(value: Any) -> tuple[str, str]:
-    """Public reason and the private fingerprint bound into the recorded request terms."""
-    from ..config.config.settings import private_digest
-
+def _why(value: Any) -> str:
+    """The public reason; the submitting edge supplies the original's mark separately."""
     require_clean_str(value, "why", non_empty=True)
     text = str(value).strip()
     if len(text) > MAX_RERUN_WHY_CHARS:
         raise ValueError(f"why must be 1 to {MAX_RERUN_WHY_CHARS} characters long")
-    return SENSITIVE_TEXT_RE.sub(WITHHELD_SENSITIVE, text)[:MAX_RERUN_WHY_CHARS], private_digest(text)
+    return str(for_record(text)[:MAX_RERUN_WHY_CHARS])
 
 
-def parse_request(args: Mapping[str, Any]) -> RerunRequest:
+def parse_request(args: Mapping[str, Any], *, why_mark: str = "") -> RerunRequest:
     """The whole request; ``ValueError`` on an unknown, missing or mistyped field (nothing is coerced)."""
     unknown = sorted(str(k) for k in args if k not in REQUEST_FIELDS)
     if unknown:
@@ -90,12 +90,12 @@ def parse_request(args: Mapping[str, Any]) -> RerunRequest:
     if type(attempt) is not int or attempt < 1:
         raise ValueError("expected_attempt must be a positive integer")
     unit, key = args.get("unit"), args.get("idempotency_key")
-    why, why_sha256 = _why(args.get("why"))
+    why = _why(args.get("why"))
     return RerunRequest(
         repo=str(args["repo"]).strip(), workstream=validate_workstream_slug(args.get("workstream")),
         unit=None if unit is None else validate_unit_slug(unit), change_id=_change_id(args.get("change_id")),
         reviewer_id=reviewer, round_id=validate_decision_id(args.get("round_id"), "round_id"), expected_attempt=attempt,
-        why=why, why_sha256=why_sha256, idempotency_key=None if key is None else validate_idempotency_key(key))
+        why=why, why_sha256=why_mark, idempotency_key=None if key is None else validate_idempotency_key(key))
 
 
 # --- Unchanged inputs --------------------------------------------------------------------------------------------------

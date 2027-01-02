@@ -179,7 +179,7 @@ class TestReplacementCore(unittest.TestCase):
             *((r"^resources\[1\]\.capacity is invalid", self.body(ok, {"name": "a", "capacity": v}))
               for v in (0, -1, 4097, True, 1.0, "1", None, float("nan"), float("inf"), 10**400)),
             (r"^resources\[1\]\.name repeats", self.body(ok, ok)),
-            (r"^resources\[1\]\.name uses a reserved word", self.body(ok, {"name": "holdout_x", "capacity": 1})),
+            (r"^resources\[1\]\.name is invalid", self.body(ok, {"name": "holdout/x", "capacity": 1})),
         ]
         for message, body in cases:
             with self.subTest(message, body=repr(body)[:60]), self.assertRaisesRegex(rp.InvalidReplacement, message) as caught:
@@ -228,6 +228,8 @@ class TestReplacementCore(unittest.TestCase):
         with self.assertRaisesRegex(ResourceError, "no longer defines"):
             self.check(self.request({}), {"lost": [Ticket(1, 1)]})
         with self.assertRaisesRegex(ResourceError, "reserved word"):
+            self.check(self.request({}), current={"a": 1, "holdout/x": 1})
+        with self.assertRaises(rp.ReplacementConflict):
             self.check(self.request({}), current={"a": 1, "holdout": 1})
 
 

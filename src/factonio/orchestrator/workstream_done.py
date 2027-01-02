@@ -16,13 +16,14 @@ from typing import Any, Callable, Mapping, NamedTuple, Never, Optional, Sequence
 
 from ..foundation.store_kanban import WorkstreamOnOtherBoard, open_kanban_ro, real_board_path, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import StateUnknown, scrub_public
+from ..foundation.private_text import for_record
+from ..foundation.vocabulary import StateUnknown
 from ..metrics import thread_cards
 from ..metrics.workstream_closure import manual_done_decision, owed_changes
 from .. import ledger
 from ..foundation import host_bindings
 from ..foundation.validators import validate_idempotency_key
-from ..verification.decision_host import terms_digest
+from ..config.config.settings import digest_matches, private_digest
 from .change_looks import look
 from .common import digest_of
 from .pause_actions import require_archive_board
@@ -126,11 +127,12 @@ def _missing_start(name: str, path: Path, res: dict[str, Any]) -> Never:
 def _check_key(key: str | None, request: str, res: dict[str, Any], reviewed: bool) -> None:
     if key is None:
         return
-    prior = next((e for e in ledger.commands(["done"]) if e.key == key), None)
+    prior = next((e for e in ledger.commands(["done"]) if e.key and e.key.startswith("done:") and digest_matches(e.key[5:], {"key": key})), None)
     if prior and prior.stream == res["workstream"] and prior.data.get("request") == request:
         raise _Settled({**res, "ok": True, "done": True, "decision_id": prior.id,
                         **({"replayed": True} if reviewed else {})})
-    if prior:
+    from ..verification.decision_host import terms_digest
+    if prior or ledger.key_used("done:" + terms_digest({"key": key})):
         raise ledger.KeyReused("That idempotency key already names another request.")
 
 
@@ -164,12 +166,13 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
         require_archive_board(clean, str(path), _ACTION)
         unread = look(clean)
         from ..config.config import kanban_spawn_lock
-        key = None if idempotency_key is None else "done:" + terms_digest({"key": validate_idempotency_key(idempotency_key)})
+        pin = {} if idempotency_key is None else {"key": validate_idempotency_key(idempotency_key)}
+        key = "done:" + private_digest(pin) if pin else None
 
         with kanban_spawn_lock(resolve_kanban_db_path(board)):
             if not ledger.read(clean):  # Never create a ledger to check Done.
                 _missing_start(clean, path, res)
-            decide = _decide(res, clean, path, key, request, reviewed)
+            decide = _decide(res, clean, path, pin.get("key"), request, reviewed)
             stored = host_bindings.record_command(clean, "done", who, decide, note=clean_why or "", key=key)
     except _Settled as settled:
         return {**settled.result, "error": settled.result["error"] + unread} if settled.result["open_unit_keys"] else settled.result
@@ -231,7 +234,7 @@ def mark_reviewed_done(entries: Sequence[Mapping[str, Any]], checks: Checks) -> 
         try:
             outcome, reason, decision_id = _reviewed_outcome(entry, checks)
         except Exception as exc:  # one target's failure is its own; its commit may have happened, so nothing is claimed
-            logging.getLogger("factonio.orchestrator").warning("factonio mark Done of %s not confirmed: %s", scrub_public(entry["workstream"]), type(exc).__name__)
+            logging.getLogger("factonio.orchestrator").warning("factonio mark Done of %s not confirmed: %s", for_record(entry["workstream"]), type(exc).__name__)
             outcome, reason, decision_id = "unreadable", UNCONFIRMED, None
         results.append({"workstream": entry["workstream"], "title": entry["title"], "outcome": outcome, "reason": reason,
                         "decision_id": decision_id})

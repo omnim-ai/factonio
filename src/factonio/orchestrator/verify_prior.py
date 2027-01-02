@@ -47,7 +47,7 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
         cards, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
         ledger = build_findings_ledger(cards, runs, [], unit=unit, restricted_names=hidden)
         recorded = recorded_findings(cards, runs, unit=unit)
-        out.update({lane: prior_findings(ledger, lane, recorded) for lane in lanes})
+        out.update({lane: prior_findings(ledger, lane, recorded, restricted_names=hidden) for lane in lanes})
         reports = review_reports(cards, runs, unit=unit)
         last = group.ordinary[-1] if group.ordinary else None
         corrections = ({"card_id": last.card_id, "run_id": last.report.id, "items": last.report.data["corrections"]}

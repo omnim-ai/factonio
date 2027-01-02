@@ -14,7 +14,6 @@ from .. import ledger
 from ..ledger.builds import Attempt, builds, review_inputs
 from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import full_sha_or_none, validate_default_branch
-from ..foundation.vocabulary import stored_text
 from ..metrics.card_scope import linked_cards
 from ..ledger import checks
 from ..ledger.publications import publications as active_publications
@@ -139,11 +138,9 @@ def read_target(req: RebaseRequest) -> Target:
     base_branch = validate_default_branch(entry.get("default_branch") or "main")
     gate = inspect_pr_gate(req.repo, req.change_id, check_trunk_drift=False, record_trail=False, source=None)
     _require_unheld(req, str(entry["repo"]), gate)
-    live = gate.get("head_branch")
-    recorded = live if live and stored_text(live) == source.branch else source.branch
     branch = validate_default_branch(require_target(
         gate, full_repo=str(entry["repo"]), default_branch=base_branch, expected_head=req.expected_head_sha,
-        recorded_branch=recorded))
+        recorded_branch=source.branch))
     base_sha = remote_branch_commit(cwd, REMOTE, base_branch)
     head_sha = remote_branch_commit(cwd, REMOTE, branch)
     if base_sha is None or head_sha != req.expected_head_sha:

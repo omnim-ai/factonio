@@ -552,7 +552,7 @@ def validate_idempotency_key(value: Any, field: str = "idempotency_key") -> str:
 
 def valid_session(session: Optional[str]) -> bool:
     """No session, or a well-formed key that is stored as it is: one that redaction would rewrite could never be notified."""
-    return session is None or bool(_SESSION_KEY_RE.fullmatch(session)) and scrub_public(session) == session
+    return session is None or bool(_SESSION_KEY_RE.fullmatch(session)) and scrub_public({"session": session}) == {"session": session}
 
 
 def _fingerprint_text(value: Any) -> str:

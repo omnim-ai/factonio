@@ -247,10 +247,10 @@ class TestLiveSnapshot(unittest.TestCase):
         clean = normalize_live_snapshot(snap)
         assert clean is not None
         entry = live_gate_entry(clean)
-        for leaked in ("threshold", "browser"):
-            self.assertNotIn(leaked, json.dumps([clean, entry]))
+        self.assertNotIn("browser", json.dumps([clean, entry]))
         self.assertEqual([(h["name"], h["kind"], h["status"]) for h in entry["hooks"]],
-                         [(R, FORMAL, "pass"), (R, CUSTOM, "fail"), (R, CUSTOM, "pass"), ("lint", CUSTOM, "pending")])
+                         [("threshold-output", FORMAL, "pass"), ("threshold-outliers", CUSTOM, "fail"),
+                          ("threshold-outcome", CUSTOM, "pass"), ("lint", CUSTOM, "pending")])
         self.assertEqual((entry["counts"]["harness_passed"], entry["counts"]["harness_total"]), (2, 4))
         run = mechanical_run(entry)
         self.assertEqual((run["harness_passed"], run["harness_total"], run["formal"]), (1, 3, "pass"))
@@ -508,7 +508,8 @@ class TestPublicErrors(unittest.TestCase):
             result = {"ok": False, "exit_code": 4, "stdout": line, "stderr": ""}
             return str(mc.failing_hook_diagnostics(result, names=pe.withheld_names(names))["output_excerpt"])
 
-        self.assertEqual(shown("error: threshold-output/e2e/example-detail", "threshold-output/e2e"), R)
+        self.assertEqual(shown("error: threshold-output/e2e/example-detail", "threshold-output/e2e"), f"error: {R}/example-detail")
+        self.assertEqual(shown("error: holdout/e2e/example-detail", "holdout/e2e"), "[withheld: barrier]")
         self.assertEqual(shown("error: browser/\x1b[31me2e\x1b[0m failed", "browser/e2e"), f"error: {R} failed")
         self.assertEqual(shown("error: lint failed", "lint", "li\u200bnt"), "error: lint failed")
         self.assertEqual(shown("error: browser/e2e failed", "browser\uff0fe2e"), f"error: {R} failed")
@@ -534,11 +535,11 @@ class TestPublicErrors(unittest.TestCase):
             res = _run(repo, [bad, repo.hook("safe"), repo.hook("threshold-output"), repo.hook("a\\b")],
                        [["browser/e2e"], ["safe", "threshold-output", "a\\b"]])
             errors = "\n".join(res["public_errors"])
-            self.assertIn(f"Hook(s) not run after the failed batch: 'safe', '{R}', '{R}'", errors)
+            self.assertIn(f"Hook(s) not run after the failed batch: 'safe', 'threshold-output', '{R}'", errors)
             self.assertIn(f"Required hook '{R}' failed", errors)
             self.assertIn(f"Required hook '{R}' exited 3: error: {R} broke in src/app.ts", errors)
             self.assertEqual(res["hook_results"][0]["output_excerpt"], f"error: {R} broke in src/app.ts")
-            for leaked in ("browser/e2e", "threshold", "a\\"):
+            for leaked in ("browser/e2e", "a\\"):
                 self.assertNotIn(leaked, errors)
 
     def test_a_finding_about_a_hook_only_the_base_declares_withholds_its_name(self) -> None:
@@ -694,7 +695,8 @@ class TestRecordedReads(unittest.TestCase):
                          [(R, "pass", 1.5), (R, "fail", 2.5), (R, "pass", None)])
         gate["hooks"] = [{"name": f"x {R}", "status": "pass"}, {"name": "/home/me/x", "status": "pass"}]
         with mock.patch("factonio.projections.workstream_units.mv_receipt", return_value=gate):
-            self.assertEqual([c for c in checks_view({}) if c["group"] == "harness"], [])
+            self.assertEqual([(c["name"], c["state"]) for c in checks_view({}) if c["group"] == "harness"],
+                             [("/home/me/x", "pass")])
 
     def test_trail_reads_withhold_the_path_like_names_an_older_receipt_recorded(self) -> None:
         from fastapi import FastAPI

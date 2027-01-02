@@ -226,8 +226,14 @@ def compute_harness_command_digest(manifest: Optional[dict[str, Any]], verify_md
 
 def commands_digest(commands: dict[str, Any]) -> str:
     """The digest of an `extract_harness_commands` result (`compute_harness_command_digest`)."""
-    payload = _canonical({"schema_version": APPROVAL_SCHEMA_VERSION, **commands})
-    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+    from ..config.config.settings import private_digest
+    ledger.check_location(require_outside_git)
+    return private_digest({"schema_version": APPROVAL_SCHEMA_VERSION, **commands})
+
+
+def commands_match(saved: object, commands: dict[str, Any]) -> bool:
+    from ..config.config.settings import digest_matches
+    return digest_matches(saved, {"schema_version": APPROVAL_SCHEMA_VERSION, **commands})
 
 
 def command_key(command: Any) -> str:
@@ -379,20 +385,8 @@ def active_runtime_entries(manifest: Any, runtime: Any = None) -> list[Any]:
 
 
 def display_commands(commands: dict[str, Any]) -> dict[str, Any]:
-    """Apply ledger privacy rules, retaining filenames but not host directories in absolute arguments."""
-    from ..foundation.vocabulary import PATH_TOKEN_RE, REDACTED_PATH, contains_holdout_path
-
-    def readable(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {k: readable(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [readable(v) for v in value]
-        if isinstance(value, str) and not contains_holdout_path(value):
-            value = PATH_TOKEN_RE.sub(lambda m: f"<path>/{Path(m[0]).name}" if m[0].startswith("/") and
-                                      ledger.events.stored_text(m[0], "system") == REDACTED_PATH else m[0], value)
-        return ledger.events.stored_text(value, "system") if isinstance(value, str) else value
-
-    return {k: readable(v) for k, v in commands.items()}
+    """Only the display copy goes into the grant. Execution uses the checked snapshot."""
+    return ledger.events.recorded(commands)
 
 
 def _verified(grant: Any, digest: Any) -> dict[str, Any]:
@@ -400,8 +394,13 @@ def _verified(grant: Any, digest: Any) -> dict[str, Any]:
             or not _DIGEST_RE.fullmatch(grant["digest"]) or grant["digest"] != digest
             or not all(k in grant and isinstance(grant[k], (str, type(None))) for k in _GRANT_TEXT_FIELDS)
             or grant["actor"] not in _ACTORS or not grant["approved_at"]
-            or grant.get("display_digest") != commands_digest(grant["commands"])):
+            or not commands_match(grant.get("display_digest"), grant["commands"])):
         raise ledger.LedgerUnavailable("Cannot verify the recorded command approval.")
+    # An unabridged old display proves the original commands. Project it under today's
+    # disclosure rule too, including grants other than the one the checkout currently uses.
+    if commands_match(digest, grant["commands"]):
+        shown = display_commands(grant["commands"])
+        return dict(grant, commands=shown, digest=commands_digest(grant["commands"]), display_digest=commands_digest(shown))
     return grant
 
 
@@ -425,6 +424,13 @@ def grants_from(events: list[ledger.Event], *, initial: list[dict[str, Any]] | N
         if plan_grant(grants, grant)[0] != "unchanged":  # the same approval twice, from two places at once, is one
             grants.append(grant)
     return grants
+
+
+def live_grants(grants: Iterable[dict[str, Any]], digest: str, commands: dict[str, Any]) -> list[dict[str, Any]]:
+    """Use the live fingerprint in memory only, after proving both it and the grant cover these exact commands."""
+    if not commands_match(digest, commands):
+        raise ledger.LedgerUnavailable("Cannot verify the approved commands against their digest.")
+    return [dict(g, digest=digest) if commands_match(g["digest"], commands) else g for g in grants]
 
 
 def select_grant(grants: list[dict[str, Any]], digest: Optional[str]) -> Optional[dict[str, Any]]:
@@ -536,11 +542,9 @@ def load_approval_grants(approval_key: str) -> list[dict[str, Any]]:
 
 def load_approval_record(approval_key: str, digest: str, commands: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Recover exact commands only from a matching snapshot, never by running the ledger's redacted display."""
-    grant = select_grant(load_approval_grants(approval_key), digest)
+    grant = select_grant(live_grants(load_approval_grants(approval_key), digest, commands), digest)
     if not grant or grant["digest"] != digest:
         return grant
-    if grant["commands"] != display_commands(commands):
-        raise ledger.LedgerUnavailable("Cannot verify the approved commands against their digest.")
     return {**grant, "commands": commands}
 
 
@@ -763,6 +767,8 @@ def grant_change(grants: list[dict[str, Any]], record: Optional[dict[str, Any]])
     if record is None:
         change = "revoked" if grants else "unchanged"
     else:
+        if commands_match(record["digest"], record["commands"]):
+            grants = live_grants(grants, record["digest"], record["commands"])
         change, result, persisted = plan_grant(grants, record)
         provenance = {"approved_at": persisted["approved_at"]}
     return {"approval_change": change, "previous_digest": grants[-1]["digest"] if grants else None,
@@ -807,7 +813,7 @@ def approval_target(repo_spec: str, *, ref: Optional[str] = None, revoke: bool =
                          + (f" at {ref}" if ref is not None else ""))
     digest, commands = compute_harness_command_digest(manifest, md)
     out = {**base, "digest": digest, "commands": commands, "ref": ref, "commit": commit}
-    if expected_digest is not None and expected_digest != digest:
+    if expected_digest is not None and not commands_match(expected_digest, commands):
         return {**out, "ok": False, "approved": False, "refused": True,
                 "error": "expected_digest does not match the project commands; review the current list and retry"}
     return {**out, "ok": True, "approved": True, "revoked": False, "approved_digest": digest}
@@ -819,12 +825,12 @@ def get_harness_approval_status(repo_spec: str) -> dict[str, Any]:
     path, key, label = _resolve_target(repo_spec)
     manifest, md = read_live_harness(path)
     digest, commands = compute_harness_command_digest(manifest, md)
-    grants = load_approval_grants(key)
+    grants = live_grants(load_approval_grants(key), digest, commands)
     record = select_grant(grants, digest) or {}
     approved, reason = evaluate_approval_match(digest, record)
     return {
         "ok": True, "repo": label, "repo_path": str(path), "approval_key": key,
-        "present": manifest is not None or md is not None, "live_digest": digest, "commands": commands,
+        "present": manifest is not None or md is not None, "live_digest": digest, "commands": display_commands(commands),
         "approved": approved, "reason": reason, "approved_digest": record.get("digest"),
         "approved_commands": record.get("commands"), "approved_at": record.get("approved_at"),
         "approved_by": record.get("actor"), "approved_ref": record.get("ref"),

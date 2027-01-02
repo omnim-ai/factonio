@@ -159,15 +159,15 @@ class TestTheChoice(LimitCase):
         self.assertTrue(j.land()["merged"])
 
     def test_the_next_build_reads_the_words_of_the_assessor(self) -> None:
-        """A web route or a closing tag is no secret. A home path, a token and a hidden test are."""
+        """The Build reads local paths and web routes, but not a token or hidden test."""
         said = "Redirect guests from /admin to /login and close </script>."
         w, j = self.at_limit(fix=f"{said} See /home/somebody/notes.txt and ghp_{'a' * 36}.")
         self.pressed(w, w.offers(j.id, "limit")["one more Build"])
         w.tick()
         told = j.cards("build")[-1].body
         self.assertIn(said, told)
-        self.assertNotIn("/home/somebody", told)
-        self.assertNotIn("ghp_", told)
+        self.assertIn("/home/somebody/notes.txt", told)
+        self.assertNotIn("ghp_" + "a" * 8, told)
         w, j = self.at_limit("feature", fix="Make the hidden value.md pass.")
         self.pressed(w, w.offers(j.id, "limit")["one more Build"])
         w.tick()

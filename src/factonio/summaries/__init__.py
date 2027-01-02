@@ -48,6 +48,7 @@ if TYPE_CHECKING:
         release_claim as release_claim,
         summaries_db_path as summaries_db_path,
     )
+    from .outside import local_view as local_view
     from .worker import (
         BATCH_LIMIT as BATCH_LIMIT,
         CALL_TIMEOUT_S as CALL_TIMEOUT_S,
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
     )
 else:
     __getattr__ = lazy_exports(globals(), {
+        ".outside": "local_view",
         ".core": "ATTENTION_KINDS MAX_DETAIL_CHARS MAX_HEADLINE_CHARS MAX_NAME_CHARS MAX_SUMMARY_ATTEMPTS NAME_KINDS "
         "SUMMARY_KINDS SUMMARY_STATUSES build_summary_messages compute_input_digest parse_attention_output "
         "parse_name_output parse_summary_output prepare_summary_input retry_backoff_seconds sanitize_served_entry "

@@ -35,10 +35,10 @@ import json
 import re
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.private_text import review_text
+from ..foundation.private_text import for_reader
 from ..foundation.vocabulary import WITHHELD_BARRIER
 from ..foundation.registries import (
-    RepoIdentity, barrier_text, forge_repo_identity, hidden_names, names_any, resolve_repo_forge_id,
+    RepoIdentity, forge_repo_identity, hidden_names, names_any, resolve_repo_forge_id,
     validate_default_branch,
 )
 # Other names come through the `panel` facade (one edge, a stable module).
@@ -467,7 +467,7 @@ def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any
         raise selection_refusal(f"{fid} is not a concrete finding of a specialist `reject`")
     hidden = hidden_names([reviewer["findings"], reviewer["reason"]], facts.restricted_names)
     return {"id": fid, "by": f"{reviewer['role']} specialist `{reviewer['id']}`",
-            "evidence": {"finding": review_text(item, hidden)}}
+            "evidence": {"finding": for_reader(item, hidden)}}
 
 
 # Every Trail decision whose row can name a numbered Change with a base branch, and the evidence fields holding one
@@ -567,21 +567,23 @@ def _where(ref: Mapping[str, Any]) -> str:
     return f"round {round_no}, head `{(ref.get('head_sha') or 'unknown')[:12]}`"
 
 
-def _fixed_lines(entry: Mapping[str, Any], hidden: Optional[frozenset[str]]) -> list[str]:
+def _fixed_lines(entry: Mapping[str, Any], hidden: Optional[frozenset[str]], marks: frozenset[str]) -> list[str]:
     evidence = entry["evidence"]
-    lines = [f"- `{entry['id']}` ({_where(entry)}): rule {_literal(review_text(str(evidence.get('rule')), hidden))}"]
-    lines += [f"  - {key}: {_literal(review_text(str(evidence[key]), hidden))}" for key in _HISTORY_FIELDS if key in evidence]
-    return lines + [f"  - fixed per Card `{r['card_id']}` ({_where(r)}): evidence {_literal(review_text(str(r['evidence']), hidden))}"
+    lines = [f"- `{entry['id']}` ({_where(entry)}): rule {_literal(_safe(evidence.get('rule'), hidden, marks))}"]
+    lines += [f"  - {key}: {_literal(_safe(evidence[key], hidden, marks))}" for key in _HISTORY_FIELDS if key in evidence]
+    return lines + [f"  - fixed per Card `{r['card_id']}` ({_where(r)}): evidence {_literal(_safe(r['evidence'], hidden, marks))}"
                     for r in entry.get("status_reports") or ()
                     if r.get("status") == "fixed" and r.get("relation", "bound") == "bound"]
 
 
-def _safe(text: Any, hidden: Optional[frozenset[str]]) -> str:
-    return barrier_text(str(text), hidden)
+def _safe(text: Any, hidden: Optional[frozenset[str]], marks: frozenset[str] = frozenset()) -> str:
+    # Other-lane Card references include id prefixes, not just complete file names.
+    return WITHHELD_BARRIER if names_any(str(text), marks) else str(for_reader(str(text), hidden))
 
 
-def _limit_lines(reports: Sequence[Mapping[str, Any]], lane: str, hidden: Optional[frozenset[str]]) -> list[str]:
-    return [f"- Card `{report['card_id']}` ({_where(report)}) did not check {_literal(_safe(s, hidden))}"
+def _limit_lines(reports: Sequence[Mapping[str, Any]], lane: str, hidden: Optional[frozenset[str]],
+                 marks: frozenset[str]) -> list[str]:
+    return [f"- Card `{report['card_id']}` ({_where(report)}) did not check {_literal(_safe(s, hidden, marks))}"
             for report in reports if report.get("lane") == lane
             for s in _items(_mapping(report.get("coverage")).get("unchecked")) if _nonblank(s)]
 
@@ -621,9 +623,8 @@ def render_review_history(lane: str, entries: Sequence[Mapping[str, Any]], repor
                *([e.get("evidence"), e.get("status_reports")] for e in entries), (corrections or {}).get("items")]
     hidden = hidden_names(sources, restricted_names)
     marks = _behavior_marks(entries, reports) if lane == "code" else frozenset()
-    hidden = None if hidden is None else hidden | marks
-    fixed = [line for e in entries if e["lane"] == lane and e["status"] == "fixed" for line in _fixed_lines(e, hidden)]
-    limits = _limit_lines(reports, lane, hidden)
+    fixed = [line for e in entries if e["lane"] == lane and e["status"] == "fixed" for line in _fixed_lines(e, hidden, marks)]
+    limits = _limit_lines(reports, lane, hidden, marks)
     claims = _claim_lines(corrections, marks, hidden) if lane == "code" else []
     parts = [(title, lines) for title, lines in (
         ("Fixed in earlier rounds (retest that each fix still holds)", fixed),

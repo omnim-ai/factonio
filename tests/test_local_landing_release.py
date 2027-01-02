@@ -938,7 +938,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 ("not a string", 42, {}, None),
                 ("control char", "feat:\x1b[31m red", {}, None),
                 ("line separator", "feat:\u2028two", {}, None),
-                ("barrier reference", "feat: read holdout/scenario.md", {}, None),
+                ("barrier reference", "feat: read holdout/scenario.md", {}, "[withheld: barrier]"),
                 ("other repo", "feat: ok", {"repo": "local/other"}, None),
                 ("other phase", "feat: ok", {"phase": "verify"}, None),
             ]
@@ -1112,7 +1112,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
                 res = self._publish(fx, PublishGh(head=fx.sha), [])
             self.assertEqual((res["ok"], res["published"], res["refused"]), (True, True, False), res)
             self.assertEqual(res["worktree_cleanup"], _cleanup(
-                errors=[{"worktree": None, "branch": "feat/x", "error": "RuntimeError: boom in <checkout>"}]))
+                errors=[{"worktree": None, "branch": "feat/x", "error": "RuntimeError: boom in [withheld: secret or unsafe reference]"}]))
             self.assertTrue(path.is_dir())
             self._assert_recorded("publish_change", res, home)
 
@@ -1162,7 +1162,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
                 out = self._land_local(sha)
             self.assertEqual((out["ok"], out["merged"]), (True, True), out)
             self.assertEqual(out["worktree_cleanup"]["errors"], [
-                {"worktree": None, "branch": "feat/x", "error": "RuntimeError: release exploded in <checkout>"}])
+                {"worktree": None, "branch": "feat/x", "error": "RuntimeError: release exploded in [withheld: secret or unsafe reference]"}])
             self.assertEqual(out["worktree_cleanup"]["held"], [])
             self._assert_recorded("land_change", out, home)
             self.assertEqual((path.is_dir(), _git(repo, "rev-parse", "refs/heads/feat/x")), (True, sha))
@@ -1177,7 +1177,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
             self.assertEqual((out["ok"], out["merged"]), (True, True), out)
             self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: release IO failed in {repo}")
             self.assertEqual(out["worktree_cleanup"], _cleanup(
-                errors=[{"worktree": None, "branch": "feat/x", "error": "OSError: release IO failed in <checkout>"}]))
+                errors=[{"worktree": None, "branch": "feat/x", "error": "OSError: release IO failed in [withheld: secret or unsafe reference]"}]))
             self._assert_recorded("land_change", out, home)
             self.assertEqual((self._snapshot(path), _git(repo, "rev-parse", "refs/heads/feat/x")), (before, sha))
 
@@ -1202,7 +1202,7 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
             self.assertEqual((out["ok"], out["merged"]), (True, True), out)
             self.assertEqual(out["worktree_cleanup"], _cleanup(held=[{
                 "worktree": None, "branch": "feat/x",
-                "reason": "branch 'feat/x' was kept: worktree '.worktrees/t_0a1b2c' has 1 untracked file(s), "
+                "reason": "branch 'feat/x' was kept: worktree '[withheld: secret or unsafe reference]' has 1 untracked file(s), "
                           "e.g. notes.txt"}]))
             self.assertEqual((_git(repo, "rev-parse", "refs/heads/feat/x"), (path / "notes.txt").exists()), (sha, True))
 

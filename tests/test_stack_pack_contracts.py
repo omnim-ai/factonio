@@ -377,7 +377,8 @@ class TestRegistryDerivedHarnessProfiles(unittest.TestCase):
         bad_maps: list[Any] = [None, [], [("A_DIR", None)], {f"K{i}_DIR": None for i in range(65)},
                                *({"A_DIR": v} for v in bad_values),
                                *({k: None} for k in ("PATH", "GIT_DIR", "LD_PRELOAD", "A_TOKEN", "lower", "", 1,
-                                                     "HOLDOUT_DIR"))]
+                                                     "HOLDOUT/DIR"))]
+        self.assertEqual(validate_manifest_cache_env({"HOLDOUT_DIR": None}), {"HOLDOUT_DIR": None})
         for bad in bad_maps:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_manifest_cache_env(bad)

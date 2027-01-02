@@ -94,9 +94,13 @@ class TestDesignDecisionHttp(_Fixture):
         host = summaries.get_plugin_host()
         try:
             summaries.set_plugin_host(None)
-            self.assertIn("pending", self.post()[1]["message"])
+            self.assertEqual(self.post()[0], 503, "no filter, no decision")
+            self.assertEqual(self.rows(), [])
         finally:
             summaries.set_plugin_host(host)
+        # A missing delivery channel alone need not block the durable decision.
+        with mock.patch("factonio.summaries.worker.get_plugin_host", return_value=None):
+            self.assertIn("pending", self.post()[1]["message"])
         with mock.patch("factonio.orchestrator.driver.review_driver", return_value=None):
             self.w.tick()
         self.assertEqual(self.said, [])

@@ -8,20 +8,19 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import shlex
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
+from .private_text import for_record
 from .validators import no_duplicate_keys
-from .vocabulary import SENSITIVE_TEXT_RE, contains_holdout_reference, fold_text, is_host_path_value, is_utf8_text
+from .vocabulary import is_utf8_text
 
 FOUND, ABSENT = "found", "absent"
 INCOMPLETE, INVALID, WITHHELD, UNSUPPORTED = "incomplete", "invalid", "withheld", "unsupported"
 MAX_REPORT_BYTES = 8 * 1024 * 1024
 MAX_REPORT_DEPTH = 64
 MAX_SCALAR_CHARS = 1000
-_TOKENS, _CREDENTIAL = 1, 2  # what a key says about everything under it; the stricter one wins
 
 
 def definition_command(directory: Path) -> str:
@@ -55,40 +54,22 @@ def _constant(name: str) -> Any:
     raise ValueError("not a JSON number")
 
 
-def _unsafe(text: str) -> bool:
-    """A Holdout reference, a host path, or anything `SENSITIVE_TEXT_RE` withholds (also a URL or any rooted path)."""
-    if contains_holdout_reference(text) or is_host_path_value(text) or SENSITIVE_TEXT_RE.search(text):
-        return True
-    return not (text.isascii() and text.isprintable()) and SENSITIVE_TEXT_RE.search(fold_text(text)) is not None
-
-
-def _key_class(key: str) -> int:
-    """`_CREDENTIAL` for a key such as ``api_key`` or ``db.password``, `_TOKENS` for ``...tokens`` (a count or a secret:
-    only the value tells), else 0."""
-    name = re.sub(r"[^\w-]+", "_", fold_text(key))
-    if SENSITIVE_TEXT_RE.search(f"{name}: x") is None:
-        return 0
-    return _TOKENS if name.lower().endswith("tokens") else _CREDENTIAL
-
-
 def _problem(report: dict[str, Any]) -> Optional[str]:
-    """Why no value of ``report`` may be used, checking every key and value at any depth; ``None`` when all are safe."""
-    stack: list[tuple[Any, int, int]] = [(report, 0, 1)]
+    """Validate the entire report before offering a verbatim scalar as evidence."""
+    stack: list[tuple[Any, int]] = [(report, 1)]
     while stack:
-        value, key_class, depth = stack.pop()
+        value, depth = stack.pop()
         if depth > MAX_REPORT_DEPTH:
             return UNSUPPORTED
-        texts = [value] if isinstance(value, str) else list(value) if isinstance(value, dict) else []
-        if not all(is_utf8_text(text) for text in texts):
+        if isinstance(value, str) and not is_utf8_text(value):
             return INVALID
-        secret = key_class == _CREDENTIAL or key_class == _TOKENS and not isinstance(value, _Number)
-        if secret and isinstance(value, str) and value or any(_unsafe(text) for text in texts):
-            return WITHHELD
         if isinstance(value, dict):
-            stack += [(child, max(key_class, _key_class(key)), depth + 1) for key, child in value.items()]
+            if not all(map(is_utf8_text, value)):
+                return INVALID
+            stack.extend((child, depth + 1) for child in value.values())
         elif isinstance(value, list):
-            stack += [(child, key_class, depth + 1) for child in value]
-    return None
+            stack.extend((child, depth + 1) for child in value)
+    return WITHHELD if for_record(report) != report else None
 
 
 def _scalar(value: Any) -> Optional[str]:
@@ -106,7 +87,7 @@ def _scalar(value: Any) -> Optional[str]:
 def _selector_problem(key: str) -> Optional[str]:
     if not is_utf8_text(key) or not key.strip():
         return UNSUPPORTED
-    return WITHHELD if _unsafe(key) or _key_class(key) == _CREDENTIAL else None
+    return WITHHELD if for_record({key: "value"}) != {key: "value"} else None
 
 
 def _parse(raw: bytes) -> Any:

@@ -21,8 +21,8 @@ def evidence(result: dict[str, Any]) -> dict[str, Any]:
 
 def _check_earlier(stream: str, slug: str, branch: str | None, remote: str) -> None:
     """One move of a branch at a time, whoever asked for the one before."""
-    from ..ledger.events import stored_text
-    if branch and any(stored_text(name, "system") != name for name in (slug, branch, remote)):
+    from ..summaries.outside import outgoing
+    if branch and outgoing([slug, branch, remote]) != [slug, branch, remote]:
         raise ledger.LedgerUnavailable("The branch or remote cannot be recorded safely. No move was sent.")
     for events in ledger.histories("action.requested", unanswered_by="action.settled").values():
         for previous in (e for e in ledger.outstanding(events) if e.data["kind"] in KINDS):

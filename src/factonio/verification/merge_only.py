@@ -8,16 +8,14 @@ Each delivered merge-only attempt counts for its Change, whatever became of its 
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from typing import Any, Collection, Iterable, Mapping, Optional, Sequence
 
-from ..config.config.settings import private_digest
 from ..foundation.change_identity import RepoIdentity
 from ..foundation.registries import KNOWN_FORGE_HOSTS
 from ..foundation.validators import validate_full_sha, validate_idempotency_key, validate_workstream_slug
-from ..foundation.vocabulary import MERGE_ONLY_REQUEST, scrub_public
+from ..foundation.vocabulary import MERGE_ONLY_REQUEST
 
 CAP = 2
 REASONS: Mapping[str, str] = {
@@ -101,16 +99,6 @@ def parse_request(args: Mapping[str, Any]) -> MergeOnlyRequest:
         base_sha=_pin(body, "expected_base_sha"), reason=reason)
 
 
-def key_digest(key: str) -> str:
-    return hashlib.sha256(key.encode("utf-8")).hexdigest()
-
-
-def binding(change: Mapping[str, Any], req: MergeOnlyRequest) -> str:
-    """What a delivery key is bound to: the mode, the canonical Change, the Workstream, the source Card, pins and reason."""
-    raw = ["merge_only", dict(change), req.workstream, req.card_id, req.head_sha, req.base_sha, req.reason]
-    return private_digest(raw)
-
-
 def change_key(repository: RepoIdentity, change_id: int) -> dict[str, Any]:
     """The Change every admission counts for, whatever board, Workstream, Unit, branch or head it was asked on."""
     default = next((host for host, forge in KNOWN_FORGE_HOSTS.items() if forge == repository.forge), "")
@@ -167,10 +155,10 @@ def of_change(found: Iterable[Admission], change: Mapping[str, Any]) -> list[Adm
     return [a for a in found if a.change == change]
 
 
-def replayed(found: Iterable[Admission], req: MergeOnlyRequest, change: Mapping[str, Any]) -> Optional[Admission]:
-    """The admission this delivery key already made, or `MergeOnlyRefused` when the key was used for another request."""
-    prior = next((a for a in found if a.key_digest == key_digest(req.idempotency_key)), None)
-    if prior is not None and prior.binding != binding(change, req):
+def replayed(found: Iterable[Admission], key_mark: str, request_mark: str) -> Optional[Admission]:
+    """The admission this delivery key already made, or refuse a different or unprovable request."""
+    prior = next((a for a in found if a.key_digest == key_mark), None)
+    if prior is not None and (not request_mark or prior.binding != request_mark):
         raise MergeOnlyRefused("idempotency_key was already used for a different merge-only request")
     return prior
 
@@ -180,19 +168,24 @@ def replayed(found: Iterable[Admission], req: MergeOnlyRequest, change: Mapping[
 
 def request_terms(change: Mapping[str, Any], req: MergeOnlyRequest, *, unit: Optional[str], head_branch: str,
                   base_branch: str, prior: Sequence[Admission]) -> dict[str, Any]:
-    """Everything one owner answer is bound to: the Change, its exact pins and its whole admission history. In the form
-    the ledger stores (`scrub_public`), so live terms equal the recorded ones whatever a branch is called."""
-    terms: dict[str, Any] = scrub_public({
+    """The original terms, before the orchestrator binds the owner's question."""
+    return {
         "change": dict(change), "workstream": req.workstream, "unit": unit, "source_card_id": req.card_id,
         "reason": req.reason, "head_branch": head_branch, "base_branch": base_branch, "old_head_sha": req.head_sha,
         "target_base_sha": req.base_sha, "count_used": len(prior),
         "earlier_card_ids": [a.card_id for a in prior[:CAP]], "admissions": [a.decision_id for a in prior],
-        "history": [{"card_id": a.card_id, "decision_id": a.decision_id, "choice_id": a.choice_id} for a in prior]})
-    return terms
+        "history": [{"card_id": a.card_id, "decision_id": a.decision_id, "choice_id": a.choice_id} for a in prior]}
 
 
 def _attempt(terms: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in terms.items() if k != "reason"}
+
+
+def same_terms(saved: Mapping[str, Any], live: Mapping[str, Any]) -> bool:
+    """An earlier owner saw all the operands, but no mark of their originals."""
+    if "original" not in saved and "original" in live:
+        return saved == {k: v for k, v in live.items() if k != "original"}
+    return saved == live
 
 
 def standing_question(rows: Iterable[Mapping[str, Any]], terms: Mapping[str, Any], decision: str
@@ -200,7 +193,7 @@ def standing_question(rows: Iterable[Mapping[str, Any]], terms: Mapping[str, Any
     """The one question already asked for these terms. Another reason or delivery key asks no second one; a newer source
     Build does, because the owner can no longer answer the question that names the older one."""
     return next((r for r in rows if r["decision"] == decision
-                 and _attempt(r["evidence"]["terms"]) == _attempt(terms)), None)
+                 and same_terms(_attempt(r["evidence"]["terms"]), _attempt(terms))), None)
 
 
 def open_questions(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -233,7 +226,7 @@ def grant_problem(facts: Mapping[str, Any], digest: str, choice: Mapping[str, An
         return "the owner has not answered"
     if choice["option"] != "grant":
         return "the owner declined"
-    if facts["terms"] != terms or choice["digest"] != digest:
+    if not same_terms(facts["terms"], terms) or choice["digest"] != digest:
         return "the owner's grant covers another request for this head and base"
     if any(a.choice_id == choice["id"] for a in prior):
         return "the owner's grant was already used"

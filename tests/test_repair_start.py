@@ -556,7 +556,7 @@ class TestCurrentTerms(RepairCase):
             w.claim(merge)
             tree = Path(w.card(merge).workspace_path)
             _git(tree, "fetch", "-q", "origin", "main")
-            _git(tree, "merge", "-X", "ours", "--no-edit", "FETCH_HEAD")
+            _git(tree, "merge", "-X", "ours", "-m", "Merge main", "FETCH_HEAD")
             _git(tree, "push", "-q", "origin", f"HEAD:refs/heads/{j.branch}")
             j.head = _git(tree, "rev-parse", "HEAD").strip()
             self.assertTrue(w.work(merge, metadata={**report(repair), "head_sha": j.head})["ok"])

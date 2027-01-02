@@ -34,7 +34,7 @@ def _public_row(row: dict[str, Any]) -> dict[str, Any]:
     """A trail row without host paths or, on a Mechanical Verification receipt, path-like hook names."""
     if row.get("decision") in _RECEIPT_DECISIONS and isinstance(row.get("evidence"), dict):
         row = {**row, "evidence": _receipts.public_receipt(row["evidence"])}
-    return validation.scrub_host_paths(row)
+    return row
 
 
 def trail_audit(workstream: Optional[str], repo: Optional[str], phase: Optional[str], card_id: Optional[str],

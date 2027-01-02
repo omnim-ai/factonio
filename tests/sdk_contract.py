@@ -63,7 +63,7 @@ CONTRACT: dict[str, Any] = {"hooks": HOOKS, "middleware": [], "other": [], "tool
         "Aggregate a rigor='high' Verification Panel's lanes (read-only from Kanban) into a fail-closed consensus: any "
         "reject -> reject, any inconclusive -> inconclusive, unfinished lanes -> pending, pass only when every lane "
         "passed, Behavior Check included, with Code Checks across >= 2 vendor families. Returns merge_allowed, "
-        "per-Verdict lanes, disagreement_summary and aggregated findings. Records nothing.", ["record"],
+        "per-Verdict lanes, disagreement_summary and aggregated findings from the recorded round. Records nothing.", ["record"],
         panel_id=_text("Panel id (vp_...) from factonio_spawn_verify."),
         workstream=_text("Workstream (latest Verification Panel when panel_id is omitted)."),
         change_id={"type": "integer", "minimum": 1,

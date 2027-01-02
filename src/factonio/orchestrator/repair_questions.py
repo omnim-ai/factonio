@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,8 @@ from ..verification.review_correction import ReviewTarget, RetryRoute, stack_par
 from .lost_starts import lost_starts
 from .build import spawn_build_locked
 from .common import facade, pinned, require_active_board
+from .question_terms import same_facts
+from .run_documents import DraftChanged
 from .finding_retry import base_records, finding_facts
 from .guards import AutomaticStart, PRIVATE_PROMISE, public_promise, StoreUnreadable, mechanical_receipts, resolved_mode
 from .plan_checkpoint import PlanApprovalRequired
@@ -102,21 +104,31 @@ def _assessment(repo: dict[str, Any], stream: str, unit: str | None, tasks: list
             "build": build["id"], "route": route._asdict(), "target": live._asdict(), "reviewed": review["reviewed_head_sha"],
             "why": meta["why"], "recommendation": meta["recommendation"],
             "recommended": meta["outcome"], "listed": not rules.retry_choice_failures(meta, ids, "complete_fix"),
-            "assessment": card["report_id"], "lost": lost, "context": private_digest([build["report_id"], facts.ledger, facts.rounds])}
+            "assessment": card["report_id"], "lost": lost,
+            "evidence": private_digest([build["report_id"], _without_text(facts.ledger), facts.rounds])}
+
+
+def _without_text(findings: Mapping[str, Any]) -> list[Any]:
+    """Which findings there are and where each one stands. Their words are shown text, and the rounds hold the originals."""
+    return [[{k: entry.get(k) for k in ("id", "lane", "round", "head_sha", "kind", "status")} for entry in findings[part]]
+            for part in ("entries", "history")]
 
 
 def _promise(unit: str | None, tasks: list[dict[str, Any]], runs: dict[str, Any],
-             card_id: str, block: dict[str, Any] | None, before: Definition, after: Definition) -> dict[str, Any]:
+             card_id: str, block: dict[str, Any] | None, before: Definition, after: Definition, digest: str,
+             asked: dict[str, Any] | None = None) -> dict[str, Any]:
     card = next((t for t in tasks if t["id"] == card_id), None)
     if not card or not block or not awaits_reply(card):
         raise Changed("The amendment is no longer waiting for this answer.")
-    digest = rules.promise_digest(before)
     proposed = rules.promise_digest(after)
     if proposed == digest:
         raise Changed("There is no longer a changed promise to approve.")
-    original, shown = public_promise(before), public_promise(after)
-    if not original or not shown:
+    pair = public_promise(before, after, digest)
+    if asked and (asked["original"], asked["proposed"]) == (digest, proposed):
+        pair = asked["before"], asked["promise"]  # the owner has read exactly this change
+    if not pair:
         raise Changed(PRIVATE_PROMISE)
+    original, shown = pair
     return {"unit": unit, "card_id": card_id, "block": block["id"], "wait": private_digest(block),
             "run_id": rules.newest_run_id(runs.get(card_id)), "original": digest,
             "proposed": proposed, "before": original, "promise": shown}
@@ -129,7 +141,7 @@ def _checked_mark(conn: sqlite3.Connection, mark: Any) -> Any:
 
 
 def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local: bool = False,
-               known_head: str | None = None, mark: list[Any] | None = None) -> dict[str, Any]:
+               known_head: str | None = None, mark: list[Any] | None = None, asked: dict[str, Any] | None = None) -> dict[str, Any]:
     """The same read at handoff, before accepting an answer and inside the Card's commit fence."""
     try:
         from .. import ledger
@@ -145,7 +157,8 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
             block = current_block(conn, card_id) if kind == "promise_change" else None
         from ..ledger.observations import assessment_inputs
         from ..ledger.plans import governing_plan
-        from ..projections.plan_source import recorded_definition, recorded_document
+        from ..projections.plan_source import recorded_document
+        from .run_documents import recorded_promise
         from .define_guardrails import read_definition
         tasks = assessment_inputs(events, tasks)
         asking = next((t for t in tasks if t["id"] == card_id), {})
@@ -163,8 +176,9 @@ def read_facts(stream: str, kind: str, card_id: str, unit: str | None, *, local:
             prior = governing_plan(events[:record.request.n - 1]).submission
             if not prior:
                 raise Changed("The original promise is unavailable.")
+            before, digest = recorded_promise(prior)
             _, after = read_definition(run_data_dir(stream))
-            data = _promise(record.request.data["unit"], tasks, runs, card_id, block, recorded_definition(prior), after)
+            data = _promise(record.request.data["unit"], tasks, runs, card_id, block, before, after, digest, asked)
             token = data["proposed"]
         else:
             if record.request and record.request.data.get("requests_plan") and not record.submission:
@@ -226,10 +240,11 @@ def refreshed(q: Question, *, local: bool = False) -> tuple[dict[str, Any] | Non
     old, kind = data["facts"], data["kind"]
     try:
         facts = read_facts(q.asked.stream, kind, old["card_id"], old["unit"], local=local,
-                           known_head=old.get("target", {}).get("head_sha"), mark=old["board_mark"])
+                           known_head=old.get("target", {}).get("head_sha"), mark=old["board_mark"],
+                           asked=old)
     except Changed as exc:
         return None, str(exc)
-    if old == facts:
+    if same_facts(kind, old, facts):
         return data, ""
     terms = (limit_terms if kind == "retry_limit" else promise_terms)(facts)
     return pinned(dict(data, **terms, repo=facts["slug"], facts=facts)), "The facts changed."
@@ -331,6 +346,9 @@ class Repair:
                     self._create(step)
         except Changed:
             return "refused"
+        except DraftChanged as exc:
+            self.result = {"error": str(exc)}
+            return "wait"
         except (PlanApprovalRequired, StoreUnreadable):
             return "wait"
         return None

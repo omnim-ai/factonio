@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 import re
 import stat
@@ -20,12 +21,14 @@ from .. import ledger
 from ..ledger.plans import governing_plan
 from ..projections.plan_source import observe_plan, recorded_document
 from ..verification.define_outputs import AmendmentRevision, Gap, Version, UNREADABLE, UNFINISHED
+from ..verification.definition import Definition
 from ..verification.plan_review import Plan, PlanRefused
 from ..config.config import contract_version_path, get_root_hermes_home_path
 from ..config.config.settings import private_digest
 from ..foundation.confined_fs import open_parent
 from ..foundation.host_bindings import CardFence
-from ..foundation.run_files import intact_version, seal
+from ..foundation.run_files import AmendmentSourceUnavailable, intact_version, stamp
+from ..foundation.private_text import for_record
 from ..foundation.store_kanban import board_id as board_id
 from ..foundation.validators import validate_workstream_slug
 from ..harness.checked_directory import open_checked_dir, publish_new_file
@@ -80,6 +83,20 @@ def _starts_with(path: Path, prefix: bytes) -> bool:
     return _read_regular_prefix(path, len(prefix)) == prefix
 
 
+def document_copy(text: str, name: str) -> str:
+    """Project a definition as data, not serialized prose: withholding must not break its JSON."""
+    if name != "definition.json":
+        return str(for_record(text, writing=True))
+    fields = json.loads(text)
+    clean = for_record(fields, writing=True)
+    return text if fields == clean else json.dumps(clean, ensure_ascii=False, indent=2) + "\n"
+
+
+def seal(data: bytes, mark: str, *, name: str = "") -> bytes:
+    """The safe copy and the mark of the original. The file checksum covers both."""
+    return stamp(document_copy(data.decode("utf-8"), name).encode("utf-8"), mark)
+
+
 def request_record(request: str) -> str:
     """The first line of a direct Build Specification: the private digest of the owner's original (stripped) request, which
     identifies a retried start without reading the request back from document text."""
@@ -88,16 +105,16 @@ def request_record(request: str) -> str:
 
 def render_direct_spec(request: str, *, title: str, mode: str, workstream: str) -> str:
     """The Specification of a direct Build (``quick`` / ``skip_define``) Workstream: its request record, then the
-    owner's full request, verbatim in a fence longer than any backtick run it holds (its own headings stay inside the
-    Goals section), as the Goals and Acceptance Criteria. Nothing is generated or inferred."""
-    body = request.strip()
+    owner's request in a fence longer than any backtick run it holds. Nothing is generated or inferred."""
+    mark = request_record(request)
+    body = document_copy(request.strip(), "spec.md")
     fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", body)), default=0))
-    heading = " ".join(title.split()) or workstream
+    heading = " ".join(document_copy(title, "spec.md").split()) or workstream
     return (
-        f"{request_record(request)}\n"
+        f"{mark}\n"
         f"# {heading}\n\n"
         "## Goals and acceptance criteria\n\n"
-        f"The owner's full request below, verbatim, is the Goals and Acceptance Criteria of this direct Build "
+        f"The owner's request below, with private material withheld, is the Goals and Acceptance Criteria of this direct Build "
         f"Workstream (mode `{mode}`, Define skipped). No criteria were generated or inferred.\n\n"
         f"{fence}text\n{body}\n{fence}\n\n"
         "## Provenance\n\n"
@@ -170,10 +187,10 @@ def publish_private(path: Path, data: bytes) -> None:
         os.close(versions)
 
 
-def store_contract(workstream: str, data: bytes) -> tuple[str, Path]:
+def store_contract(workstream: str, data: bytes, *, name: str = "") -> tuple[str, Path]:
     """``(SHA-256, private file)`` of the content-addressed version holding ``data`` and its last line (`run_files.seal`), stored
     once; `OSError` unless it is that exact version."""
-    data = seal(data, private_digest(data))
+    data = seal(data, private_digest(data), name=name)
     home, digest = get_root_hermes_home_path(), hashlib.sha256(data).hexdigest()
     path = contract_version_path(workstream, digest)
     if not intact_version(home, path):
@@ -192,21 +209,36 @@ def before_request(repo: Mapping[str, Any], stream: str, key: str) -> Plan:
     return observe_plan(repo, stream, events[:active.n - 1])
 
 
+class DraftChanged(ValueError):
+    """The saved copy hides a part of the plan, and the worker's own file is gone."""
+
+
 def restore_draft(plan: Plan) -> None:
     """A revision starts from the checked bytes, even if somebody has edited the output paths."""
     from ..config.config import run_data_dir
-    from ..foundation.run_files import replace_public_documents
+    from ..foundation.run_files import read_public_document, replace_public_documents
 
-    if not plan.definition_text:
-        raise ValueError("The plan has no recorded definition.json.")
-    replace_public_documents(run_data_dir(plan.target.workstream), {"definition.json": plan.definition_text}, lambda: True)
+    def original(text: str) -> bool:
+        # The saved bytes end with the mark of the original. Filtering either text again would compare two filters.
+        return hashlib.sha256(stamp(plan.definition_text.encode(), private_digest(text.encode()))).hexdigest() == plan.definition_digest
+
+    directory = run_data_dir(plan.target.workstream)
+    if plan.definition_text and original(plan.definition_text):
+        replace_public_documents(directory, {"definition.json": plan.definition_text}, lambda: True)
+        return
+    # A masked version cannot restore the draft, so the worker's own file stays as it is. Nobody may have the original any
+    # more, and waiting for it would stop the work for good. The handoff still refuses a promise that nobody approved.
+    draft, _ = read_public_document(directory, "definition.json")
+    if not draft:
+        raise DraftChanged("definition.json is missing, and the saved copy of the plan hides a part of it. "
+                           "The work can start once a definition.json is back.")
 
 
 def amendment_source(repo: Mapping[str, Any], stream: str, key: str | None, board: str | None) -> Plan:
     try:
         plan = before_request(repo, stream, key) if key else observe_plan(repo, stream, ledger.read(stream))
     except (PlanRefused, OSError, ValueError) as exc:
-        raise ValueError("The recorded plan cannot be read. No amendment was started.") from exc
+        raise AmendmentSourceUnavailable() from exc
     if not plan.adopted or plan.target.board != board_id(board):
         raise ValueError("The Workstream has no adopted plan to amend on this board.")
     return plan
@@ -238,15 +270,21 @@ def record_request(stream: str, board: Optional[str], **accepted: Any) -> None:
 
 
 def original_promise(events: list[ledger.Event], request: ledger.Event) -> str | None:
-    from ..projections.plan_source import recorded_definition
-    from ..verification.retry_assessment import DIGEST_REASONS, promise_digest
+    from ..verification.retry_assessment import DIGEST_REASONS
 
     if request.data["reason"] not in DIGEST_REASONS:
         return None
     prior = governing_plan(events[:request.n - 1])
     if not prior.submission:
         raise ValueError("The original promise is unavailable.")
-    return promise_digest(recorded_definition(prior.submission))
+    return recorded_promise(prior.submission)[1]
+
+
+def recorded_promise(submission: ledger.Event) -> tuple[Definition, str]:
+    from ..projections.plan_source import promise_mark, recorded_definition
+
+    definition = recorded_definition(submission)
+    return definition, promise_mark(submission, definition)
 
 
 def _contract_side(stream: str, submission: ledger.Event | None) -> Gap | Version:

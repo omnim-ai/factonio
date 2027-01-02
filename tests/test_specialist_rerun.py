@@ -108,20 +108,23 @@ class TestRerunCore(unittest.TestCase):
         self.assertEqual(unit_reruns(RetryRecords(reruns=()), WS, UNIT), [])
 
     def test_a_request_is_strict_and_never_coerced(self):
-        ok = sr.parse_request({**REQUEST, "why": "  look again \n", "idempotency_key": "k" * 128})
+        from factonio.config.config.settings import private_digest
+        ok = sr.parse_request({**REQUEST, "why": "  look again \n", "idempotency_key": "k" * 128},
+                              why_mark=private_digest("look again"))
         self.assertEqual((ok.why, ok.change_id, ok.unit), ("look again", 7, UNIT))
         self.assertEqual(sr.parse_request({**REQUEST, "change_id": "feat/x", "why": "w" * 4000}).change_id, "feat/x")
         self.assertIsNone(sr.parse_request({**REQUEST, "unit": None}).unit)
-        from factonio.config.config.settings import private_digest
         self.assertEqual(ok.terms("u9", "acme-svc"), {
             "repo": "acme-svc", "workstream": WS, "unit": "u9", "change_id": 7, "reviewer_id": "sdk",
             "round_id": "d_0123456789ab", "expected_attempt": 1, "why_sha256": private_digest("look again")})
-        links = [sr.parse_request({**REQUEST, "why": f" see https://ci.test/run/{n}\n"}) for n in ("one", "two")]
+        links = [sr.parse_request({**REQUEST, "why": reason}, why_mark=private_digest(reason))
+                 for reason in ("password=bluebird1", "password=bluebird2")]
         self.assertEqual(links[0].why, links[1].why)
-        self.assertNotIn("ci.test", links[0].why)
+        self.assertNotIn("bluebird", links[0].why)
+        self.assertIn("ci.test", sr.parse_request({**REQUEST, "why": "see https://ci.test/run/one"}).why)
         self.assertNotEqual(links[0].terms(UNIT, "s"), links[1].terms(UNIT, "s"), "a withheld part still tells reasons apart")
         hidden = sr.parse_request({**REQUEST, "why": "/home/me/x\n" * 300 + "end"}).why
-        self.assertNotIn("/home/me", hidden)
+        self.assertIn("/home/me", hidden)
         self.assertLessEqual(len(hidden), 4000)
         bad: dict[str, tuple[Any, ...]] = {
             "why": ("", " \n", "w" * 4001, None, 3, "a\x00b"), "change_id": (0, -1, True, 1.0, float("nan"), None, "", "a b"),
@@ -458,7 +461,7 @@ class TestRerunCore(unittest.TestCase):
     def test_an_explanation_is_unknown_when_a_charge_could_not_be_shown(self):
         unknown = {"state": "unknown", "reason": "history_unavailable", "units": None}
         tasks = [_task("t_00000001", 1)]
-        for unit in ("../etc", "Demo", "holdout", ""):
+        for unit in ("../etc", "Demo", "holdout/case", ""):
             with self.subTest(unit=unit):
                 self.assertEqual(self._explained(tasks, {}, rc.RetryRecords(reruns=[_row(unit)])), unknown)
         self.assertEqual(self._explained([], {}, rc.NO_RECORDS), {})
@@ -1193,18 +1196,20 @@ class TestStaging(_Case):
             self.assertEqual((_task_count(), len(_rows())), before)
 
     def test_a_keyed_reason_that_differs_only_in_withheld_text_conflicts(self):
-        why = "CI failed, see https://ci.test/run/one and /home/me/log"
+        why = "CI failed, see https://ci.test/run/one and /home/me/log DB_PASSWORD=bluebird1"
         with fixture() as fx:
             fx.settle()
             first = fx.tool(why=why, idempotency_key="k1")
             self.assertEqual(fx.tool(why=f"  {why}\n", idempotency_key="k1"), {**first, "replayed": True})
             before = _task_count(), 1
-            for other in (why.replace("one", "two"), why.replace("/me/", "/you/"), "A different plain reason"):
+            for other in (why.replace("one", "two"), why.replace("/me/", "/you/"), why.replace("bird1", "bird2"), "A different plain reason"):
                 self.assert_refused(fx.tool(why=other, idempotency_key="k1"), "idempotency_key", before)
             with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "ledger.db")) as conn:
                 stored = "\n".join(conn.iterdump())
             self.assertIn("CI failed, see ", _rows()[0]["why"])
-            for text in ("ci.test", "/home/me/log", hashlib.sha256(why.encode()).hexdigest()):
+            for text in ("ci.test", "/home/me/log"):
+                self.assertIn(text, stored)
+            for text in ("bluebird", hashlib.sha256(why.encode()).hexdigest()):
                 self.assertNotIn(text, stored)
 
     def test_competing_processes_start_one_attempt_and_one_last_retry(self):

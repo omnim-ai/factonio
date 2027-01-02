@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional
+
+from ..foundation.private_text import for_reader
+from .guards import restricted_scenario_names
 
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, plan_approval_lock, resolve_publish_policy
 from ..foundation.store_kanban import (
@@ -48,14 +51,17 @@ def _create(conn: Any, plan: Plan, request: OwnerChoice, key: str, session: str)
     repo = facade().get_repo(target.repository)
     slug = str(repo["slug"])
     stamp = revision_stamp(request.version, request.row_id)
-    card = start_card_plan(repo, target.workstream, brief.request, brief.mode, short_title=f"[revise] {brief.title}",
+    names = restricted_scenario_names(target.workstream)
+    request = replace(request, why=for_reader(request.why, names))
+    card = start_card_plan(repo, target.workstream, for_reader(brief.request, names), brief.mode,
+                           short_title=f"[revise] {for_reader(brief.title, names)}",
                            go_direct=False, read_only=False, escaped_from=brief.escaped_from,
                            issue_number=brief.issue_number, unit=None, publish_policy=resolve_publish_policy(repo=repo),
                            revision=(stamp, revision_section(plan, request)))
     model = phase_model_kwargs("define", slug)
     with board_txn(conn):
         card_id = create_workstream_task(
-            conn, title=card["title"][:120], body=card["body"], assignee=WORKER_PROFILE, created_by=PLUGIN_ID,
+            conn, title=card["title"], body=card["body"], assignee=WORKER_PROFILE, created_by=PLUGIN_ID,
             workspace_kind="worktree", workspace_path=str(repo["path"]), project_id="", workstream=target.workstream,
             idempotency_key=key, skills=["factonio:define"], model_override=model["model_override"],
             provider_override=model["provider_override"], reasoning_effort=model["reasoning_effort"], goal_mode=True,
@@ -94,9 +100,28 @@ class RevisionAction:
             return "done"
         return "start"
 
+    def _define(self, repo: Any) -> str | None:
+        from .run_documents import before_request
+
+        plan = before_request(repo, self.stream, self.key)
+        request = requested_changes(plan)
+        if not request or request.row_id != self.decision.id:
+            raise PlanRefused("The plan changed.")
+        status, cards, _ = query_workstream_cards(resolve_kanban_db_path(None), workstream=self.stream)
+        if status != "ok":
+            return "wait"
+        if card := next((c for c in cards if c["id"] in self.planners and c["status"] not in ("done", "archived", "blocked")), None):
+            self.result = {"error": f"Define Card {card['id']} of this Workstream is still open."}
+            return "wait"
+        with open_board() as conn:
+            check_card_creation(conn, self.stream)
+            _create(conn, plan, request, self.key, self.session)
+        return None
+
     def perform(self, step: str) -> str | None:
         from .design import spawn_design_locked
         from .plan_design import current_design
+        from .run_documents import DraftChanged
 
         repo = self.facts["repository"]
         with plan_approval_lock():
@@ -109,34 +134,26 @@ class RevisionAction:
                 plan = facade().current_plan(repo, self.stream)
                 if self.phase == "Design":
                     identity = current_design(self.stream, self.facts["slug"])
-                    if not identity or plan.version != self.facts["version"] or not identity.items() <= self.facts.items():
+                    # The digest of the files pins every name. The names themselves are shown text.
+                    if not identity or plan.version != self.facts["version"] or any(
+                            self.facts.get(k) != v for k, v in identity.items() if k != "names"):
                         raise PlanRefused("The Design changed.")
-                    note = "\n".join(f"> {line}" for line in self.decision.data["note"].split("\n"))
+                    feedback = for_reader(self.decision.data["note"], restricted_scenario_names(self.stream))
+                    note = "\n".join(f"> {line}" for line in feedback.split("\n"))
                     made = spawn_design_locked(facade().get_repo(repo), self.stream, title=None,
                                                brief=f"Revise Design Card {self.facts['card_id']}. Owner feedback:\n{note}",
                                                provider=None, parents=[self.facts["card_id"]], session_id=self.session or None, board=None,
                                                idempotency_key=self.key, allow_closed=False)
                     return None if made.get("ok") else "wait"
-                from .run_documents import before_request
-                plan = before_request(facade().get_repo(repo), self.stream, self.key)
-                request = requested_changes(plan)
-                if not request or request.row_id != self.decision.id:
-                    raise PlanRefused("The plan changed.")
-                status, cards, _ = query_workstream_cards(resolve_kanban_db_path(None), workstream=self.stream)
-                if status != "ok":
-                    return "wait"
-                if card := next((c for c in cards if c["id"] in self.planners and c["status"] not in ("done", "archived", "blocked")), None):
-                    self.result = {"error": f"Define Card {card['id']} of this Workstream is still open."}
-                    return "wait"
-                with open_board() as conn:
-                    check_card_creation(conn, self.stream)
-                    _create(conn, plan, request, self.key, self.session)
+                return self._define(facade().get_repo(repo))
             except PlanUnavailable:
+                return "wait"
+            except DraftChanged as exc:
+                self.result = {"error": str(exc)}
                 return "wait"
             except PlanRefused as exc:
                 self.result = {"error": str(exc)}
                 return "refused"
-        return None
 
     def confirmed(self) -> None:
         if self.session:

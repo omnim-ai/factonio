@@ -307,8 +307,8 @@ class TestJourneyReceiptBuild(unittest.TestCase):
         receipt = _journey_receipt(_fields(_hook_result(_journey("holdout-probe"), miss, _journey("app.cold"))))
         self.assertEqual((receipt["status"], receipt["ok"]), ("pass", True), receipt["public_errors"])
         self.assertFalse(contains_holdout_reference(json.dumps(receipt)))
-        self.assertEqual([r["id"] for r in receipt["journey_results"]], ["app.cold", "[redacted]-1", "[redacted]-2"])
-        self.assertEqual(receipt["target_misses"], ["[redacted]-2"])
+        self.assertEqual([r["id"] for r in receipt["journey_results"]], ["app.cold", "holdout-probe", "holdout-probe2"])
+        self.assertEqual(receipt["target_misses"], ["holdout-probe2"])
         self.assertEqual(jr.journey_receipt_errors(receipt, as_of=TODAY, base_sha=BASE), [])
 
 
@@ -728,7 +728,15 @@ def _accepted(*entries: dict[str, str], base: str = BASE, head: str = HEAD) -> O
 
 
 class TestJourneyAcceptanceCore(unittest.TestCase):
-    def test_the_digest_is_canonical_over_order_duplicates_and_the_barrier_projection(self):
+    def test_only_the_original_finding_can_pass_the_gate(self):
+        for prefix in ("holdout/", "password=", "/home/ann/"):
+            first, second = (dict(ENTRY, reason=prefix + x) for x in ("bluebird1", "bluebird2"))
+            accepted = _accepted(first)
+            self.assertFalse(ja.accept_journey_loosening(_gate(first), accepted, head_sha=HEAD)["loosened"])
+            for gate in (_gate(second), dict(_gate(first), findings=_gate(second)["findings"])):
+                self.assertTrue(ja.accept_journey_loosening(gate, accepted, head_sha=HEAD)["loosened"])
+
+    def test_the_digest_is_canonical_over_order_and_duplicates(self):
         other = {**ENTRY, "reason": "changes its pinned `probe` / `fixtures` file(s) tools/probe.py"}
         digest = ja.journey_findings_digest([ENTRY, other])
         self.assertEqual(ja.journey_findings_digest([other, ENTRY, dict(ENTRY)]), digest)

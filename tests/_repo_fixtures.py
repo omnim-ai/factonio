@@ -628,7 +628,9 @@ def seed_build(stream: str, card: str, unit: str | None, *, repository: str, cre
                     base=handoff.get("base_branch", "main"), change_id=handoff.get("pr_number"),
                     corrections=handoff.get("corrections") or [])
         data.update({k: handoff[k] for k in ("published_pr", "pr_url") if k in handoff})
-        _record(stream, events, lambda rows: report(rows, card, data, closed=False))
+        from factonio.config.config.settings import private_digest
+        mark = private_digest([card, data]) if events is None else None
+        _record(stream, events, lambda rows: report(rows, card, data, closed=False, original_mark=mark))
 
 
 @contextlib.contextmanager
@@ -646,7 +648,9 @@ def build_worker(card: str) -> Iterator[None]:
         with db:
             db.execute("UPDATE tasks SET current_run_id=? WHERE id=?", (run, card))
         try:
-            with mock.patch.dict(os.environ, HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(run)):
+            # These synthetic runs use invented SHAs, not a Git checkout. Real workers run the Git check.
+            with mock.patch.dict(os.environ, HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(run)), \
+                    mock.patch("factonio.repos.push_messages.build_problem", return_value=None):
                 yield
         finally:
             with db:
@@ -961,11 +965,15 @@ def seed_check(stream: str, card: str, verdict: str, *, findings: list[Any] | No
         assignment = assigned_check(rows, card)
         assert assignment, card
         round_, check = assignment
+        from factonio.config.config.settings import private_digest
+        defaults: dict[str, Any]
         if check.lane.startswith("specialist:"):
-            facts = dict(reviewer_id=check.lane.split(":")[1], head_sha=round_.opened.data["head"], reason="Reviewed.")
-            return handoff(round_, check, {**facts, **report, "verdict": verdict, "findings": findings or []}, closed=False)
-        return handoff(round_, check, dict({"coverage": {"checked": ["all of it"], "unchecked": []}, "prior_findings": []}, **report,
-                                           verdict=verdict, findings=findings or []), closed=False)
+            defaults = dict(reviewer_id=check.lane.split(":")[1], head_sha=round_.opened.data["head"], reason="Reviewed.")
+        else:
+            defaults = {"coverage": {"checked": ["all of it"], "unchecked": []}, "prior_findings": []}
+        facts = dict(defaults, **report, verdict=verdict, findings=findings or [])
+        mark = private_digest([card, check.lane.partition(":")[0], facts]) if events is None else None
+        return handoff(round_, check, facts, closed=False, original_mark=mark)
 
     _record(stream, events, write)
 
@@ -1020,7 +1028,7 @@ def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[st
 def stored_bytes(data: bytes) -> bytes:
     """What the private version file of ``data`` holds in this home: the text and its one closing line (`run_files.seal`)."""
     from factonio.config.config.settings import private_digest
-    from factonio.foundation.run_files import seal
+    from factonio.orchestrator.run_documents import seal
 
     return seal(data, private_digest(data))
 

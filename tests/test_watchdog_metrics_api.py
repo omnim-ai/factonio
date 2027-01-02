@@ -1050,8 +1050,8 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             seed_landing(workstream="ws-merge", repo_slug="acme-api")
             before = db.read_bytes()
             self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak", "ws-merge", "", "ws-none"]),
-                             {"ws": "acme-api", "ws-leak": "[redacted]"})
-            self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak"])["ws-leak"], "[redacted]")
+                             {"ws": "acme-api", "ws-leak": "acme-holdout-x"})
+            self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak"])["ws-leak"], "acme-holdout-x")
             self.assertEqual(db.read_bytes(), before)
             self.assertEqual(trail.workstream_repos_from_trail([]), {})
             TestWorkstreamModes._assert_unusable(self, home, trail.workstream_repos_from_trail)
@@ -1092,17 +1092,17 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             )
             self.assertEqual(out["ws-a"], [
                 {"repo": None, "number": 4, "ts": mock.ANY},
-                {"repo": None, "number": 12, "ts": mock.ANY},
                 {"repo": None, "number": 13, "ts": mock.ANY},
                 {"repo": "acme/api", "number": 5, "ts": mock.ANY},
                 {"repo": "acme/api", "number": 7, "ts": mock.ANY},
                 {"repo": "acme/api", "number": 8, "ts": mock.ANY},
+                {"repo": "acme/holdout-api", "number": 12, "ts": mock.ANY},
                 {"repo": "acme/web", "number": 3, "ts": mock.ANY},
             ])
             self.assertEqual(out["ws-b"], [{"repo": "acme/api", "number": 20, "ts": mock.ANY}])
             self.assertEqual(out["ws-empty"], [])
             self.assertEqual(set(out), {"ws-a", "ws-b", "ws-empty"})
-            self.assertNotIn("holdout", json.dumps(out).lower())
+            self.assertNotIn("holdouts/", json.dumps(out).lower())
             self.assertEqual(db.read_bytes(), before)
 
             # Without the alias map the slug-only row still matches a card PR via the card repo's slug.
@@ -1501,11 +1501,11 @@ def _arena_stamp(aid: str, role: str, target: str, vendor: str, slot: str | None
 
 
 class TestArenaInformationBarrierApi(unittest.TestCase):
-    def test_cards_never_leak_holdout_in_any_arena_field(self):
+    def test_cards_never_leak_scenario_paths_in_any_arena_field(self):
         with isolated_hermes_home(stores=True) as home:
             aid = "ar_1111111111"
             _seed_arena_cards(home / "kanban.db", time.time(), {
-                "t_a1": _arena_stamp(aid, "candidate", "define", "holdout-vendor", slot="c1-holdout-slot"),
+                "t_a1": _arena_stamp(aid, "candidate", "define", "holdout/vendor", slot="c1-holdout/slot"),
                 "t_a2": _arena_stamp(aid, "candidate", "define", "openai", slot="c2-openai"),
                 "t_a3": _arena_stamp(aid, "judge", "define", "google/holdout/v"),
                 "t_a4": _arena_stamp("ar_2222222222", "holdout", "holdout/x", "openai"),
@@ -1515,11 +1515,11 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
                 "arena_id": aid, "workstream": "ws-arena", "repo": "acme/holdout/repo", "target": "define",
                 "title": "Copy holdout/scenario-1.md", "created_at_ns": 2,
                 "candidates": [
-                    {"slot": "c1-holdout-slot", "vendor": "holdout-vendor", "model": "holdout/model", "task_id": "t_a1"},
+                    {"slot": "c1-holdout/slot", "vendor": "holdout/vendor", "model": "holdout/model", "task_id": "t_a1"},
                     {"slot": "c2-openai", "vendor": "openai", "model": "gpt", "task_id": "t_a2"},
-                    {"slot": "c3", "vendor": "x", "task_id": "t_holdout_gone"},
+                    {"slot": "c3", "vendor": "x", "task_id": "holdout/gone"},
                 ],
-                "judge": {"task_id": "t_a3", "vendor": "holdout-judge", "model": "holdout/judge-model"},
+                "judge": {"task_id": "t_a3", "vendor": "holdout/judge", "model": "holdout/judge-model"},
             })
             for bad_id, manifest in (
                 ("ar_3333333333", {"workstream": "holdout/ws", "target": "define"}),
@@ -1631,7 +1631,7 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
 
 
 class TestTrailInformationBarrierApi(unittest.TestCase):
-    def test_trail_list_and_detail_scrub_holdout_keys_paths_counts_and_text(self):
+    def test_trail_keeps_ordinary_keys_and_counts_but_withholds_scenario_paths(self):
         from factonio import trail
 
         with isolated_hermes_home(stores=True):
@@ -1640,7 +1640,7 @@ class TestTrailInformationBarrierApi(unittest.TestCase):
                 why="Judge read holdout/scenario-1.md before synthesis",
                 result="merged spec; see runs/ws-t/holdout/",
                 evidence={
-                    "holdout_path": "/runs/ws-t/holdout", "holdout_files": 3, "HoldOut_Count": 2,
+                    "holdout_path": "/runs/ws-t/holdout/", "holdout_files": 3, "HoldOut_Count": 2,
                     "kind": "define", "winner": "c1",
                     "nested": {"note": "copied holdout/b.md", "items": ["ok", "x/holdout/b", 7],
                                "holdout_dir": "/x"},
@@ -1654,13 +1654,15 @@ class TestTrailInformationBarrierApi(unittest.TestCase):
             detail = client.get(f"{base}/trail/{leak['id']}")
             for r in (listing, detail):
                 self.assertEqual(r.status_code, 200, r.text)
-                self.assertNotIn("holdout", r.text.lower())
+                self.assertNotIn("holdout/", r.text.lower())
                 self.assertNotIn("scenario-1", r.text)
             row = detail.json()["decision"]
-            self.assertEqual(row["evidence"], {"kind": "define", "winner": "c1",
-                                               "nested": {"note": "[redacted]", "items": ["ok", "[redacted]", 7]}})
+            hidden = "[withheld: barrier]"
+            self.assertEqual(row["evidence"], {"kind": "define", "winner": "c1", "holdout_path": hidden,
+                                               "holdout_files": 3, "HoldOut_Count": 2,
+                                               "nested": {"note": hidden, "items": ["ok", hidden, 7], "holdout_dir": "/x"}})
             self.assertEqual((row["why"], row["result"], row["decision"], row["workstream"]),
-                             ("[redacted]", "[redacted]", "arena_synthesis", "ws-t"))
+                             (hidden, hidden, "arena_synthesis", "ws-t"))
             self.assertEqual({d["id"] for d in listing.json()["items"]}, {leak["id"], normal["id"]})
             by_id = {d["id"]: d for d in trail.trail_payload(workstream="ws-t")["decisions"]}
             self.assertEqual(by_id[leak["id"]], row)
@@ -1936,9 +1938,9 @@ class TestInvestigationReportApi(unittest.TestCase):
             scrubbed = client.get(f"{_CP}/workstreams/ws-inv/report")
             self.assertNotIn("holdout", scrubbed.text.lower())
             self.assertNotIn("scenario-1", scrubbed.text)
-            self.assertEqual((scrubbed.json()["content"], scrubbed.json()["redacted"]), ("ok line\n[redacted]\nend\n", True))
+            self.assertEqual((scrubbed.json()["content"], scrubbed.json()["redacted"]), ("[withheld: barrier]", True))
             (run / "investigation.md").write_text("a hol\ndout/x\n", encoding="utf-8")
-            self.assertEqual(client.get(f"{_CP}/workstreams/ws-inv/report").json()["content"], "[redacted]")
+            self.assertEqual(client.get(f"{_CP}/workstreams/ws-inv/report").json()["content"], "[withheld: barrier]")
             big = "x" * (256 * 1024 + 10)
             (run / "investigation.md").write_text(big, encoding="utf-8")
             capped = client.get(f"{_CP}/workstreams/ws-inv/report").json()
@@ -1954,7 +1956,10 @@ class TestInvestigationReportApi(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             client = _api()
-            for workstream in ("..", ".hidden", "-x", "a..b", "holdout", "ws-holdout-1", "a%00b", "a%0Ab", "a b",
+            for workstream in ("holdout", "ws-holdout-1"):
+                r = client.get(f"{_CP}/workstreams/{workstream}/report")
+                self.assertEqual((r.status_code, r.json()["workstream"], r.json()["exists"]), (200, workstream, False))
+            for workstream in ("..", ".hidden", "-x", "a..b", "holdout%5Cx", "a%00b", "a%0Ab", "a b",
                            "x" * 129, "%2E%2E", "ws%5Cx", "ws~1"):
                 with self.subTest(workstream=workstream):
                     r = client.get(f"{_CP}/workstreams/{workstream}/report")
@@ -2048,7 +2053,7 @@ class TestInvestigationReportApi(unittest.TestCase):
             body = client.get(f"{_CP}/workstreams/ws-u/report").json()
             self.assertEqual((body["truncated"], body["content"]), (True, "[redacted]"))
 
-            report.write_text("holdout\n" * 45000, encoding="utf-8")
+            report.write_text("holdout/x\n" * 45000, encoding="utf-8")
             body = client.get(f"{_CP}/workstreams/ws-u/report").json()
             self.assertEqual((body["truncated"], body["redacted"]), (True, True))
             self.assertLessEqual(len(body["content"].encode("utf-8")), cap)
@@ -2070,8 +2075,10 @@ class TestInvestigationReportApi(unittest.TestCase):
             run = self._runs(home) / "ws-r"
             run.mkdir(parents=True)
             report = run / "investigation.md"
+            for scenario in ("see holdout/scenario-1.md", "see \x1b[1mhold\x1b[0mout/x.md", "see hold out/x.md"):
+                body = self._report(client, report, f"intro src/app.py\n{scenario}\noutro\n")
+                self.assertEqual((body["content"], body["redacted"]), ("[withheld: barrier]", True))
             leaks = (
-                "see holdout/scenario-1.md", "see \x1b[1mhold\x1b[0mout/x.md", "see hold out/x.md",
                 "\x1b[31m/home/alice/secret.txt\x1b[0m", "\x1b]8;;file:///etc/passwd\x07link\x1b]8;;\x07",
                 "\x9b31m\\\\fileserver\\share\\secret.txt", "bell \x07 here", "nul-free \x0b vertical tab",
                 "delete \x7f char", "c1 \x85 next-line",
@@ -2084,7 +2091,7 @@ class TestInvestigationReportApi(unittest.TestCase):
             body = self._report(client, report, kept)
             self.assertEqual((body["content"], body["redacted"]), (kept, False))
 
-    def test_hermes_home_and_runs_root_lines_redacted(self):
+    def test_local_report_preserves_home_and_runs_paths(self):
         import os as _os
         from unittest import mock
 
@@ -2099,19 +2106,18 @@ class TestInvestigationReportApi(unittest.TestCase):
                 run.mkdir(parents=True)
                 report = run / "investigation.md"
                 back = chr(92)
-                leaks = (
+                paths = (
                     f"wrote {link}/notes.txt", f"resolved {real.resolve()}/notes.txt",
                     f"upper {str(link).upper()}/x", f"windows {str(real.resolve()).replace('/', back)}{back}x",
                     "see ~/.hermes/plugin-data/factonio/runs/ws-r/spec.md",
                     "see C:\\Users\\a\\Plugin-Data\\Factonio\\Runs\\ws\\spec.md",
                     "|https://github.com/org/repo|/srv/plugin-data/factonio/runs/x|",
                 )
-                for leak in leaks:
-                    with self.subTest(text=leak):
-                        body = self._report(client, report, f"intro\n{leak}\noutro\n")
-                        self.assertEqual((body["content"], body["redacted"]), ("intro\n[redacted]\noutro\n", True))
-                        self.assertNotIn(str(real.resolve()), json.dumps(body))
-                        self.assertNotIn(str(link), json.dumps(body))
+                for path in paths:
+                    with self.subTest(text=path):
+                        text = f"intro\n{path}\noutro\n"
+                        body = self._report(client, report, text)
+                        self.assertEqual((body["content"], body["redacted"]), (text, False))
                         self.assertEqual(body["filename"], "investigation.md")
 
     def test_ordinary_markdown_prose_preserved(self):
@@ -2163,8 +2169,8 @@ class TestHarnessAuditApi(unittest.TestCase):
             self.assertEqual(client.post(f"{_CP}/repos/acme-svc/harness/audit", json={"base_ref": "HEAD"}).status_code, 200)
             bad_ref = client.post(f"{_CP}/repos/acme-svc/harness/audit", json={"base_ref": "nope"})
             self.assertEqual(bad_ref.status_code, 422)
-            self.assertNotIn(str(repo), bad_ref.text)
-            self.assertNotIn(str(repo.resolve()), bad_ref.text)
+            self.assertIn(str(repo.resolve()), bad_ref.json()["detail"])
+            self.assertIn("base_ref 'nope'", bad_ref.json()["detail"])
             self.assertEqual(_index_fingerprint(repo), index_before)
             self.assertEqual(sorted(p.name for p in repo.rglob("*") if ".git" not in p.parts), files_before)
             rows = _trail_rows("harness_audit")
@@ -2314,7 +2320,7 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
                 with self.subTest(body=body):
                     r = client.post(url, json=body) if body is not None else client.post(url)
                     self.assertEqual(r.status_code, 422, r.text)
-            for workstream in ("a..b", "-x", "x" * 200, "ws%20a", "holdout-ws"):
+            for workstream in ("a..b", "-x", "x" * 200, "ws%20a", "holdout%5Cws"):
                 with self.subTest(workstream=workstream):
                     r = client.post(f"{_CP}/workstreams/{workstream}/archive", json={"confirmed": True})
                     self.assertEqual(r.status_code, 422, r.text)
@@ -2380,13 +2386,13 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
                     self.assertNotIn(str(home), r.text)
                     self.assertNotIn("missing-target", r.text)
 
-    def test_holdout_text_is_scrubbed_from_responses(self):
+    def test_archive_refusal_preserves_running_card_ids_containing_holdout(self):
         with isolated_hermes_home(stores=True) as home:
             client = _api()
             _seed_archive_cards(home / "kanban.db", [("t_holdout_x", "ws-a", "running")])
             r = client.post(f"{_CP}/workstreams/ws-a/archive", json={"confirmed": True})
             self.assertEqual(r.status_code, 409, r.text)
-            self.assertNotIn("holdout", r.text.lower())
+            self.assertEqual(r.json()["detail"]["running_card_ids"], ["t_holdout_x"])
 
 
 def _ua_card(cid, phase, *, status="done", verdict=None, created: object = 0, workstream: object = "ws", pr=None,
@@ -2649,7 +2655,8 @@ class TestUnresolvedAttentionCore(unittest.TestCase):
         self.assertEqual(key(None, None, pr=("a/b", 9)), "card:t_c")
         self.assertEqual(key(None, None, branch="feat"), "card:t_c")
         self.assertEqual(key(None, None), "card:t_p")
-        for withheld in ("holdout/x", "HOLDOUT", "  ", "", 7):
+        self.assertEqual(key("holdout", "HOLDOUT", pr=("a/b", 9)), "pr:a/b#9")
+        for withheld in ("holdout/x", "HOLDOUT/X", "  ", "", 7):
             self.assertEqual(key(withheld, withheld, pr=("a/b", 9)), "card:t_c", withheld)
             self.assertEqual(key("u1", withheld, pr=("a/b", 9)), "card:t_c", withheld)
 
@@ -2961,7 +2968,7 @@ class TestThreadCardUnitFields(unittest.TestCase):
             self.assertEqual((cards["t_legacy"]["unit"], cards["t_legacy"]["retries"]), (None, 0))
             self.assertEqual((cards["t_bad"]["unit"], cards["t_bad"]["retries"]), (None, 0))
             self.assertIsNone(cards["t_conflict"]["unit"])
-            self.assertEqual((cards["t_hold"]["unit"], cards["t_hold"]["retries"]), (None, 0))
+            self.assertEqual((cards["t_hold"]["unit"], cards["t_hold"]["retries"]), ("holdout", 0))
 
     def test_cards_api_surfaces_unit_and_workstream_units(self):
         now = time.time()

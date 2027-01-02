@@ -9,18 +9,19 @@ from typing import Any, Callable
 from .. import ledger
 from ..foundation.store_kanban import gate_state, open_board_ro, require_known_state
 from ..foundation.validators import valid_session, validate_workstream_slug
-from ..foundation.vocabulary import StateUnknown, is_utf8_text
+from ..foundation.vocabulary import StateUnknown
 from ..config.config import in_worker_context
 from ..ledger import Event, New
 from ..ledger.landings import PriorLand
-from ..ledger.events import recorded, stored_text
+from ..config.config.settings import private_digest
+from ..ledger.events import recorded
 from ..ledger.questions import Conflict, NoteNeeded as NoteNeeded, Question, bound_terms, questions
-from .question_terms import terms as _terms, text as _text
+from .question_terms import get_question as _get, check_note_length as _check_note, same_facts, terms as _terms, text as _text
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
 from . import actions, limit_terms, pause_owner, promise_terms, refreshed_repair
 from . import command_questions, check_review, review_answer, review_follow_up, review_lock, review_terms
-from .common import digest_of, facade, pinned
+from .common import digest_of, facade, hidden_notice, pinned
 from . import delivery_command, delivery_stream, propose_delivery, delivery_same, delivery_policy, delivery_field, related_delivery
 from .publish_questions import publish_terms
 from .land_questions import land_terms
@@ -66,12 +67,6 @@ def _require_answerable(stream: str, same: bool) -> None:
     _require_open(stream)
 
 
-def _get(events: list[Event], identity: str) -> Question:
-    if not isinstance(identity, str) or not (q := questions(events).get(identity)):
-        raise Conflict("This question is no longer available. Review the open questions.")
-    return q
-
-
 def ask_owner(args: dict[str, Any], session: str | None) -> dict[str, Any]:
     stream = validate_workstream_slug(args.get("workstream"))
     if args.keys() == {"workstream", "status"}:
@@ -107,7 +102,7 @@ def _repair_duplicate(q: Question, facts: dict[str, Any], previous: list[Questio
     old = q.asked.data["facts"]
     same_handoff = all(old.get(k) == facts.get(k) for k in ("card_id", "run_id", "block", "lost"))
     if q.asked.data["kind"] == "worker_question":
-        same_handoff = same_handoff and old["request_id"] == facts["request_id"]
+        same_handoff = same_handoff and old["request_id"] == facts["request_id"] and old.get("terms") == facts["terms"]
     if q.asked.data["kind"] == "merge_only":
         if old["terms"]["change"] != facts["terms"]["change"]:
             return []
@@ -117,15 +112,15 @@ def _repair_duplicate(q: Question, facts: dict[str, Any], previous: list[Questio
     if q.asked.data["kind"] in ("plan", "design"):
         if old["slug"] != facts["slug"]:
             return []
-        same_handoff = old == facts and q.asked.data["kind"] == "design"
-    if (not q.end and old == facts) or (q.end and q.end.type == "decision.made" and same_handoff):
+        same_handoff = same_facts(q.asked.data["kind"], old, facts) and q.asked.data["kind"] == "design"
+    if (not q.end and same_facts(q.asked.data["kind"], old, facts)) or (q.end and q.end.type == "decision.made" and same_handoff):
         previous.append(q)
     elif not q.end and (old["card_id"] == facts["card_id"] or q.asked.data["kind"] in ("plan", "design")):
         return _withdraw(q, "The terms changed.")
     return []
 
 
-def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: list[Question]) -> list[New]:
+def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: list[Question], given: dict[str, Any]) -> list[New]:
     writes = []
     for q in (q for q in history.values() if q.asked.data["kind"] == data["kind"]):
         old = q.asked.data
@@ -133,7 +128,8 @@ def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: lis
             writes.extend(_repair_duplicate(q, data["facts"], previous))
             continue
         if data["kind"] not in delivery_same:
-            if not q.end and old["digest"] == data["digest"]:
+            # Withheld questions pin the original request; otherwise the stored terms are the originals.
+            if not q.end and (old["original"] == private_digest(given) if "original" in old else q.terms() == _terms(given)):
                 previous.append(q)
             continue
         kind = data["kind"]
@@ -155,12 +151,14 @@ def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: lis
 def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> dict[str, Any]:
     """Ask once per kind and set of terms. A duplicate cannot redirect the answer."""
     prepare, _ = _KINDS[kind]
-    given, args = args, recorded(args)  # before its wording: to withhold part of a sentence is not the same as part of a fact in it
-    fields = prepare(args)
+    from .delivery import recorded_offer
     publishing = kind in delivery_same
+    given = args
+    args = recorded_offer(args) if publishing else recorded(args)
+    fields = prepare(args)
     automatic = kind in ("retry_limit", "promise_change", "plan", "design", "worker_question", "merge_only")
     if session is not None or not (automatic or publishing and args["surface"] == "cli"):
-        if not isinstance(session, str) or not valid_session(session) or stored_text(session, "orchestrator") != session:
+        if not isinstance(session, str) or not valid_session(session):
             raise ValueError("The asking session is missing or cannot receive an answer.")
     repo = args["slug"] if publishing or automatic else pause_owner.repo_slug(stream)
     if not repo:
@@ -175,7 +173,7 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
 
     def open_once(events: list[Event]) -> list[New]:
         _require_open(stream)
-        writes = _reconcile(questions(events), data, previous)
+        writes = _reconcile(questions(events), data, previous, given)
         if not previous:
             writes.append(New("decision.asked", "orchestrator", data))
         return writes
@@ -190,7 +188,9 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
         reason = "Landing needs human approval" if kind == "land" else "Publishing needs human approval"
         return {"ok": False, outcome: False, "question_id": question.asked.id, "directive": directive,
                 "error": f"{reason} (show this question and wait for the owner)."}
-    return {"ok": True, **question.view(), "directive": directive}
+    labels = {"question": "the question", "why": "the reason (why)", "options": "the options", "blocks": "what this blocks"}
+    notice = hidden_notice(*((label, given.get(key), args.get(key)) for key, label in labels.items())) if kind == "question" else {}
+    return {"ok": True, **question.view(), "directive": directive, **notice}
 
 
 def _card_fields(q: Question) -> dict[str, Any]:
@@ -250,7 +250,7 @@ def _check_delivery(q: Question) -> dict[str, Any]:
     kind = q.asked.data["kind"]
     field = delivery_field[kind]
     d = q.asked.data[field]
-    if recorded(_KINDS[kind][0](d)) != q.terms() or d["workstream"] != q.asked.stream:
+    if terms_digest(bound_terms(q.asked.data)) != q.asked.data["digest"] or d["workstream"] != q.asked.stream:
         raise Conflict(f"The {field} no longer matches the question.")
     try:
         (Landing if kind == "land" else Publication).recheck(d)
@@ -285,12 +285,15 @@ def _check_repair(q: Question, *, local: bool) -> dict[str, Any]:
         reason = "The Change, its base or its earlier Builds changed."
     elif data["kind"] == "worker_question":
         facts = worker_facts(q.asked.stream, data["facts"]["card_id"], data["facts"]["board_mark"])
-        live = _review_data(dict(data, repo=facts["slug"]), facts) if facts else None
+        live = (data if same_facts(data["kind"], data["facts"], facts) else _review_data(dict(data, repo=facts["slug"]), facts)) if facts else None
         reason = "The Card no longer waits for this answer."
     elif data["kind"] in ("plan", "design"):
         from . import review_facts
         old = data["facts"]
         facts = review_facts(q.asked.stream, data["kind"], old["repository"], old["unit"])
+        if (facts and same_facts(data["kind"], old, facts)
+                and q.terms() == dict(_KINDS[data["kind"]][0](old), why=data["why"])):
+            return {"kind": data["kind"]}
         live = _review_data(data, facts) if facts and facts["card_id"] == old["card_id"] else None
         reason = "The question changed since it was shown."
     else:
@@ -395,7 +398,7 @@ def deliver(data: dict[str, Any], caller: Caller | None, session: str | None = N
 
 
 def confirmation(stream: str, question: str, option: str, note: str, digest: str) -> Terms:
-    return Terms(question, 1, digest, option, {"stream": stream, "note": note}, "cli")
+    return Terms(question, 1, digest, option, {"stream": stream, "note": private_digest(note) if note else ""}, "cli")
 
 
 def _check_terms(q: Question | None, data: dict[str, Any], digest: str, question: str, option: str) -> None:
@@ -427,7 +430,7 @@ def _check_repeat(q: Question | None, made: dict[str, Any], previous: list[Event
         return
     if q.end.type != "decision.made":
         raise Conflict("This question was withdrawn. Nothing was recorded.")
-    if any(q.end.data.get(k) != v for k, v in made.items()):
+    if not ledger.events.same_note(q.end.data, made) or any(q.end.data.get(k) != made[k] for k in ("kind", "option", "digest")):
         raise Conflict(f"Already answered: {q.option(q.end.data['option'])['label']}. A different answer or note is not recorded.")
     previous.append(q.end)
 
@@ -442,10 +445,6 @@ def _prepare_answer(stream: str, question: str, digest: str, option: str, note: 
         return snapshot, None
     _check_terms(q, q.asked.data, digest, question, option)
     chosen = q.checked_option(option, note)
-    try:
-        check_note(stream, note, exact=q.asked.data["kind"] in ("plan", "design"))
-    except ValueError as exc:
-        raise NoteNeeded(str(exc)) from None
     try:
         return snapshot, _KINDS[q.asked.data["kind"]][1](q, chosen, snapshot)
     except (StateUnknown, Conflict):
@@ -538,11 +537,6 @@ def _checked_command(stream: str, events: list[Event], event: New,
     return [event]
 
 
-def _check_note(note: str) -> None:
-    if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
-        raise ValueError("A note can have at most 4000 characters and no NUL.")
-
-
 def decide(stream: str, question: str, option: str, note: str, digest: str, caller: Caller | _Authorized,
            *, typed: str | None = None, command: dict[str, Any] | None = None,
            identity: str | None = None, key: str | None = None, cutoff: ledger.store.Cutoff | None = None) -> dict[str, Any]:
@@ -557,7 +551,7 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
         q = _get(events, question) if question else None
         data = q.asked.data if q else {"kind": "plan"} if change else command
         assert data is not None
-        made = {"kind": data["kind"], "option": option, "note": note if change else stored_text(note, "owner"), "digest": digest}
+        made = dict(kind=data["kind"], option=option, note=shown, digest=digest, **note_mark)
         decision = New("decision.made", "owner", made, cause=question or None, identity=identity, key=key)
         if isinstance(caller, _Authorized) or cutoff is not None:
             made.update(data)
@@ -585,11 +579,17 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
     from ..config.config import plan_approval_lock
     from contextlib import nullcontext
 
+    asked = _get(ledger.read(stream), question) if question else None
+    note_mark = {"note_mark": private_digest(note)} if note else {}
+    exact = change or bool(asked and not asked.end and asked.asked.data["kind"] in ("plan", "design", "retry_limit"))
+    shown = check_note(stream, note, exact=exact)
     if cutoff is not None:
         return cutoff.commit(answer([])[0])
-    review = bool(question) and _get(ledger.read(stream), question).asked.data["kind"] == "review_rejected"
+    review = bool(asked and asked.asked.data["kind"] == "review_rejected")
     # Serialize retirement with admission. Delivery takes these locks itself after the commit.
     with review_lock(change or review), plan_approval_lock() if change else nullcontext():
         snapshot, prepared = _prepare_answer(stream, question, digest, option, note) if question else ([], None)
         written = ledger.append(stream, answer)
-    return _receipt(written, previous, stream, command, result, desktop=isinstance(caller, Caller) and caller.surface == "desktop")
+    receipt = _receipt(written, previous, stream, command, result, desktop=isinstance(caller, Caller) and caller.surface == "desktop")
+    receipt.update(hidden_notice(("your note", note, shown)))
+    return receipt

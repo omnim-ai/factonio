@@ -17,7 +17,7 @@ from ..ledger.questions import Question
 from ..trail.history import stream_rows
 from ..verification.panel_parts.stamps import parse_json_list
 from .guarded_resume import SavedWait, WorkerWait, board_refusal, trail_refusal
-from .interventions import BOUND_DECISIONS
+from .interventions import BOUND_DECISIONS, validate_request
 
 _TASK_SQL = (f"SELECT id, {WORKSTREAM_SELECT}, assignee, status, skills, block_kind, block_recurrences, "
              "scheduled_until, claim_lock, claim_expires, worker_pid, current_run_id FROM tasks WHERE id = ?")
@@ -53,6 +53,22 @@ def board_facts(conn: sqlite3.Connection, wait: WorkerWait) -> dict[str, Any]:
             "comment": dict(comment) if comment else None}
 
 
+def terms_digest(history: list[ledger.Event], request_id: str) -> str:
+    """Bind the immutable original mark and the request to this installation's current key."""
+    from ..config.config.settings import private_digest
+
+    event = next((e for e in history if e.id == request_id), None)
+    if event is None:
+        return ""
+    if "request_mark" not in event.data:
+        # The old question pinned the validated request itself, with JSON's default separators.
+        request, _ = validate_request(event.data.get("evidence"))
+        return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest() if request else ""
+    if not ledger.events.valid_mark(event.data["request_mark"]):
+        return ""
+    return private_digest([event.id, event.data["request_mark"]])
+
+
 def history_refusal(history: list[ledger.Event], wait: WorkerWait) -> str | None:
     requests = [r for r in stream_rows(history) if r["type"] == "observation.recorded"
                 and r["card_id"] == wait.card_id and r["decision"] in BOUND_DECISIONS]
@@ -61,7 +77,7 @@ def history_refusal(history: list[ledger.Event], wait: WorkerWait) -> str | None
     return trail_refusal(wait, {
         "boards": [{"decision": "request.accepted", "evidence": {"board": wait.board if board == stamp else None}}
                    for board in boards],
-        "requests": requests})
+        "requests": requests, "terms": terms_digest(history, wait.request_id)})
 
 
 def proven(conn: sqlite3.Connection, history: list[ledger.Event], stream: str, f: dict[str, Any]) -> bool:

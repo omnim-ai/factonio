@@ -305,16 +305,31 @@ class TestItHoldsWhenThingsGoWrong(CommandsCase):
 
 
 class TestWhatTheOwnerReads(CommandsCase):
-    def test_a_hidden_folder_is_said_to_be_hidden_and_can_be_read_in_full(self) -> None:
+    def test_the_local_command_names_the_same_folder_as_the_dry_run(self) -> None:
         w, j, ran = self.stopped()
         [item] = self.items(w)
         why = item["intervention"]["why"]
-        self.assertNotIn(str(ran.parent), why, "the ledger keeps no host path")
-        self.assertIn("hermes factonio harness approve", why)
-        self.assertIn("--dry-run", why)
+        self.assertIn(f"touch {ran}", why)
+        self.assertNotIn("Some details are hidden", why)
         full = w.owner_types("harness", "approve", w.name, "--dry-run")
         self.assertIn(f"touch {ran}", json.dumps(full))
         self.assertEqual(self.approved(w), 0)
+
+    def test_a_shortened_command_still_points_to_the_dry_run(self) -> None:
+        with world() as w:
+            command = "echo " + "a" * 40
+            _harness(w, command)
+            j = w.start()
+            self.assertTrue(j.build()["ok"])
+            self.assertFalse(j.verify()["ok"])
+            [item] = self.items(w)
+            why = item["intervention"]["why"]
+            self.assertNotIn(command, why)
+            self.assertIn("Some details are hidden", why)
+            self.assertIn("hermes factonio harness approve", why)
+            self.assertIn("--dry-run", why)
+            self.assertIn(command, json.dumps(w.owner_types("harness", "approve", w.name, "--dry-run")))
+            self.assertEqual(self.approved(w), 0)
 
     def test_it_is_written_for_a_person(self) -> None:
         w, j, ran = self.stopped()

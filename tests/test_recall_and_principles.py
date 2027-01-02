@@ -240,17 +240,17 @@ class TestRecallSelection(unittest.TestCase):
                                why="Login form failed", result="reject")
             match = trail.log_decision("verify_blackbox", workstream="old-b", repo_slug="acme-sample", phase="verify",
                                        why="Pagination off by one", result="reject",
-                                       evidence={"holdout_dir": "/runs/x/holdout", "note": "holdout/02-edge.md failed"})
+                                       evidence={"holdout_dir": "/runs/x/holdout/", "note": "holdout/02-edge.md failed"})
             trail.log_decision("verify_blackbox", workstream="old-c", repo_slug="acme-sample", phase="verify",
                                why="Unrelated newest reject, see /runs/x/holdout/02-edge.md", result="reject")
             res = trail.recall_decisions(repo="acme-sample", query="Fix pagination", limit=3)
             self.assertEqual(res["items"][0]["id"], match["id"])
-            self.assertEqual(match["evidence"], {"note": trail.HOLDOUT_REDACTED})  # scrubbed before it was stored
+            self.assertEqual(match["evidence"], {"holdout_dir": "[withheld: barrier]", "note": "[withheld: barrier]"})  # scrubbed before it was stored
             blob = json.dumps(res) + trail.render_recall_markdown(res) + trail.render_recall_text(res)
-            self.assertNotIn("holdout", blob.replace('"query"', ""))
+            self.assertNotIn("holdout/", blob.lower())
             self.assertNotIn("02-edge", blob)
             self.assertEqual((res["items"][0]["why"], res["items"][0]["evidence"]), ("Pagination off by one",
-                                                                                   {"note": "[redacted]"}))
+                                                                                   match["evidence"]))
 
 
 class TestRecallRenderers(unittest.TestCase):
@@ -720,8 +720,8 @@ class TestRecallSpacedHoldoutPaths(unittest.TestCase):
             self.assertTrue(trail.contains_holdout_reference(f"see {path}"), repr(path))
         for prose in ("hold out for review", "Hold out until CI is green", "hold the line; check out main"):
             self.assertFalse(trail.contains_holdout_reference(prose), prose)
-            self.assertEqual(trail._recall_redact_text(prose), prose)
-        self.assertEqual(trail._recall_redact_text('Review "/a/holdout/b c.md" before retry'), "[redacted]")
+            self.assertEqual(trail.scrub_public(prose), prose)
+        self.assertEqual(trail.scrub_public('Review "/a/holdout/b c.md" before retry'), "[withheld: barrier]")
 
     def test_spaced_paths_never_reach_recall_or_definition_card(self):
         from factonio import trail
@@ -744,8 +744,8 @@ class TestRecallSpacedHoldoutPaths(unittest.TestCase):
                 self.assertEqual(res["count"], 2, res)
                 self._assert_clean(_blob(res))
                 item = next(i for i in res["items"] if i["id"] == esc["id"])
-                self.assertEqual((item["why"], item["result"]), ("[redacted]", "[redacted]"))
-                self.assertEqual(item["evidence"], {"note": "[redacted]", "ok": "hold out for review"})
+                self.assertEqual((item["why"], item["result"]), ("[withheld: barrier]", "[withheld: barrier]"))
+                self.assertEqual(item["evidence"], {"note": "[withheld: barrier]", "ok": "hold out for review"})
                 run = _cli()
                 for fmt in ("--json", "--markdown"):
                     code, out = run("trail", "--recall", "--repo", "acme/sample", fmt)
@@ -768,7 +768,7 @@ class TestRecallSpacedHoldoutPaths(unittest.TestCase):
                                          "why": 'Review "/runs/holdout/01 secret-scenario-name.md" now'}],
                   "counts": {"escapes": 1}}
         for out in (trail.render_recall_markdown(recall), trail.render_recall_text(recall)):
-            self.assertIn("[redacted]", out)
+            self.assertIn("[withheld: barrier]", out)
             self._assert_clean(out)
 
 
@@ -800,10 +800,10 @@ class TestRecallAnsiEscapeSequences(unittest.TestCase):
 
         for path in self.PATHS:
             self.assertTrue(trail.contains_holdout_reference(path), repr(path))
-            self.assertEqual(trail._recall_redact_text(f"see {path} now"), "[redacted]", repr(path))
+            self.assertEqual(trail.scrub_public(f"see {path} now"), "[withheld: barrier]", repr(path))
         colored = "\x1b[32mPASS\x1b[0m: 505 tests"
         self.assertFalse(trail.contains_holdout_reference(colored))
-        self.assertEqual(trail._recall_redact_text(colored), "PASS: 505 tests")
+        self.assertEqual(trail.fold_text(trail.scrub_public(colored)), "PASS: 505 tests")
         self.assertFalse(trail.contains_holdout_reference("\x1b[1mhold out\x1b[0m for review"))
 
     def test_ansi_paths_never_reach_recall_or_definition_card(self):
@@ -827,7 +827,7 @@ class TestRecallAnsiEscapeSequences(unittest.TestCase):
                 self.assertEqual(res["count"], 2, res)
                 self._assert_clean(_blob(res))
                 item = next(i for i in res["items"] if i["id"] == esc["id"])
-                self.assertEqual((item["why"], item["result"]), ("[redacted]", "[redacted]"))
+                self.assertEqual((item["why"], item["result"]), ("[withheld: barrier]", "[withheld: barrier]"))
                 run = _cli()
                 for fmt in ("--json", "--markdown"):
                     code, out = run("trail", "--recall", "--repo", "acme/sample", fmt)

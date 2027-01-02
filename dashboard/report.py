@@ -23,9 +23,7 @@ _REPORT_NAME = "investigation.md"
 _REPORT_MAX_BYTES = 256 * 1024
 
 
-def _hermes_path_markers() -> tuple[str, ...]:
-    home = _config.get_root_hermes_home_path()
-    return _served.path_markers((str(home), str(home.resolve()), _served.RUNS_MARKER))
+_readers = importlib.import_module(f"{bootstrap.PKG_NAME}.trail.readers")
 
 
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -86,7 +84,7 @@ def workstream_report(workstream: str) -> Any:
         raise validation.unprocessable("The investigation report contains binary (NUL) data.")
     # Fail-closed line policy (decision d_fc009afdf6ad): prose is never parsed for paths (`served.served_lines`).
     # A read past the limit is a bounded prefix: its final line was never seen whole, so it is withheld too.
-    served = _served.served_lines(data, _hermes_path_markers(), max_bytes=_REPORT_MAX_BYTES,
+    served = _served.served_lines(data, _readers.scenario_names(workstream), max_bytes=_REPORT_MAX_BYTES,
                                   complete=len(data) <= _REPORT_MAX_BYTES)
     result.update(
         exists=True,

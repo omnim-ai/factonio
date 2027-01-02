@@ -34,7 +34,8 @@ from ..metrics.card_scope import read_retry_records
 from ..metrics.kpi import default_kanban_db_path
 from ..verification.panel import classify_phase
 from ..verification.retry_charges import unit_retries
-from ..foundation.vocabulary import scrub_public
+from ..summaries.outside import local_view, outgoing
+from ..config.config.settings import private_digest
 from ..metrics.card_activity import (
     batched_card_activity,
     default_runs_root,
@@ -77,11 +78,11 @@ def _card_revision_digest(task: dict[str, Any], comments: list[dict[str, Any]]) 
         "block_recurrences": task.get("block_recurrences"),
         "comments": [(c.get("author"), c.get("body"), c.get("created_at")) for c in human_comments[:4]],
     }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+    return private_digest(["watchdog", payload])[:16]
 
 
 def _alert_dedup_key(finding: dict[str, Any]) -> str:
-    """Stable alert identity: card revision + finding kind + current run.
+    """Public alert identity: Card + finding kind + current run. The tick also checks the private revision.
 
     Age counters and triage rationale are deliberately excluded so a persisting condition is
     reported once, while an escalation (e.g. ``stale_running`` -> ``dead_worker``) or a new run
@@ -107,7 +108,7 @@ def _parse_triage_verdict(raw: Any) -> Optional[dict[str, str]]:
     classification = str(data.get("classification") or "").strip().lower().replace("-", "_")
     if classification not in TRIAGE_CLASSIFICATIONS:
         return None
-    rationale = " ".join(str(data.get("rationale") or "").split())[:_RATIONALE_MAX]
+    rationale = " ".join(local_view(str(data.get("rationale") or "")).split())[:_RATIONALE_MAX]
     return {"classification": classification, "rationale": rationale}
 
 
@@ -145,9 +146,12 @@ def _llm_triage_fn(model_info: dict[str, Any], timeout_s: float, llm: Any = None
         return None
 
     def _triage(context: dict[str, Any]) -> Any:
+        public = outgoing(context)
+        for comment in public.get("recent_comments", []):
+            comment["body"] = comment["body"][:300]
         messages = [
             {"role": "system", "content": _TRIAGE_SYSTEM_PROMPT},
-            {"role": "user", "content": json.dumps(context, default=str, sort_keys=True)},
+            {"role": "user", "content": json.dumps(public, default=str, sort_keys=True)},
         ]
         return plugin_llm_complete(client, model_info, messages, task=TRIAGE_TASK, max_tokens=256,
                                    timeout_s=timeout_s, purpose="factonio_watchdog_triage")
@@ -203,12 +207,11 @@ def _triage_ambiguous_stall(
 
     verdict: Optional[dict[str, Any]] = None
     try:
-        public_context = scrub_public(context)
-        verdict = _parse_triage_verdict(_call_with_timeout(lambda: triage_fn(public_context), timeout_s))
+        verdict = _parse_triage_verdict(_call_with_timeout(lambda: triage_fn(context), timeout_s))
         if verdict is None:
-            logger.debug("factonio watchdog triage for %s returned invalid output", tid)
+            logger.debug("factonio watchdog triage returned invalid output")
     except Exception as exc:
-        logger.debug("factonio watchdog triage for %s failed (%s)", tid, exc)
+        logger.debug("factonio watchdog triage failed (%s)", type(exc).__name__)
         verdict = None
 
     cooldowns[tid] = {
@@ -253,14 +256,14 @@ def _blocked_finding(
     cap = _retry_cap_reason(int(task.get("consecutive_failures") or 0), unit_retries, max_retries,
                             retries_known=retries_known)
     if cap is not None:
-        return {**base, "kind": "retry_cap_reached", "reason": f"{cap}: {scrub_public(task.get('result') or 'no reason')}"}
+        return {**base, "kind": "retry_cap_reached", "reason": f"{cap}: {local_view(task.get('result') or 'no reason')}"}
     if last_activity and (now_ts - float(last_activity)) >= blocked_s:
         mins = int((now_ts - float(last_activity)) // 60)
         return {
             **base,
             "kind": "blocked_waiting",
             "reason": f"Blocked ({task.get('block_kind') or 'unknown'}) for {mins}m: "
-            f"{scrub_public(task.get('result') or 'waiting on input')}",
+            f"{local_view(task.get('result') or 'waiting on input')}",
         }
     return None
 
@@ -283,6 +286,7 @@ def scan_stuck_cards(
     runs_root: Optional[Path] = None,
     llm: Any = None,
     triage: bool = True,
+    revisions: Optional[dict[str, str]] = None,
 ) -> list[dict[str, Any]]:
     """Inspect kanban.db read-only and return structured alerts for stuck Factonio cards.
 
@@ -320,7 +324,7 @@ def scan_stuck_cards(
             for row in rows:
                 _evaluate_card(dict(row), activity, opts, findings, ambiguous)
     except sqlite3.Error as exc:
-        logger.debug("factonio watchdog scan skipped (%s)", exc)
+        logger.debug("factonio watchdog scan skipped (%s)", type(exc).__name__)
         return []
 
     if ambiguous and triage:
@@ -334,8 +338,21 @@ def scan_stuck_cards(
             timeout_s=min(MAX_TRIAGE_TIMEOUT_S, max(0.1, float(triage_timeout_s))),
             llm=llm,
         )
-    # Card titles, results and triage rationales are free text: findings leave the scan barrier-scrubbed.
-    return [scrub_public(f) for f in findings]
+    # Only the writing tick needs private revision identity. A status read must never create a key.
+    if revisions is not None:
+        tasks = {r["id"]: dict(r) for r in rows}
+        for finding in findings:
+            tid = finding["task_id"]
+            revisions[tid] = _card_revision_digest(tasks[tid], activity["comments"].get(tid, []))
+    visible = local_view(findings)
+    return [view for raw, view in zip(findings, visible, strict=True) if _same_route(raw, view)]
+
+
+def _same_route(raw: dict[str, Any], shown: dict[str, Any]) -> bool:
+    if all(shown.get(k) == raw[k] for k in ("task_id", "session_id", "workstream")):
+        return True
+    logger.warning("Watchdog notice stopped. Check the Card, session and Workstream identifiers for private text.")
+    return False
 
 
 def _blocked_unit_retries(rows: list[Any]) -> dict[Any, Optional[int]]:
@@ -432,7 +449,8 @@ def _evaluate_card(
         "workstream": task.get("workstream") or "",
         "session_id": task.get("session_id") or "",
         "status": status,
-        "digest": _card_revision_digest(task, comments),
+        # Public alert identity contains no fingerprint of private text.
+        "digest": hashlib.sha256(str((tid, status, task.get("created_at"))).encode()).hexdigest()[:16],
         "run_id": (run or {}).get("id"),
     }
 
@@ -440,7 +458,7 @@ def _evaluate_card(
         findings.append({
             **base,
             "kind": "triage",
-            "reason": scrub_public(task.get("result") or "Card escalated to triage and needs intervention."),
+            "reason": local_view(task.get("result") or "Card escalated to triage and needs intervention."),
         })
         return
     if status == "blocked":
@@ -565,7 +583,7 @@ def _side_effect_signals(
 
 def _recent_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
-        {"author": scrub_public(c.get("author")), "body": scrub_public(str(c.get("body") or ""))[:300]}
+        {"author": c.get("author"), "body": str(c.get("body") or "")}
         for c in comments
         if c.get("author") != WATCHDOG_AUTHOR
     ][:3]
@@ -688,7 +706,7 @@ def _apply_triage(
             continue
         verdict = _triage_ambiguous_stall(
             finding,
-            context,
+            outgoing(context) if triage_fn is not None else context,
             triage_fn=fn,
             cooldowns=cooldowns,
             now_ts=now_ts,
@@ -759,7 +777,7 @@ def _summarize_alert(item: dict[str, Any], cache: dict[str, Any], deadline: floa
         summary = summarize_watchdog_alert_sync(str(item.get("task_id") or ""), fields, repo_slug=slug,
                                                 timeout_s=min(WATCHDOG_TIMEOUT_S, remaining))
     except Exception as exc:
-        logger.debug("watchdog alert summary skipped: %s", exc)
+        logger.debug("watchdog alert summary skipped: %s", type(exc).__name__)
         return
     if not summary:
         return
@@ -797,7 +815,7 @@ def status_findings(
     try:
         rules = _scan_rule_settings(load_settings(use_root=True))
     except (TypeError, ValueError) as exc:
-        logger.debug("factonio watchdog status findings skipped (%s)", exc)
+        logger.debug("factonio watchdog status findings skipped (%s)", type(exc).__name__)
         return {}
     findings = scan_stuck_cards(db_path, now=now, **rules, pid_alive_fn=pid_alive_fn, runs_root=runs_root, triage=False)
     return {
@@ -837,8 +855,10 @@ def run_watchdog_tick(
     db_path = db_path_override if db_path_override is not None else default_kanban_db_path(board)
 
     cooldowns: dict[str, Any] = dict(ctx.state.get(STATE_KEY_TRIAGE_COOLDOWNS + suffix, {}) or {})
+    revisions: dict[str, str] = {}
     findings = scan_stuck_cards(
         db_path,
+        revisions=revisions,
         now=now_ts,
         **_scan_rule_settings(settings),
         pid_alive_fn=pid_alive_fn,
@@ -863,12 +883,15 @@ def run_watchdog_tick(
     summary_deadline = time.monotonic() + WATCHDOG_TIMEOUT_S
     for item in findings:
         tid = item["task_id"]
-        key = _alert_dedup_key(item)
+        key = f"{_alert_dedup_key(item)}:{revisions[tid]}"
         if reported.get(tid) == key:
             continue
-        reported[tid] = key
         _summarize_alert(item, summary_cache, summary_deadline)
-        item = scrub_public(item)
+        public = outgoing(item)
+        if not _same_route(item, public):
+            continue
+        reported[tid] = key
+        item = public
         emitted.append(item)
         try:
             ctx.emit("watchdog_alert", item)

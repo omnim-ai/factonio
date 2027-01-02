@@ -1090,7 +1090,7 @@ class TestCardVendorField(unittest.TestCase):
                 self.assertEqual(cards._barrier_str(cards.infer_model_vendor(provider, model)), want)
         with isolated_hermes_home(stores=True) as home:
             self._seed(home / "kanban.db", time.time())
-            for tainted in ("holdout", "my-holdout-vendor"):
+            for tainted in ("holdout/x", "my-holdout/vendor"):
                 with mock.patch.object(cards, "infer_model_vendor", return_value=tainted):
                     rows = cards.thread_cards(home / "kanban.db", workstream="ws-v")["cards"]
                     self.assertEqual([row["vendor"] for row in rows], [None] * 6)

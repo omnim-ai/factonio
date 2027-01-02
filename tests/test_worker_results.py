@@ -185,13 +185,23 @@ class TestADesign(ChoiceCase):
 
 class TestAnAssessment(LimitCase):
     def test_it_is_handed_over_once(self) -> None:
-        w, j = self.at_limit()
+        from factonio.config.config.settings import private_digest
+
+        w = self.enterContext(world(max_retries="1"))
+        with mock.patch.object(w, "work", wraps=w.work) as sent:
+            _, j = self.at_limit(w=w)
         [event] = results(j, "assessment")
         events = ledger.read(j.id)
-        self.assertEqual(handoff(events, event.data, closed=True), [], "a lost answer is repeated")
+        assignment = assessment_assignments(events)[event.data["card_id"]]
+        self.assertEqual(sent.call_args.args[0], event.data["card_id"])
+        meta = sent.call_args.kwargs["metadata"]  # replay the original inventory in the order actually submitted
+        mark = private_digest([assignment, meta])
+        self.assertEqual(handoff(events, event.data, closed=True, original_mark=mark), [], "a lost answer is repeated")
         changed = {**event.data, "result": {**event.data["result"], "outcome": "complete_fix"}}
         with self.assertRaises(ValueError):
-            handoff(events, changed)
+            handoff(events, changed, original_mark=private_digest([assignment, dict(meta, outcome="complete_fix")]))
+        with self.assertRaises(ValueError):
+            handoff(events, event.data, closed=True)
         before = [e for e in events if e.id != event.id]
         self.assertEqual(len(handoff(before, event.data)), 1)
         with self.assertRaises(ValueError):

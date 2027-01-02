@@ -35,6 +35,13 @@ class ScenariosUnusable(OSError):
     cannot help. Any other `OSError` of `private_names` says nothing about it."""
 
 
+class AmendmentSourceUnavailable(ValueError):
+    """A fixed refusal: no part of the unreadable plan belongs in the reply."""
+
+    def __init__(self) -> None:
+        super().__init__("The recorded plan cannot be read. No amendment was started.")
+
+
 class NotRestored(OSError):
     """A refused replacement that could not be undone for each document in ``backups``: its previous file is kept beside it
     under that name, ``None`` when there was no file before and the new one could not be removed."""
@@ -99,10 +106,8 @@ def keyed_digest(root: Path, path: Path, data: bytes) -> str:
     return hmac.new(_key(root, path), data, "sha256").hexdigest()
 
 
-def seal(data: bytes, mark: str) -> bytes:
-    """``data`` and a last line with 32 digits of its private digest. Whoever can read the file can check its SHA-256; whoever
-    only knows that SHA-256 cannot try out what a withheld part of the text was."""
-    return data + _SEAL % mark[:32].encode("ascii")
+def stamp(copy: bytes, mark: str) -> bytes:
+    return copy + _SEAL % mark[:32].encode("ascii")
 
 
 def unseal(raw: bytes) -> bytes:
@@ -202,11 +207,12 @@ def observe_public_document(directory: Path, name: str) -> tuple[Optional[str], 
     return (None, "holds a NUL character") if "\0" in text else (text, "")
 
 
-def private_names(root: Path) -> Scenarios:
+def private_names(root: Path, *, include_special: bool = False) -> Scenarios:
     """The entries of `scan_scenarios` for a decision that needs every name: ``()`` only when nothing is there. ``root``,
     its parent and every directory below are each opened without following a link and listed through that descriptor.
     `OSError`, naming no path, unless ``root`` is a real directory that holds only directories and regular files
-    (`ScenariosUnusable`) and stays the same while it is read."""
+    (`ScenariosUnusable`) and stays the same while it is read. For checking an existing receipt only,
+    ``include_special`` counts the names of links and special files without opening them."""
     try:
         with open_confined(*_beside(root.parent, root.name)) as (parent, top):
             entries = _settled_entries(parent, root.name, top)
@@ -214,7 +220,7 @@ def private_names(root: Path) -> Scenarios:
         return ()
     except OSError:
         entries = None
-    unusable = entries is not None and any(kind == "other" for _, kind in entries)
+    unusable = not include_special and entries is not None and any(kind == "other" for _, kind in entries)
     if entries is None or unusable:
         raise (ScenariosUnusable if unusable else OSError)(
             "the hidden scenario directory could not be read (it is or holds a link or special file, cannot be listed or "
@@ -295,6 +301,7 @@ def _beside_name(name: str, kind: str) -> str:
 def _stage(parent: int, name: str, text: str, cleanup: contextlib.ExitStack) -> _Staged:
     """A new private file in ``parent`` that holds ``text``, synced and read back; closed, and gone unless moved, after
     ``cleanup``."""
+    # Local drafts are exact views; the hand-off projects the permanent copy.
     partial, data = _beside_name(name, "partial"), text.encode("utf-8")
     fd = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
     cleanup.callback(os.close, fd)

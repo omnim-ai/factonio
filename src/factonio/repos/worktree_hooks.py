@@ -91,8 +91,8 @@ def _prune_registered(board: Optional[str], db_path: Optional[Path], out: Worktr
 
 
 def _log_summary(event: str, task_id: str, note: str, out: WorktreeCleanup) -> None:
-    logger.info("factonio worktree housekeeping %s %s%s: removed=%d pruned_metadata=%d held=%d errors=%d", event,
-                task_id, note, len(out["removed"]), len(out["pruned_metadata"]), len(out["held"]),
+    logger.info("factonio worktree housekeeping %s%s: removed=%d pruned_metadata=%d held=%d errors=%d", event,
+                note, len(out["removed"]), len(out["pruned_metadata"]), len(out["held"]),
                 len(out["errors"]))
 
 

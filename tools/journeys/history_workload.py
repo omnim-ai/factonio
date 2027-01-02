@@ -298,6 +298,8 @@ def seed_trail(names: list[str], count: int, rng: random.Random) -> None:
 
 def mutate(change: str) -> dict[str, Any]:
     """Change only the isolated home selected by the parent process."""
+    from hermes_filter import bind_filter
+    bind_filter()
     import os
     import sqlite3
     from pathlib import Path
@@ -370,6 +372,8 @@ def seed_config() -> None:
 def seed(scale: str) -> dict[str, Any]:
     from factonio import ledger
     from hermes_cli import kanban_db as kb
+    from hermes_filter import bind_filter
+    bind_filter()
     ledger.append("factory", lambda _: [])
     from factonio.config.config import save_repos_store
     from factonio import ledger

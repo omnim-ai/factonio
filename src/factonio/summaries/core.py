@@ -15,7 +15,7 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any, Optional
 
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, fold_text, scrub_public
+from ..foundation.vocabulary import contains_holdout_reference, fold_text, scrub_public
 
 NAME_KINDS: tuple[str, ...] = ("workstream_name", "unit_name", "card_name")
 ATTENTION_KINDS: tuple[str, ...] = ("card_attention", "panel_disagreement", "gate_hold", "watchdog_alert")
@@ -122,12 +122,9 @@ def validate_entity_key(entity_key: Any) -> str:
 
 
 def _clean_scalar(value: Any) -> Any:
-    """Barrier-checked, then folded, whitespace-collapsed, bounded text; finite numbers, booleans and ``None``
-    pass; else dropped. The barrier sees the FULL string so truncation can never cut a reference off."""
+    """Shape only: folding lines before projection can break a multi-line credential."""
     if isinstance(value, str):
-        if contains_holdout_reference(value):
-            return HOLDOUT_REDACTED
-        return " ".join(fold_text(value).split())[:MAX_INPUT_FIELD_CHARS]
+        return value
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, float) and math.isfinite(value):
@@ -145,7 +142,7 @@ def _clean_value(value: Any) -> Any:
     return _clean_scalar(value)
 
 
-def prepare_summary_input(kind: str, fields: Mapping[str, Any]) -> dict[str, Any]:
+def prepare_summary_input(kind: str, fields: Mapping[str, Any], *, bounded: bool = True) -> dict[str, Any]:
     """Scrubbed public LLM input ``{"kind", "fields"}``: holdout-named keys dropped, holdout text redacted.
 
     Only string keys survive; values are folded single-line text (bounded), finite numbers, booleans, ``None``
@@ -159,7 +156,19 @@ def prepare_summary_input(kind: str, fields: Mapping[str, Any]) -> dict[str, Any
         value = _clean_value(fields[key])
         if value is not _DROP:
             cleaned[key] = value
-    return {"kind": kind, "fields": scrub_public(cleaned)}
+    if not bounded:
+        return {"kind": kind, "fields": cleaned}
+    return bounded_input({"kind": kind, "fields": scrub_public(cleaned)})
+
+
+def bounded_input(prepared: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply the length limit only after the complete fields have been checked."""
+    def clip(item: Any) -> Any:
+        if isinstance(item, list):
+            return [clip(v) for v in item]
+        return " ".join(fold_text(item).split())[:MAX_INPUT_FIELD_CHARS] if isinstance(item, str) else item
+
+    return {"kind": prepared["kind"], "fields": {k: clip(v) for k, v in prepared["fields"].items()}}
 
 
 def canonical_json(value: Any) -> str:
@@ -312,5 +321,5 @@ def status_after_failure(attempts: Any) -> str:
 
 def clip_error(error: Any) -> str:
     """A single-line, barrier-scrubbed, bounded error note for the `last_error` column."""
-    text = " ".join(fold_text(str(error or "")).split())[:MAX_ERROR_CHARS]
-    return str(scrub_public(text))
+    text = scrub_public(str(error or ""))
+    return " ".join(fold_text(text).split())[:MAX_ERROR_CHARS]

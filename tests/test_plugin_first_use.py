@@ -336,11 +336,11 @@ class TestLazyFacades(unittest.TestCase):
 
     def test_a_patched_facade_name_reaches_callers_and_is_restored(self) -> None:
         from factonio import repos
-        from factonio.repos import git_ops
+        from factonio.repos import push_messages
 
         with mock.patch("factonio.repos._run_gh", return_value="patched"):
             self.assertEqual(repos._run_gh(), "patched")
-        self.assertIs(repos._run_gh, git_ops.run_gh_default)
+        self.assertIs(repos._run_gh, push_messages.run_gh_default)
         self.assertNotIn("_run_gh", vars(repos))
 
 

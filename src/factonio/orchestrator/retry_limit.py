@@ -5,7 +5,11 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import Any, Callable, Mapping, Optional
 
+from pathlib import Path
+
+from ..harness import resolve_holdout_scope
 from ..config.config import (
+    holdout_dir_path,
     PLUGIN_ID, WORKER_PROFILE, kanban_spawn_lock, resolve_repo_max_retries,
     spec_file_path,
 )
@@ -37,7 +41,7 @@ from ..foundation.worker_execution import definition_command
 from .common import facade, meant_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
     AutomaticStart, RetryContext, awaited_repeats, card_session, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
-    resolved_mode, restricted_scenario_names, unit_label, unit_scenario_dir,
+    resolved_mode, restricted_scenario_names, unit_label,
 )
 from .plan_checkpoint import approved_plan, approved_spec_path
 
@@ -110,7 +114,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
         previous = builds[-1] if earlier else None
         charge = admission_charge(tasks, unit, previous, selected)
         return {"entry": entry, "decision_id": verdict["decision_id"], "repair": reason, "charge": charge,
-                "decision_section": decision_section(decision, mode) if decision else ""}
+                "decision_section": decision_section(decision, mode, workstream) if decision else ""}
     payload = {"unit": unit, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit,
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"]}
     if verdict["limit"] or repeats:
@@ -216,7 +220,8 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
         "diff_command": change_diff_command(pr, local, forge=resolve_repo_forge_id(repo), repo_path=str(repo["path"]),
                                             default_branch=str(repo.get("default_branch") or "main")),
     }
-    body = render_assessment_card(header=header, builds=[(str(b["id"]), str(b.get("title") or "")) for b in builds],
+    body = render_assessment_card(header=header, names=restricted_scenario_names(workstream),
+                                  builds=[(str(b["id"]), str(b.get("title") or "")) for b in builds],
                                   ledger=ledger)
     require_unit_stamp(body, unit, "Generated assessment Card body")
     cause = "Repeated blocker" if repeats else "Retry limit"
@@ -234,7 +239,7 @@ def _create_worker_card(repo: Mapping[str, Any], workstream: str, board: Optiona
     with open_board(board) as conn, fence() if fence else nullcontext() as last:
         session = card_session(session_id, start)
         task_id = create_workstream_task(
-            conn, title=title[:120], body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, project_id="",
+            conn, title=title, body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, project_id="",
             workstream=workstream, idempotency_key=key, skills=[skill], model_override=model["model_override"],
             provider_override=model["provider_override"], reasoning_effort=model["reasoning_effort"],
             session_id=session, board=board, completion_contract="local-only", fence=last, **workspace)
@@ -244,6 +249,21 @@ def _create_worker_card(repo: Mapping[str, Any], workstream: str, board: Optiona
 
 
 # --- Owner decision -----------------------------------------------------------------------------------------------
+
+
+def unit_scenario_dir(workstream: str, unit: Optional[str]) -> Path:
+    """The Unit's hidden scenario directory: ``holdout/<unit>`` when the directory is Unit-partitioned, else the flat
+    one (`resolve_holdout_scope`); ``ValueError`` when it cannot be resolved."""
+    root = holdout_dir_path(workstream)
+    try:
+        scope = resolve_holdout_scope(root, unit=unit)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"the hidden scenario directory cannot be resolved: {exc}") from None
+    if scope["scoped_dir"] is not None:
+        return Path(scope["scoped_dir"])
+    if scope["mode"] == "missing" and unit is not None:
+        return Path(scope["root"]) / unit
+    raise ValueError(f"the Unit's hidden scenario directory cannot be resolved: {'; '.join(scope['errors'])}")
 
 
 def load_assessment_card(card_id: str) -> Optional[dict[str, Any]]:
@@ -314,21 +334,21 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
     }
     body = render_amendment_card(
         header={**header, "contract_rule": definition_command(spec_file_path(workstream).parent)},
-        decision=decision, brief=brief, assessment=decided_assessment(decision),
+        decision=decision, brief=brief, assessment=decided_assessment(decision), names=plan.scenarios,
         ledger=render_findings_ledger(ledger, retry_number=int((entry or {}).get("retries") or 0), max_retries=limit))
     require_unit_stamp(body, unit, "Generated amendment Card body")
     return body, digest
 
 
 def _amendment_target(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-                      reason: str, tasks: list[dict[str, Any]], runs: Mapping[str, Any]
+                      reason: str, tasks: list[dict[str, Any]], runs: Mapping[str, Any], names: list[str] | None
                       ) -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
     """``(the decision the amendment answers, the Unit's ledger)``; ``ValueError`` when ``reason`` is not allowed."""
     rows = history(workstream)
     decision = bound_decision(rows, repo=repo, workstream=workstream, unit=unit) \
         if unit_builds(tasks, unit) else None
     ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
-                                   restricted_names=restricted_scenario_names(workstream))
+                                   restricted_names=names)
     refusal = amendment_refusal(reason, decision, [e["id"] for e in ledger_groups(ledger)[GROUP_OPEN_NON_CODE]])
     if refusal is not None:
         raise ValueError(f"{unit_label(unit)}: {refusal}. No amendment Card was created.")
@@ -353,7 +373,8 @@ def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optio
     """`spawn_amendment` after input validation, holding `kanban_spawn_lock`; ``start`` when no session asks for it."""
     preflight_card_creation(workstream, board)
     _, tasks, runs = guard_closed_workstream(workstream, board, None)  # amendments have no closed override
-    decision, ledger = _amendment_target(workstream, board, repo, unit, reason, tasks, runs)
+    names = restricted_scenario_names(workstream)
+    decision, ledger = _amendment_target(workstream, board, repo, unit, reason, tasks, runs, names)
     decision_id = decision["id"] if decision else None
     if start is not None and start.decision_id != decision_id:
         raise ValueError(f"{unit_label(unit)}: another owner decision than {start.decision_id} governs. No amendment Card was created.")
@@ -368,8 +389,14 @@ def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optio
     if existing is not None:
         digest = _require_bound_replay(existing, workstream)
         return {**result, "task_id": existing, "replayed": True, "promise_digest": digest}
+    from ..foundation.run_files import AmendmentSourceUnavailable
     from .run_documents import amendment_fence, amendment_source
+    # A replay above creates nothing. A new Card needs the same complete inventory for the findings and plan.
+    if names is None:
+        raise AmendmentSourceUnavailable()
     plan = amendment_source(repo, workstream, start.key if start else None, board)
+    if plan.scenarios != names:
+        raise AmendmentSourceUnavailable()
     body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger, plan)
     fence = amendment_fence(plan, reason, unit, start.fence if start else None)
     task_id = _create_worker_card(repo, workstream, board, title=f"[define] [amend] {unit or workstream}: {reason}",

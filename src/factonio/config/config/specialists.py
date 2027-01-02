@@ -173,26 +173,31 @@ def stored_policy(entry: Optional[Mapping[str, Any]]) -> Any:
     return entry[POLICY_KEY]
 
 
-def brief_sha256(brief: str) -> str:
-    return _sha256(brief)
+def brief_sha256(brief: str, *, recorded: str | None = None) -> str:
+    from .settings import digest_matches, private_digest
+    return recorded if recorded is not None and digest_matches(recorded, brief) else private_digest(brief)
 
 
-def required_policy_revision(reviewers: list[SpecialistReviewer]) -> Optional[str]:
+def required_policy_revision(reviewers: list[SpecialistReviewer], *, roster: Mapping[str, Any] | None = None) -> Optional[str]:
     """SHA-256 of ``{"v": 1, "required": [{id, brief_sha256, model}]}`` (sorted by id); ``None`` with no required
     reviewer. Names, advisory reviewers and the resolved model never move it."""
     required = sorted((r for r in reviewers if r["role"] == "required"), key=lambda r: r["id"])
     if not required:
         return None
+    # Rebuild the entire revision with the verified encoding of each brief. A roster may mix
+    # plain and keyed briefs. Never copy a recorded id, role or model into the live policy.
+    marks = {r["id"]: r["brief_sha256"] for r in (roster or {}).get("reviewers", ())}
     payload = {"v": REVISION_SCHEMA_VERSION, "required": [
-        {"id": r["id"], "brief_sha256": brief_sha256(r["brief"]), "model": r["model"]} for r in required]}
+        {"id": r["id"], "brief_sha256": brief_sha256(r["brief"], recorded=marks.get(r["id"])), "model": r["model"]} for r in required]}
     return _sha256(_canonical_json(payload))
 
 
 def policy_digest(raw: Any) -> Optional[str]:
-    """SHA-256 of the canonical JSON of the whole stored value (concurrent-edit detection only); ``None`` when it
+    """Keyed digest of the canonical JSON of the whole stored value (concurrent-edit detection only); ``None`` when it
     cannot be serialized canonically."""
     try:
-        return _sha256(_canonical_json(raw))
+        from .settings import private_digest
+        return private_digest(_canonical_json(raw).encode("ascii"))
     except (TypeError, ValueError):
         return None
 
@@ -212,9 +217,9 @@ def resolve_reviewer_model(reviewer: SpecialistReviewer, code_check_model: Mappi
     return {**chosen, "source": f"specialist:{reviewer['id']}"}
 
 
-def reviewer_facts(reviewer: SpecialistReviewer, resolved: Mapping[str, Any]) -> dict[str, Any]:
+def reviewer_facts(reviewer: SpecialistReviewer, resolved: Mapping[str, Any], *, recorded: str | None = None) -> dict[str, Any]:
     """What a Verify round's roster records of the reviewer it ran, for the policy's ``reviewer`` on ``resolved``."""
-    return {"role": reviewer["role"], "brief_sha256": brief_sha256(reviewer["brief"]),
+    return {"role": reviewer["role"], "brief_sha256": brief_sha256(reviewer["brief"], recorded=recorded),
             "model_selection": model_selection(reviewer)["selection"], "model": dict(resolved)}
 
 
@@ -256,6 +261,7 @@ def specialist_policy_view(raw: Any, code_check_model: Mapping[str, Any]) -> dic
     """The read view of a stored policy (``specialists list``): ``valid`` / ``error``, both digests and every reviewer
     with its brief digest, model selection and resolved model. An invalid policy is ``valid: False`` with its
     ``error`` and no reviewers; callers must refuse it, never act on it as an empty policy."""
+    from ...foundation.private_text import for_record
     digest = policy_digest(raw)
     try:
         reviewers = validate_policy(raw)
@@ -265,7 +271,7 @@ def specialist_policy_view(raw: Any, code_check_model: Mapping[str, Any]) -> dic
     return {
         "valid": True, "error": None, "policy_digest": digest,
         "required_policy_revision": required_policy_revision(reviewers),
-        "reviewers": [{"id": r["id"], "name": r["name"], "role": r["role"], "brief": r["brief"],
+        "reviewers": [{"id": r["id"], "name": for_record(r["name"]), "role": r["role"], "brief": for_record(r["brief"]),
                        "brief_sha256": brief_sha256(r["brief"]), "model": model_selection(r),
                        "resolved_model": resolve_reviewer_model(r, code_check_model)} for r in reviewers],
     }

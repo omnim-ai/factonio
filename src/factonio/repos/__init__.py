@@ -104,8 +104,9 @@ if TYPE_CHECKING:
     from .worktrees import audit_worktrees, prune_safe_worktrees, strip_regenerable_worktrees
 
     # Patch seams: submodules resolve these names on this module at call time.
-    _run_gh = git_ops.run_gh_default
-    _run_git = git_ops.run_git_default
+    from . import push_messages
+    _run_gh = push_messages.run_gh_default
+    _run_git = push_messages.run_git_default
     _run_git_ro = git_ops.run_git_ro_default
     _graphql_sleep = pr_gate.graphql_sleep_default
     _require_clean_str = require_clean_str
@@ -136,7 +137,8 @@ else:
         ".publish_change": "publish_pr Publication",
         ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
         ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded read_remote_branch seed_stacked_branch "
-        "verify_patch_continuity _run_gh=run_gh_default _run_git=run_git_default _run_git_ro=run_git_ro_default",
+        "verify_patch_continuity _run_git_ro=run_git_ro_default",
+        ".push_messages": "_run_gh=run_gh_default _run_git=run_git_default",
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
         ".publish_merge": "inspect_change_gate land_change merge_pr Landing FinishLand",

@@ -111,7 +111,7 @@ class TestInterventionProducerCore(unittest.TestCase):
         for key in ("run_id", "schema"):
             self.assertEqual(iv.request_from_args({**self._args(), key: 7}, 7),
                              (None, [f"{key}: bound from the worker run; do not supply it"]))
-        leak = self._args(why="Compare with holdout/s1.md first", evidence=[{"label": "x", "detail": "holdout dir"}])
+        leak = self._args(why="Compare with holdout/s1.md first", evidence=[{"label": "x", "detail": "holdout/s2.md"}])
         self.assertEqual(iv.request_from_args(leak, 7)[1], ["why: names a restricted scenario term; rephrase it",
                                                             "evidence[0].detail: names a restricted scenario term; "
                                                             "rephrase it"])
@@ -221,24 +221,24 @@ class TestBindAndBrief(unittest.TestCase):
 
     def test_unavailable_reasons(self):
         cases = {"unsupported_schema": _request(1, schema=2), "invalid_request": _request(1, headline=""),
-                 "withheld": _request(1, why="Read the holdout scenario first")}
+                 "withheld": _request(1, why="Read holdout/cold.md first")}
         for reason, request in cases.items():
             with self.subTest(reason=reason):
                 brief = _brief(_block(1, [_row("intervention_request", request)]))
                 _validate(brief)
                 self.assertEqual((brief["type"], brief["provenance"], brief["unavailable_reason"], brief["options"]),
                                  ("message", "unavailable", reason, []))
-        withheld = _brief(_block(1, [_row("intervention_request", _request(1, why="See /srv/x/notes.md"))]),
-                          roots=("/srv/x",))
-        self.assertEqual(withheld["unavailable_reason"], "withheld")
+        local = _brief(_block(1, [_row("intervention_request", _request(1, why="See /srv/x/notes.md"))]),
+                       roots=("/srv/x",))
+        self.assertEqual((local["why"], local["unavailable_reason"]), ("See /srv/x/notes.md", None))
 
     def test_withheld_supporting_text_withholds_the_whole_request(self):
         attempt, evidence = {"what": "Ran the cold probe", "result": "Rebuild 2x took 2.4 s"}, {"label": "Probe",
                                                                                                  "detail": "20 runs"}
         cases = {"attempts[].what": {"attempts": [{**attempt, "what": "[redacted]"}]},
-                 "attempts[].result": {"attempts": [attempt, {**attempt, "result": "See the holdout scenario"}]},
+                 "attempts[].result": {"attempts": [attempt, {**attempt, "result": "See holdout/cold.md"}]},
                  "evidence[].label": {"evidence": [{**evidence, "label": "[redacted]"}]},
-                 "evidence[].detail": {"evidence": [{**evidence, "detail": "Log at /srv/x/run.log"}]},
+                 "evidence[].detail": {"evidence": [{**evidence, "detail": "Log at /srv/x/holdout/run.log"}]},
                  "blocker attempts[].what": {"kind": "blocker", "options": [], "recommendation": None,
                                              "attempts": [{**attempt, "what": "[redacted]"}]}}
         for name, kw in cases.items():
@@ -286,7 +286,7 @@ class TestBindAndBrief(unittest.TestCase):
         brief = _brief(_block(3, [_row("role_drift", {"run_id": 3, "checkouts": checkouts})]), roots=("/srv/r",))
         _validate(brief)
         self.assertEqual(brief["condition"]["repo"], "acme-api")
-        self.assertEqual(brief["condition"]["facts"], names + [long_name])  # f20.md and the long name kept whole
+        self.assertEqual(brief["condition"]["facts"], names + [long_name, "/home/u/.hermes/x.md", "/srv/r/leak.md"])
         for size in (19, 20, 21):
             boundary = _brief(_block(3, [_row("role_drift", {"run_id": 3, "checkouts": [
                 {"repo": "acme-api", "files": names[:size]}]})]))
@@ -456,7 +456,7 @@ class TestInterventionRoutes(unittest.TestCase):
             body = json.dumps(item)
             for old in ("restart-2x", "Restart at 1x", "cold cases"):
                 self.assertNotIn(old, body)
-            self.assertNotIn(str(home), body)
+            self.assertIn(f"{home}/dev/sample: AGENTS.md", body)
 
     def test_every_reported_name_of_three_checkouts_is_served_through_the_api(self):
         from factonio import trail
@@ -478,13 +478,12 @@ class TestInterventionRoutes(unittest.TestCase):
                                    result="blocked", why="drift", evidence={"run_id": run, "checkouts": [
                                        {"path": str(p), "files": f, "count": len(f)} for p, f in zip(paths, thirds, strict=True)]})
                 self.assertTrue(kanban_db.block_task(conn, cid, reason="role_drift", kind="needs_input"))
-                expected[cid] = [n for n in names if str(home) not in n]
+                expected[cid] = names
             items = _items()
             for cid, names in expected.items():
                 condition = items[cid]["intervention"]["condition"]
-                self.assertEqual((condition["repo"], condition["facts"]), ("acme-sample", names))
-                self.assertNotIn(str(home), json.dumps(items[cid]))
-            self.assertEqual(items["t_d21"]["intervention"]["condition"]["facts"][20:], ["f20.md", long_name])
+                self.assertEqual((condition["repo"], condition["facts"], condition["facts_withheld"]), ("acme-sample", names, 0))
+            self.assertEqual(items["t_d21"]["intervention"]["condition"]["facts"][20:], ["f20.md", long_name, f"{local}/AGENTS.md"])
 
     def test_legacy_unavailable_and_gate_items_keep_lanes_ids_counts_and_actions(self):
         from factonio import trail
@@ -524,10 +523,10 @@ class TestInterventionRoutes(unittest.TestCase):
             run = _seed(home, conn, "t_red")
             trail.log_decision("intervention_request", card_id="t_red", workstream="ws-iv", actor="worker",
                                why="ask", result="recorded", evidence=_request(run, attempts=[
-                                   {"what": "Read the holdout scenario first", "result": "Not used"}]))
+                                   {"what": "Read holdout/cold.md first", "result": "Not used"}]))
             from tests._recorded import recorded
             [stored] = [r["evidence"] for r in recorded("intervention_request", "ws-iv") if r["card_id"] == "t_red"]
-            self.assertEqual(stored["attempts"][0]["what"], "[redacted]")
+            self.assertEqual(stored["attempts"][0]["what"], "[withheld: barrier]")
             self.assertTrue(kanban_db.block_task(conn, "t_red", reason="Which cases?", kind="needs_input"))
             item = _items()["t_red"]
             brief = item["intervention"]
@@ -589,48 +588,47 @@ class TestServedLines(unittest.TestCase):
         from factonio.projections import served
 
         text = "Which cases?\nsee /srv/acme/README.md\nread the holdout first\n\x1b[31mred\nOption 2: rebuild"
-        out = served.served_lines(text, served.path_markers(["/srv/acme"]), max_bytes=1024)
-        self.assertEqual(out, ("Which cases?\n[redacted]\n[redacted]\n[redacted]\nOption 2: rebuild", False, 3))
-        host = served.served_lines("ok\nat /opt/x/y.py:3", (), max_bytes=1024, host_paths=True)
-        self.assertEqual((host.text, host.withheld_lines), ("ok\n[redacted]", 1))
-        self.assertEqual(served.served_lines("a hol\ndout/x", (), max_bytes=1024).text, "[redacted]")
+        out = served.served_lines(text, (), max_bytes=1024)
+        self.assertEqual(out, (text.replace("\x1b[31mred", "[redacted]"), False, 1))
+        host = served.served_lines("ok\nat /opt/x/y.py:3", (), max_bytes=1024)
+        self.assertEqual((host.text, host.withheld_lines), ("ok\nat /opt/x/y.py:3", 0))
+        self.assertEqual(served.served_lines("a hol\ndout/x", (), max_bytes=1024).text, "[withheld: barrier]")
         cut = served.served_lines("é" * 10, (), max_bytes=5)
         self.assertEqual((cut.text, cut.truncated, cut.withheld_lines), ("éé", True, 0))
 
     def test_a_line_is_judged_whole_before_any_cut_and_an_incomplete_read_withholds_its_last_line(self):
         from factonio.projections import served
 
-        tail = served.served_lines("SAFE-PREFIX " + "p" * 100 + " /srv/acme/x", served.path_markers(["/srv/acme"]),
-                                   max_bytes=20)
-        self.assertEqual(tail, ("[redacted]", False, 1))  # the marker lies beyond the cut: no prefix is served
-        long = served.served_lines("ok\n" + "s" * 50 + "\n/srv/acme/x", served.path_markers(["/srv/acme"]),
-                                   max_bytes=10)
+        tail = served.served_lines("SAFE-PREFIX " + "p" * 100 + " /srv/acme/x", ("x",), max_bytes=20)
+        self.assertEqual(tail, ("[withheld: barrier]", False, 1))
+        long = served.served_lines("ok\n" + "s" * 50 + "\n/srv/acme/x", (), max_bytes=10)
         self.assertEqual(long, ("ok\nsssssss", True, 0))  # a safe line judged whole may be cut; the cut line counts
         self.assertEqual(served.served_lines("ok\npartial", (), max_bytes=100, complete=False),
                          ("ok\n[redacted]", True, 1))
         self.assertEqual(served.served_lines("ok\n", (), max_bytes=100, complete=False), ("ok\n[redacted]", True, 1))
         self.assertEqual(served.served_lines(b"ok\n\xc3", (), max_bytes=100, complete=False).text, "ok\n[redacted]")
-        self.assertEqual(served.safe_lines(served.served_lines("a\n/srv/acme/x\nb", (), max_bytes=99,
-                                                               host_paths=True)), "a\nb")
-        for value in ("\x1b[31mred\x1b[0m", "see /srv/acme/x", "a\nplugin-data/factonio/runs/ws", "[redacted] x"):
+        self.assertEqual(served.safe_lines(served.served_lines("a\n/srv/acme/x\nb", (), max_bytes=99)),
+                         "a\n/srv/acme/x\nb")
+        for value in ("\x1b[31mred\x1b[0m", "holdout/a.md", "[redacted] x"):
             with self.subTest(value=value):
                 self.assertIsNone(served.served_text(value, roots=("/srv/acme",)))
 
     def test_a_cut_at_a_display_boundary_counts_only_served_lines_and_never_serves_a_placeholder_fragment(self):
         from factonio.projections import served
 
-        markers = served.path_markers(["/srv/x"])
-        self.assertEqual(served.served_lines("ok\n/srv/x", markers, max_bytes=3), ("ok\n", True, 0))
-        self.assertEqual(served.served_lines("/srv/x\nok", markers, max_bytes=0), ("", True, 0))
-        self.assertEqual(served.served_lines("ok\n/srv/x", markers, max_bytes=5), ("ok\n", True, 0))
-        self.assertEqual(served.served_lines("ok\n/srv/x\nb", markers, max_bytes=13), ("ok\n[redacted]", True, 1))
-        many = served.served_lines("Safe\n" + "\n".join(f"/srv/x/{n}" for n in range(6000)), markers,
+        markers = ()
+        self.assertEqual(served.served_lines("ok DB_PASSWORD=example123", (), max_bytes=18), ("ok DB_PASSWORD=", True, 0))
+        self.assertEqual(served.served_lines("ok\n\x1bx", markers, max_bytes=3), ("ok\n", True, 0))
+        self.assertEqual(served.served_lines("\x1bx\nok", markers, max_bytes=0), ("", True, 0))
+        self.assertEqual(served.served_lines("ok\n\x1bx", markers, max_bytes=5), ("ok\n", True, 0))
+        self.assertEqual(served.served_lines("ok\n\x1bx\nb", markers, max_bytes=13), ("ok\n[redacted]", True, 1))
+        many = served.served_lines("Safe\n" + "\n".join(f"\x1bx/{n}" for n in range(6000)), markers,
                                    max_bytes=64 * 1024)
         lines = many.text.split("\n")
         self.assertEqual((lines[0], set(lines[1:-1]), lines[-1], many.truncated), ("Safe", {"[redacted]"}, "", True))
         self.assertEqual(many.withheld_lines, len(lines) - 2)  # every placeholder served whole, none beyond the cut
         self.assertEqual(served.served_text(served.safe_lines(many)), "Safe")
-        only = served.served_lines("\n".join(f"/srv/x/{n}" for n in range(6000)), markers, max_bytes=64 * 1024)
+        only = served.served_lines("\n".join(f"\x1bx/{n}" for n in range(6000)), markers, max_bytes=64 * 1024)
         self.assertNotIn("[redacted\n", only.text + "\n")
         self.assertIsNone(served.served_text(served.safe_lines(only)))  # no list context from no safe line
 
@@ -639,7 +637,7 @@ class TestServedLines(unittest.TestCase):
         with ti._home() as home:
             run = home / "plugin-data" / "factonio" / "runs" / "ws-report"
             run.mkdir(parents=True)
-            private = f"{home} private context {'x' * 8192}\n"
+            private = f"password=\"{home} private context {'x' * 8192}\"\n"
             cases = {  # name: (source text, truncated, redacted)
                 "oversized, shortened by withholding": (private + "a" * (cap + 100) + "\nEND-OF-REPORT", True, True),
                 "exactly the limit, withheld": (private + "a" * (cap - len(private.encode())), False, True),
@@ -731,11 +729,9 @@ class TestInterventionDetail(unittest.TestCase):
             status, body = _detail(item_id=listed["id"])
             self.assertEqual(status, 200, body)
             self.assertEqual(body["item"], listed)
-            self.assertEqual(body["message"]["text"].split("\n"),
-                             [*reason.split("\n")[:40], "[redacted]", "[redacted]",
-                              "Options 2 and 3 are in the comment."])
+            self.assertEqual(body["message"]["text"], reason)
             self.assertEqual((body["message"]["truncated"], body["message"]["withheld_lines"],
-                              body["message"]["author"]), (False, 2, "factonio"))
+                              body["message"]["author"]), (False, 0, "factonio"))
             self.assertEqual((body["attempts"], body["evidence"]), (_request()["attempts"], _request()["evidence"]))
             self.assertEqual((body["prior"], body["prior_total"], body["meta"]["request_id"],
                               body["meta"]["run_id"]), ([], 0, asked["id"], run1))
@@ -763,13 +759,13 @@ class TestInterventionDetail(unittest.TestCase):
             prior = body["prior"][0]
             self.assertEqual((prior["type"], prior["headline"], prior["closed"]["how"]),
                              ("decision", "Which cold cases must stay under 2 s?", "unblocked"))
-            self.assertIn("\n[redacted]\n[redacted]\nOptions 2", prior["message"])
+            self.assertEqual(prior["message"], reason)
             self.assertEqual([(r["author"], r["text"], r["by_worker"]) for r in prior["replies"]],
                              [("tozes", "Restart at 1x and 2x, rebuild at 1x.", False)])
             self.assertEqual([(d["label"], d["why"]) for d in prior["decisions"]],
                              [("Pivot", "Owner chose restart at 1x and 2x")])
             self.assertEqual(([r["index"] for r in body["runs"]], body["meta"]["workstream"]), ([1, 2], "ws-iv"))
-            self.assertNotIn(str(home), json.dumps(body))
+            self.assertIn(f"{home}/dev/sample/AGENTS.md", json.dumps(body))
 
     def test_contract_errors_capability_and_bounds(self):
         from factonio import trail
@@ -887,7 +883,7 @@ class TestInterventionDetail(unittest.TestCase):
         with _store() as (home, conn):
             _seed(home, conn, "t_cut")
             self.assertTrue(kanban_db.block_task(conn, "t_cut", reason="Which?", kind="needs_input"))
-            line = f"{home}/dev/sample/AGENTS.md\n"
+            line = f"password={home}/dev/sample/AGENTS.md\n"
             limit = iv.COMMENT_MAX_BYTES  # ASCII: one byte per character
             whole = line * (limit // len(line)) + "x" * (limit % len(line))
             for n, body in enumerate((whole, whole + "z", whole + "zz", "short")):  # fits / fits once withheld / read cut
@@ -899,8 +895,10 @@ class TestInterventionDetail(unittest.TestCase):
             served = body["comments"]
             self.assertEqual([c["truncated"] for c in served], [False, False, True, False])
             self.assertEqual(served[0]["text"] + "z", served[1]["text"])  # each line is judged whole before the cut
-            self.assertEqual(served[0]["text"].split("\n").count("[redacted]"), limit // len(line))
-            self.assertTrue(served[2]["text"].startswith("[redacted]\n") and str(home) not in json.dumps(body))
+            marker = "password=«redacted-secret»"
+            self.assertEqual(served[0]["text"], whole.replace(line, marker + "\n"))
+            self.assertEqual(served[2]["text"], (marker + "\n") * (limit // len(line)) + "[redacted]")
+            self.assertNotIn(str(home), json.dumps(body))
 
     def test_comments_total_counts_the_automatic_block_notice(self):
         from hermes_cli import kanban, kanban_db
@@ -1240,20 +1238,21 @@ class TestCursorsTheItemNeverServed(unittest.TestCase):
 class TestWithheldLines(unittest.TestCase):
     def test_each_protected_source_line_is_counted_once(self):
         reason = "\n".join(["Which cold cases?", "Checked /home/u/dev/sample/AGENTS.md and /home/u/x",
-                             "Read the holdout scenario first", "See ~/notes", "Options 2 and 3 are in the comment."])
+                             "Read the holdout scenario first", "See ~/notes", "password=first123 and password=second456",
+                             "-----BEGIN PRIVATE KEY-----\nmultiline789\n-----END PRIVATE KEY-----",
+                             "Options 2 and 3 are in the comment."])
         facts = _paged_facts([])
         facts["events"] = [{"id": 9, "run_id": None, "kind": "blocked", "created_ms": 1, "payload": {"reason": reason}}]
         message = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts, ("/home/u",))["message"]
+        from factonio.foundation.host_bindings import get_plugin_host
         self.assertEqual((message["text"], message["withheld_lines"]),
-                         ("Which cold cases?\n[redacted]\n[redacted]\n[redacted]\n"
-                          "Options 2 and 3 are in the comment.", 3))
-        self.assertNotIn("/home/u", json.dumps(message))
+                         (get_plugin_host().redact_text(reason, force=True), 2))
 
     def test_terminal_control_lines_are_withheld_from_source_text_through_the_api(self):
         from hermes_cli import kanban_db
 
         lines = ["Which cold cases?", "\x1b[31mSECRET-A colour\x1b[0m", "keep me \x07SECRET-B bell",
-                 "mixed SECRET-C and /Users/bob/notes.md", "\x1b]0;SECRET-D\x07 and /root/x", "Option 2: rebuild"]
+                 "mixed SECRET-C\x7f and /Users/bob/notes.md", "\x1b]0;SECRET-D\x07 and /root/x", "Option 2: rebuild"]
         kept = "Which cold cases?\n[redacted]\n[redacted]\n[redacted]\n[redacted]\nOption 2: rebuild"
         with _store() as (home, conn):
             _seed(home, conn, "t_ctl")
@@ -1280,10 +1279,10 @@ class TestDetailBoundaries(unittest.TestCase):
 
         with _store() as (home, conn):
             _seed(home, conn, "t_cap")
-            reason = "Safe first line\nPRIVATE-MSG " + "p" * (70 * 1024) + " /srv/private/note.txt"
+            reason = "Safe first line\nPRIVATE-MSG " + "p" * (70 * 1024) + " /srv/private/holdout/note.txt"
             self.assertTrue(kanban_db.block_task(conn, "t_cap", reason=reason, kind="needs_input"))
             for n, body in enumerate(("PRIVATE-READ " + "q" * 9000 + " /srv/private/c.txt",  # cut by the read
-                                      "PRIVATE-BYTES " + "\u00e9" * 5000 + " /srv/private/d.txt",  # cut by bytes
+                                      "PRIVATE-BYTES " + "\u00e9" * 5000 + " /srv/private/holdout/d.txt",  # cut by bytes
                                       "kept\n" + "r" * 9000)):  # safe line, last line unread to its end
                 conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
                              ("t_cap", "tozes", body, 1_890_000_000 + n))
@@ -1291,11 +1290,11 @@ class TestDetailBoundaries(unittest.TestCase):
             listed = _items()["t_cap"]
             status, body = _detail(item_id=listed["id"])
             self.assertEqual((status, body["item"]), (200, listed))
-            self.assertEqual(body["message"]["text"], "Safe first line\n[redacted]")
+            self.assertEqual(body["message"]["text"], "[withheld: barrier]")
             self.assertEqual((body["message"]["withheld_lines"], body["message"]["truncated"]), (1, False))
             self.assertEqual([(c["text"], c["truncated"]) for c in body["comments"]],
-                             [("[redacted]", True), ("[redacted]", False), ("kept\n[redacted]", True)])
-            self.assertEqual((listed["context"], listed["intervention"]["message_clipped"]), ("Safe first line", True))
+                             [("[redacted]", True), ("[withheld: barrier]", False), ("kept\n[redacted]", True)])
+            self.assertEqual((listed["context"], listed["intervention"]["message_clipped"]), (None, True))
             served = json.dumps(body)
             for secret in ("PRIVATE-", "ppp", "qqq", "\u00e9\u00e9", "rrr", "/srv/private"):
                 self.assertNotIn(secret, served)
@@ -1416,7 +1415,7 @@ class TestRecheckCore(unittest.TestCase):
         evidence = iv.recheck_evidence("d_1", "present", [f"f{n}".encode() for n in range(60)])
         self.assertEqual((len(evidence["files"]), evidence["total"], evidence["schema"]), (50, 60, 1))
         stored = iv.recheck_evidence("d_1", "present", [b"holdout/x", b"/home/u/.hermes/x", b"x" * 5000, b" a\t"])
-        self.assertEqual((stored["files"], stored["total"]), ([" a\\x09"], 4))  # withheld whole, never cut
+        self.assertEqual((stored["files"], stored["total"]), (["/home/u/.hermes/x", " a\\x09"], 4))  # withheld whole, never cut
         with self.assertRaises(ValueError):
             iv.recheck_evidence("d_1", "not_checked", [])
 
@@ -1465,13 +1464,13 @@ class TestRecheckCore(unittest.TestCase):
         rows = [_drift_row(), _recheck_row("present", [], 15_000, check="present", total=60,
                                            files=names + [f"n{n}" for n in range(45)] + ["bad\\", "c\nd"])]
         cond = _brief(_block(3, rows), roots=("/srv/r",))["condition"]
-        self.assertEqual(cond["facts"][:2], ["ok.md", "fine.py"])
-        self.assertEqual((len(cond["facts"]), cond["facts_withheld"]), (47, 3 + 2 + 8))  # not canonical: withheld
+        visible = ["ok.md", "/srv/r/leak.md", "/home/u/.hermes/x.md", "fine.py"]
+        self.assertEqual(cond["facts"], visible + [f"n{n}" for n in range(45)])
+        self.assertEqual(cond["facts_withheld"], 1 + 2 + 8)  # scenario, noncanonical and unstored
         reported = _brief(_block(3, [_drift_row(checkouts=[{"repo": "acme-api", "files": names, "count": 12}])]),
                           roots=("/srv/r",))["condition"]
-        self.assertEqual((reported["facts"], reported["facts_withheld"]), (["ok.md", "fine.py"], 3 + 7))
-        for text in ("/srv/r", "holdout", ".hermes"):
-            self.assertNotIn(text, json.dumps(cond))
+        self.assertEqual((reported["facts"], reported["facts_withheld"]), (visible, 1 + 7))
+        self.assertNotIn("holdout", json.dumps(cond))
 
     def test_a_missing_or_malformed_count_never_reads_as_complete(self):
         names = ["a.md", "b.md"]
@@ -1888,7 +1887,7 @@ class TestRecheckRoute(unittest.TestCase):
         with _store() as (home, conn):
             ti._register(home)
             local = home / "dev" / "sample"  # a stub `.git` directory: a re-check cannot read it
-            leaks = [f"{local}/leak{n}.md" for n in range(3)]  # host paths: never served
+            leaks = [f"{local}/holdout/leak{n}.md" for n in range(3)]  # withheld before the reader sees them
             reports = {"t_cap": ([f"f{n:02}.md" for n in range(30)], 20, 10),
                        "t_mix": (leaks + [f"f{n:02}.md" for n in range(27)], 20 + 3, 7)}
             for n, (cid, (files, _, _)) in enumerate(reports.items()):

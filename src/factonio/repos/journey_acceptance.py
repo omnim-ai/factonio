@@ -7,11 +7,13 @@ from typing import Any
 
 from .. import ledger
 from ..config.config import get_repo, registered_repo_for_path
+from ..config.config.settings import digest_matches, private_digest
 from ..foundation.git_cli import run_git_ro
 from ..foundation.validators import validate_full_sha, validate_repo_path
 from ..harness.approval import compute_harness_command_digest, read_harness_at_ref, require_outside_git, resolve_commit
 from ..harness.journey_acceptance import (
-    build_acceptance_evidence, companion_path_errors, upgrade_path_violations, validate_allowed_paths, valid_acceptance,
+    LiveCheck, acceptance_fields, build_acceptance_evidence, companion_path_errors, findings_text,
+    upgrade_path_violations, validate_allowed_paths, valid_acceptance,
 )
 from ..harness.markdown import effective_hooks_and_phases, split_sections
 from ..harness.reports import declared_journeys, journey_loosening, pinned_paths
@@ -32,7 +34,7 @@ def _hooks(root: Path, sha: str) -> list[Any]:
 
 
 def journey_evidence(repo: Any, *, ref: Any, base_ref: Any, allowed_paths: Any = None,
-                     proposal: bool = False) -> dict[str, Any]:
+                     proposal: bool = False) -> LiveCheck:
     """List companion files explicitly in a proposal. A terminal caller must name each one."""
     allowed = validate_allowed_paths(allowed_paths)
     entry = (get_repo(repo) or registered_repo_for_path(repo)) if isinstance(repo, str) and repo.strip() else None
@@ -58,12 +60,29 @@ def journey_evidence(repo: Any, *, ref: Any, base_ref: Any, allowed_paths: Any =
     if error:
         raise ValueError(error)
     manifest, md, _ = read_harness_at_ref(root, head, commands_only=True)
-    digest, _ = compute_harness_command_digest(manifest, md)
-    return build_acceptance_evidence(repo=full_repo, base_sha=base, head_sha=head, loosened_journeys=loosened,
-                                     approval_digest=digest, allowed_paths=allowed)
+    digest, commands = compute_harness_command_digest(manifest, md)
+    facts = build_acceptance_evidence(repo=full_repo, base_sha=base, head_sha=head, loosened_journeys=loosened,
+                                      approval_digest=digest, allowed_paths=allowed)
+    return LiveCheck(facts, commands, findings_text(loosened))
 
 
-def acceptance_candidate(event: ledger.Event, *, repo: str, head_sha: str | None = None) -> dict[str, str] | None:
+def _original_findings(ev: dict[str, Any], repo: str) -> str | None:
+    canonical = acceptance_fields(**{k: v for k, v in ev.items() if k not in ("schema_version", "findings_digest")})
+    if canonical["repo"].lower() != repo.lower():
+        return None
+    text = findings_text(ev["loosened_journeys"])
+    if digest_matches(ev.get("findings_digest"), text):
+        return text if dict(canonical, findings_digest=ev["findings_digest"]) == ev else None
+    # Withheld fields cannot prove their own identity. Re-read the pinned commits instead.
+    live = journey_evidence(repo, ref=canonical["head_sha"], base_ref=canonical["base_sha"], proposal=True)
+    if (live.matches(ev) and live.facts.get("allowed_paths") == ev.get("allowed_paths")
+            and ev["schema_version"] == canonical["schema_version"]):
+        return live.findings
+    return None
+
+
+def acceptance_candidate(event: ledger.Event, *, repo: str, head_sha: str | None = None,
+                         aliases: list[dict[str, str]] | None = None) -> dict[str, str] | None:
     data = event.data
     if (event.type != "decision.made" or event.actor != "owner" or data.get("kind") != "journey_loosened"
             or data.get("option") != "accept_loosening" or not str(data.get("note") or "").strip()):
@@ -72,14 +91,19 @@ def acceptance_candidate(event: ledger.Event, *, repo: str, head_sha: str | None
     if not isinstance(ev, dict) or type(ev.get("schema_version")) is not int:
         return None
     try:
-        if build_acceptance_evidence(**{k: v for k, v in ev.items() if k not in ("schema_version", "findings_digest")}) != ev:
-            return None
-    except (TypeError, ValueError):
+        text = _original_findings(ev, repo)
+    except (TypeError, ValueError, OSError):
         return None
-    if ev["repo"].lower() != repo.lower() or head_sha is not None and ev["head_sha"] != head_sha.lower():
+    if not text or head_sha is not None and ev["head_sha"] != head_sha.lower():
         return None
     pin = {"decision_id": event.id, "findings_digest": ev["findings_digest"]}
-    return {**pin, "base_sha": ev["base_sha"], "head_sha": ev["head_sha"]} if valid_acceptance(pin) else None
+    if not valid_acceptance(pin):
+        return None
+    candidate = {**pin, "base_sha": ev["base_sha"], "head_sha": ev["head_sha"]}
+    # A new receipt may need a keyed pin for an old public approval. Keep the original valid too.
+    if aliases is not None and (keyed := private_digest(text)) != pin["findings_digest"]:
+        aliases.append(dict(candidate, findings_digest=keyed))
+    return candidate
 
 
 def journey_acceptances(repo: Any, head_sha: Any) -> list[dict[str, str]]:
@@ -91,4 +115,6 @@ def journey_acceptances(repo: Any, head_sha: Any) -> list[dict[str, str]]:
         return []
     decisions = [e for events in histories.values() for e in events if e.type == "decision.made"]
     revoked = max((e.seq for e in decisions if e.data.get("revoked") and e.data.get("repository") == wanted), default=0)
-    return [c for e in decisions if e.seq > revoked and (c := acceptance_candidate(e, repo=wanted, head_sha=head))]
+    aliases: list[dict[str, str]] = []
+    active = [c for e in decisions if e.seq > revoked and (c := acceptance_candidate(e, repo=wanted, head_sha=head, aliases=aliases))]
+    return active + aliases

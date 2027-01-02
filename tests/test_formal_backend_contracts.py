@@ -250,7 +250,7 @@ class TestQuintFormalBackend(unittest.TestCase):
         self.assertEqual(validate_formal_config(dict(QUINT_RAW)), validate_formal_config({"backend": "quint",
                                                                                           **QUINT_RAW}))
         for given, shown in (("apalache", "'apalache'"), ("QUINT", "'QUINT'"), (1, "1"), ("", "''"),
-                             ("holdout/s1.md", "'[redacted]'")):
+                             ("holdout/s1.md", "'[withheld: barrier]'")):
             with self.subTest(backend=given), self.assertRaises(ValueError) as err:
                 validate_formal_config({"backend": given, **QUINT_RAW})
             self.assertEqual(str(err.exception), f"formal trace config backend must be one of quint, tlc; got {shown}")

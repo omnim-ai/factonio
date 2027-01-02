@@ -19,6 +19,20 @@ from ..foundation.vocabulary import StateUnknown
 from ..verification.panel import parse_unit_slug, unit_slug_anywhere
 
 
+def own_label(original: str, shown: str) -> str:
+    """Two requests whose titles hide different words stay two Workstreams."""
+    from ..config.config.settings import private_digest
+
+    line = original.strip().partition("\n")[0][:72].strip()
+    return shown if line == shown else f"{private_digest(['title', original.strip()])[:8]} {shown}"
+
+
+def hidden_notice(*fields: tuple[str, Any, Any]) -> dict[str, str]:
+    """Use only fixed field labels, never an excerpt from either value."""
+    changed = [label for label, original, shown in fields if original != shown]
+    return {"message": f"Factonio hid private text in {', '.join(changed)}."} if changed else {}
+
+
 class OtherBoard(StateUnknown):
     """This Workstream lives on another board. Nothing is wrong: its own board's turn looks after it."""
 
@@ -309,10 +323,10 @@ def mapping_or_empty(value: Any) -> dict[str, Any]:
 
 
 def digest_of(data: dict[str, Any]) -> str:
-    """The fingerprint of ``data`` as the ledger will hold it (`ledger.events.recorded`)."""
-    from ..verification.decision_host import terms_digest
+    """Direct commands are compared with the submitted facts, never their display."""
+    from ..config.config.settings import private_digest
 
-    return terms_digest(ledger.events.recorded(data))
+    return private_digest(data)
 
 
 def pinned(question: dict[str, Any], original: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -321,5 +335,8 @@ def pinned(question: dict[str, Any], original: dict[str, Any] | None = None) -> 
     from ..config.config.settings import private_digest
     from ..ledger.questions import bound_terms
 
+    from ..verification.decision_host import terms_digest
+
     data = ledger.events.recorded(question if original is None else {**question, "original": private_digest(original)})
-    return {**data, "digest": digest_of(bound_terms(data))}
+    # This checksum must remain verifiable from an old event alone, even after key rotation.
+    return {**data, "digest": terms_digest(bound_terms(data))}

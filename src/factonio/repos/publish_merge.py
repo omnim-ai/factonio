@@ -19,6 +19,7 @@ from .build_title import query_local_build_title
 from ..foundation.validators import is_full_sha, normalize_repo, validate_change_id, validate_full_sha, validate_pr_number
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
+from ..ledger.questions import delivery_terms, same_delivery
 from ..verification.decision_host import Caller
 from ..verification.land_gate import (
     GATE_CHECKS, UNREAD_VERIFY, VerifyOutcome as VerifyOutcome, approval_status, decision_refusal, forge_gate_facts,
@@ -278,8 +279,8 @@ def _pin_checked_change(d: Row, r: Row, entry: Row) -> None:
     gate = r.pop("gate")
     d.update(head=r["head_sha"], base=r["base_branch"], branch=r["head_branch"], base_sha=_base(entry, gate),
              source=gate.get("head_repository"), workstream=r.get("workstream") or d["workstream"])
-    if any(ledger.events.stored_text(name, "system") != name for name in (d["base"], d["branch"]) if name):
-        raise ValueError(f"Cannot land: {ledger.events.private_location({'target branch': d['base'], 'source branch': d['branch']})}. Rename that branch first.")
+    from ..summaries.outside import require_public
+    require_public(target_branch=d["base"], source_branch=d["branch"])
     if d["agent"]:
         if not d["branch"] or any(c in d["branch"] + d["base"] for c in "\r\n\t"):
             raise ValueError("The source and target branches cannot be read.")
@@ -407,7 +408,8 @@ def _merge_refused(code: int, reply: str, *, repeats: int = 1) -> bool:
 
 def _forge_text(reply: str) -> str:
     clean = re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", " ", reply.strip())
-    clean = ledger.events.stored_text(clean, "system")
+    from ..summaries.outside import local_view
+    clean = local_view(clean)
     return re.sub(r"[a-fA-F0-9]{40,64}", lambda m: m[0][:8], clean)[:300]
 
 
@@ -753,8 +755,9 @@ class Landing:
             _check_question_target(d, r, entry)
             if resolve_merge_policy(repo=entry) != "ask":
                 raise _Changed("The landing policy changed. Check the policy before landing.")
-            shown, now = (ledger.events.recorded(facts) for facts in (d["initial"]["authorization"], r.get("authorization") or {}))
-            if not r["ok"] or now != shown:  # a check can have a name that the record withholds
+            live = dict(d, initial=dict(d["initial"], authorization=r.get("authorization") or {}))
+            live["delivery_mark"] = private_digest(delivery_terms(live))
+            if not r["ok"] or not same_delivery(d, live):  # the mark holds also for a check whose name the record withholds
                 raise _Changed("The reviews or checks changed. Review the change again.")
         except _Changed:
             raise
@@ -834,7 +837,7 @@ class FinishLand:
                                 (False, "skipped: local checkout not registered or missing"))
                 r.update(local_synced=synced, local_sync_note=note)
         except Exception:
-            logging.getLogger(__name__).exception("Landing confirmed; cleanup incomplete")
+            logging.getLogger(__name__).error("Landing confirmed; cleanup incomplete")
             r.update(warning="The change landed. Check the source branch and stacked changes.")
         self.result = {k: v for k, v in r.items() if self.receipt.data["result"].get(k) != v or k not in self.receipt.data["result"]}
         # A safety hold is a completed decision to keep the branch, not a transient failure.

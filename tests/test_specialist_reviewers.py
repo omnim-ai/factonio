@@ -65,7 +65,7 @@ class TestPolicyValidation(unittest.TestCase):
             "unknown field": [{**reviewer(), "command": "rm -rf /"}],
             "upper id": [reviewer("SDK")], "digit id": [reviewer("1sdk")], "long id": [reviewer("a" * 41)],
             "space id": [reviewer("sdk compat")], "empty id": [reviewer("")], "int id": [reviewer(7)],
-            "trailing newline id": [reviewer("sdk\n")], "holdout id": [reviewer("holdout")],
+            "trailing newline id": [reviewer("sdk\n")], "scenario path id": [reviewer("holdout/s1.md")],
             "role": [reviewer(role="optional")], "role case": [reviewer(role="Required")], "role none": [reviewer(role=None)],
             "empty brief": [reviewer(brief="")], "blank brief": [reviewer(brief=" \n\t ")],
             "long brief": [reviewer(brief="x" * 8001)], "brief bytes": [reviewer(brief=b"x")],
@@ -99,8 +99,17 @@ class TestPolicyValidation(unittest.TestCase):
 
 
 class TestDigests(unittest.TestCase):
-    def test_brief_digest_is_sha256_of_utf8_bytes(self):
-        self.assertEqual(sp.brief_sha256("Flag é"), hashlib.sha256("Flag é".encode("utf-8")).hexdigest())
+    def test_brief_digest_remembers_the_original_encoding(self):
+        from factonio.config.config.settings import private_digest
+        old = hashlib.sha256("Flag é".encode("utf-8")).hexdigest()
+        self.assertEqual(sp.brief_sha256("Flag é", recorded=old), old)
+        self.assertEqual(sp.brief_sha256("Flag é"), private_digest("Flag é"))
+
+    def test_the_digest_of_a_brief_with_a_secret_cannot_be_guessed(self):
+        from factonio.config.config.settings import private_digest
+        for text in ("Flag password=abc123", "Flag password=abc124"):
+            self.assertEqual(sp.brief_sha256(text), private_digest(text))
+            self.assertNotEqual(sp.brief_sha256(text), hashlib.sha256(text.encode()).hexdigest())
 
     def test_required_revision_is_the_documented_canonical_json(self):
         payload = {"v": 1, "required": [{"id": "sdk-compat", "brief_sha256": sp.brief_sha256(POLICY[0]["brief"]),

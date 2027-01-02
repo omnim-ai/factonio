@@ -22,7 +22,7 @@ from ..foundation.validators import (
     is_local_only_entry,
     validate_repo_path,
 )
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
+from ..foundation.vocabulary import HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE, contains_holdout_reference
 from ..verification.panel_parts.stamps import card_header_block
 from .observation import PHASES, RunContext
 from .workstream_summary.core import positive_int
@@ -130,15 +130,17 @@ def resolve_workstream_repo(
     """Public ``owner/repo`` of the workstream, PR or not: the first `_repo_needles` value that is (or names a
     registered slug of) a valid repo path, else the registered repo whose prefix names the workstream.
 
-    Fails closed to ``None`` when nothing resolves or the first barrier-tainted candidate is reached (a
-    ``HOLDOUT_REDACTED`` ``trail_repo`` marks a tainted newest trail slug: no older row or prefix stands in).
+    A withheld repository is not a missing one: no older row or registered prefix can stand in for it.
     """
+    from ..foundation.private_text import HIDDEN, for_record
+    markers = (HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE, HIDDEN)
     for needle in _repo_needles(cards_for_workstream, trail_repo):
         if needle is None:
             continue
         info = _registered_repo(needle, repos)
         candidate = info.get("repo") if info is not None else needle
-        if needle == HOLDOUT_REDACTED or contains_holdout_reference(needle) or contains_holdout_reference(candidate):
+        if any(contains_holdout_reference(value) or for_record(value) != value or any(mark in value for mark in markers)
+               for value in (needle, candidate) if isinstance(value, str)):
             return None
         if (repo := _repo_path(candidate)) is not None:
             return repo

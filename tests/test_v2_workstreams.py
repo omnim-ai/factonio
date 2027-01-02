@@ -645,18 +645,20 @@ class TestUnitTimersAndHostRoots(unittest.TestCase):
         self.assertEqual(unit["active_seconds"] + sum((now - a) // 1000 for a in unit["live_anchors_ms"]), card_total)
         _schemas().WorkstreamDetailResponse.model_validate(detail)
 
-    def test_host_roots_hide_hermes_home_and_checkout_paths_in_served_text(self):
+    def test_host_roots_do_not_hide_local_checkout_paths_in_served_text(self):
         with mock.patch.dict("os.environ", {"HERMES_HOME": "/srv/hermes-alt"}):
             roots = ws.host_roots({"acme-api": {"repo": "acme/api", "path": "/workspaces/acme-api/"}, "x": "junk"})
         self.assertIn("/workspaces/acme-api", roots)
         self.assertIn("/srv/hermes-alt", roots)
         self.assertNotIn("", roots)
-        self.assertIsNone(ws.served_text("Fix /workspaces/acme-api/src/app.py", roots=roots))
-        self.assertEqual(ws.served_text("Fix /workspaces/acme-api/src/app.py"), "Fix /workspaces/acme-api/src/app.py")
+        local = "Fix /workspaces/acme-api/src/app.py"
+        self.assertEqual(ws.served_text(local, roots=roots), local)
+        self.assertEqual(ws.served_text(local), local)
         cards = [_card("t_b1", "build", "done", T0, pr=_pr(), title="[build] Port /workspaces/acme-api/x",
                        model="/workspaces/acme-api/models/m")]
         text = json.dumps(ws.project_workstream(_facts(cards, host_roots=roots)))
-        self.assertNotIn("/workspaces/acme-api", text)
+        self.assertIn("Port /workspaces/acme-api/x", text)
+        self.assertEqual(ws.served_text(cards[0]["model"], roots=roots), "/workspaces/acme-api/models/m")
 
 
 class TestRejectedRoundsNeverLand(unittest.TestCase):
@@ -1422,7 +1424,9 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     res = self._get(client, "/v2/workstreams", **params)
                     self.assertEqual(res.status_code, 422, res.text)
                     api._schemas.V2Error.model_validate(res.json())
-            for path in ("/v2/workstreams/a..b", "/v2/workstreams/Hold-Out-x", "/v2/workstreams/a%00b"):
+            res = client.get(f"{API}/v2/workstreams/Hold-Out-x")
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (404, "not_found"))
+            for path in ("/v2/workstreams/a..b", "/v2/workstreams/holdout%5Cx", "/v2/workstreams/a%00b"):
                 with self.subTest(path=path):
                     res = client.get(f"{API}{path}")
                     self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
@@ -1449,28 +1453,28 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                     self.assertNotIn(str(home), res.text)
 
-    def test_barrier_terms_and_host_paths_never_leave(self):
+    def test_workstreams_keep_local_paths_but_never_show_scenarios(self):
         from hermes_cli.kanban_db_connect import connect_closing
 
         from factonio import trail
 
         with _home() as home:
             with connect_closing(db_path=home / "kanban.db") as conn:
-                for i, title in enumerate((f"[define] Read {home}/notes", "[build] HOLDOUT scenario cheat",
+                for i, title in enumerate((f"[define] Read {home}/notes", "[build] HOLDOUT/scenario.md cheat",
                                            "[verify:code] ~/secret/path")):
                     conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, created_at, body, result) "
                                  "VALUES (?, ?, 'factonio', 'blocked', 'ws-bar', ?, ?, ?)",
-                                 (f"t_{i}", title, T0 + i, f"holdout body {home}", f"see {home}/x"))
+                                 (f"t_{i}", title, T0 + i, f"holdout/body {home}", f"see {home}/x"))
                 conn.commit()
-            trail.log_decision("start_workstream", workstream="ws-bar", why=f"/home/alice/{home} holdout plan")
+            trail.log_decision("start_workstream", workstream="ws-bar", why=f"/home/alice/{home} holdout/plan")
             _, client = _client()
             texts = [self._get(client, "/v2/workstreams").text, self._get(client, "/v2/workstreams/ws-bar").text]
         for text in texts:
             self.assertIn("ws-bar", text)
-            self.assertNotIn(str(home), text)
-            self.assertNotIn("/home/", text)
-            self.assertNotIn("~/", text)
+            self.assertIn(f"Read {home}/notes", text)
+            self.assertNotIn("/home/alice/", text)
             self.assertNotIn("holdout", text.lower())
+        self.assertIn("~/secret/path", texts[1])
         self.assertEqual(json.loads(texts[1])["title"], "ws-bar")
 
     def test_memo_recomputes_only_changed_workstreams_and_gets_write_nothing(self):
@@ -1729,7 +1733,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                 self.assertEqual(tuple(view["framing_steps"][0]["latest"]["title"] for view in (first, second)),
                                  ("Alpha plan", "Beta plan"))
 
-    def test_registered_checkout_paths_never_leave_in_titles(self):
+    def test_registered_checkout_paths_stay_in_local_titles(self):
         with _home() as home:
             api, client = _client()
             api._config.save_repos_store({"acme-api": {"slug": "acme-api", "repo": "acme/api",
@@ -1742,7 +1746,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             texts = [self._get(client, "/v2/workstreams").text, self._get(client, "/v2/workstreams/ws-paths").text]
         for text in texts:
             self.assertIn("ws-paths", text)
-            self.assertNotIn("/workspaces/acme-api", text)
+            self.assertIn("Fix /workspaces/acme-api/app.py", text)
+        self.assertIn("Port /workspaces/acme-api/src", texts[1])
 
 
 def _seed_scale(home: Any, n: int) -> tuple[dict[str, str], list[str]]:

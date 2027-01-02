@@ -84,4 +84,4 @@ def _reviewers(asked: GoverningRound, models: dict[str, Optional[Row]], code_mod
         return {str(r["id"]): "the reviewer's current model settings cannot be read" for r in asked.roster["reviewers"]}
     current = {str(r["id"]): cast(SpecialistReviewer, r) for r in asked.reviewers}
     return {rid: reviewer_problem(r, None if (now := current.get(rid)) is None else reviewer_facts(
-        now, resolve_reviewer_model(now, lane))) for r in asked.roster["reviewers"] if (rid := str(r["id"]))}
+        now, resolve_reviewer_model(now, lane), recorded=r["brief_sha256"])) for r in asked.roster["reviewers"] if (rid := str(r["id"]))}

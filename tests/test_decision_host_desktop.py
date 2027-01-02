@@ -339,12 +339,14 @@ class TestDesktopProbeCommit(unittest.TestCase):
                              {**SEALED, "reserved": True, "state": "decided", "continuation": "not_requested"})
 
     def test_desktop_probe_commit_a_reservation_stores_no_choice_and_no_attempt_key(self):
+        from factonio.config.config.settings import private_digest
         api = Desktop()
         with owner_home() as home:
             test, _ = api.reserved()
             row = dh.store.read_probe(test["id"])["reservations"][0]
             self.assertEqual(row["evidence"], {"probe_id": test["id"], "generation": 1, "terms_digest": test["terms_digest"],
-                                               "surface": "desktop", "attempt": core.attempt_digest(KEY)})
+                                               "surface": "desktop", "attempt": private_digest(KEY)})
+            self.assertNotEqual(row["evidence"]["attempt"], core.attempt_digest(KEY))
             shown = [api.view(test["id"]).text, run_cli("show", test["id"], "--json")[1], run_cli("show", test["id"])[1]]
             self.assertEqual(trail_rows(home), [OPENING, RESERVED])
         for text in (json.dumps(row), *shown):

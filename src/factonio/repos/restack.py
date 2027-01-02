@@ -332,6 +332,13 @@ def _rebase_in_worktree(
     return {"error": tip_error} if tip_error else None
 
 
+def _lease_problem(wt: Path, remote: str, branch: str, old: str, new: str) -> Optional[str]:
+    from .push_messages import push_problem
+    if remote_branch_commit(wt, remote, branch) != old:
+        return "Cannot push with --force-with-lease: the branch moved or could not be read."
+    return push_problem(wt, remote, new, branch)
+
+
 def _restack_publish(
     request: ledger.Event,
     result: dict[str, Any],
@@ -350,9 +357,8 @@ def _restack_publish(
     host: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     if push and not result["noop"]:
-        live = remote_branch_commit(wt, remote, head_branch)
-        if live != old_head:
-            return {"error": "Cannot push with --force-with-lease: the branch moved or could not be read."}
+        if problem := _lease_problem(wt, remote, head_branch, old_head, new_head):
+            return {"error": problem}
         pushed = _facade._run_git(
             ["push", f"--force-with-lease=refs/heads/{head_branch}:{old_head}", remote,
              f"{new_head}:refs/heads/{head_branch}"],

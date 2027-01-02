@@ -616,8 +616,9 @@ class TestInsightsRoute(unittest.TestCase):
             before = state()
             texts = [self._get(q).text for q in ("", "?range=7d", "?range=all", f"?repo=acme-{BARRIER}")]
             self.assertEqual(state(), before)
+            self.assertEqual(json.loads(texts[-1])["repo"], f"acme-{BARRIER}")
             for text in texts:
-                self.assertNotIn(BARRIER, text.lower())
+                self.assertNotIn(f"{BARRIER}/", text.lower())
                 self.assertNotIn(str(home), text)
                 self.assertNotIn("/home/", text)
                 self.assertNotIn("NaN", text)

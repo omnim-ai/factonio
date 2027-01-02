@@ -18,7 +18,8 @@ from typing import Any, Callable, Literal, Optional
 
 from ..foundation.kanban_subscribe import calling_session_identity
 from ..foundation.store_kanban import current_board, get_hermes_home_path, resolve_kanban_db_path
-from ..foundation.vocabulary import StateUnknown, barrier_text, is_host_path_value, scrub_public
+from ..foundation.private_text import for_record
+from ..foundation.vocabulary import StateUnknown
 
 RunState = Literal["running", "pass", "fail"]
 Scope = tuple[str, str]  # (Hermes home, board file)
@@ -73,27 +74,18 @@ def running_reply(run_id: str) -> dict[str, Any]:
 
 
 def failure_result(exc: BaseException) -> dict[str, Any]:
-    """The public result of a Verify that raised: a refusal keeps its reason (paths and secrets withheld) and
+    """The local result of a Verify that raised: a refusal keeps its reason (secrets withheld) and
     its ``workstream`` / ``blocked_by``; any other exception is named by type only."""
     blocked_by = getattr(exc, "blocked_by", None)
     refusal = {"workstream": getattr(exc, "workstream", None), "blocked_by": blocked_by} if blocked_by else {}
     known = isinstance(exc, (StateUnknown, ValueError, VerifyRunError))
-    reason = barrier_text(str(exc)) if known else INTERNAL_FAILURE.format(kind=type(exc).__name__)
+    reason = for_record(str(exc)) if known else INTERNAL_FAILURE.format(kind=type(exc).__name__)
     return {"ok": False, **refusal, "error": reason}
 
 
-def _without_host_paths(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {k: _without_host_paths(v) for k, v in value.items()
-                if not (str(k).endswith("_path") and is_host_path_value(v))}
-    if isinstance(value, (list, tuple)):
-        return [_without_host_paths(v) for v in value]
-    return barrier_text(value) if is_host_path_value(value) else value
-
-
 def finished_reply(run_id: str, result: Mapping[str, Any]) -> str:
-    """The stored lookup reply as JSON text, so no later read or caller can change it."""
-    public = _without_host_paths(scrub_public(with_state(result)))
+    """Keep secrets out of the cache. The tool checks current names on every lookup."""
+    public = for_record(with_state(result))
     return json.dumps({**public, "verify_run_id": run_id}, default=str)
 
 
@@ -107,6 +99,7 @@ class _Run:
     run_id: str
     scope: Scope
     key: str
+    workstream: Optional[str]
     done: threading.Event = field(default_factory=threading.Event)
     result: dict[str, Any] = field(default_factory=dict)
     error: Optional[BaseException] = None
@@ -120,14 +113,15 @@ class VerifyRuns:
         self._active: dict[str, _Run] = {}  # request key -> run
         self._finished: OrderedDict[str, tuple[Scope, str]] = OrderedDict()  # run id -> (scope, reply), oldest first
 
-    def start(self, scope: Scope, key: str, operation: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    def start(self, scope: Scope, key: str, operation: Callable[[], dict[str, Any]], *,
+              workstream: Optional[str] = None) -> dict[str, Any]:
         """Join the active run of ``key``, else run ``operation`` once in a copy of the caller's context. Returns its
         result plus ``state``, or `running_reply` after `VERIFY_WAIT_S`; an exception it raised by then is raised."""
         with self._lock:
             run = self._active.get(key)
             decision = admission(run is not None, len(self._active))
             if decision == "start":
-                run = self._active[key] = _Run(f"vr_{uuid.uuid4().hex}", scope, key)
+                run = self._active[key] = _Run(f"vr_{uuid.uuid4().hex}", scope, key, workstream)
         if run is None:
             raise VerifyRunError(BUSY)
         if decision == "start":
@@ -172,7 +166,10 @@ class VerifyRuns:
     def _settle(self, run: _Run, result: dict[str, Any], error: Optional[BaseException]) -> None:
         """Publish the one terminal result and release the admission, whatever the result holds."""
         try:
-            reply = finished_reply(run.run_id, result if error is None else failure_result(error))
+            payload = result if error is None else failure_result(error)
+            if run.workstream:
+                payload = {**payload, "workstream": run.workstream}
+            reply = finished_reply(run.run_id, payload)
         except Exception as exc:
             reply = finished_reply(run.run_id, {"ok": False, "error": INTERNAL_FAILURE.format(kind=type(exc).__name__)})
         run.result, run.error = result, error
@@ -205,7 +202,8 @@ def start_verify_run(args: Mapping[str, Any], session_id: Optional[str],
                      operation: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     """`VerifyRuns.start` for the calling home, board and session."""
     scope = calling_scope()
-    return VERIFY_RUNS.start(scope, request_key(scope, calling_session_identity(session_id), args), operation)
+    return VERIFY_RUNS.start(scope, request_key(scope, calling_session_identity(session_id), args), operation,
+                             workstream=args.get("workstream"))
 
 
 def read_verify_run(run_id: Any) -> dict[str, Any]:

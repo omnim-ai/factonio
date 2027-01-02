@@ -472,7 +472,8 @@ class TestFlakeRuns(unittest.TestCase):
                                               {"name": "arch", "kind": "architecture", "command": "true"}]))
         digest, commands = ha.compute_harness_command_digest(base)
         self.assertNotIn("hook_flake_runs", commands)
-        self.assertEqual(digest, hashlib.sha256(json.dumps(
+        from tests._harness_fixtures import old_digest
+        self.assertEqual(old_digest((digest, commands)), hashlib.sha256(json.dumps(
             {"schema_version": ha.APPROVAL_SCHEMA_VERSION, **commands}, sort_keys=True, separators=(",", ":"),
             ensure_ascii=True).encode("ascii")).hexdigest())
         flaky = {**base, "hooks": [{**base["hooks"][0], "flake_runs": 3}, base["hooks"][1]]}

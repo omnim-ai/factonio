@@ -297,7 +297,8 @@ class TestWorkstreamItems(unittest.TestCase):
                               passed["id"]: [run("reject", ["never a passing check"])]})
         self.assertTrue(covers.startswith("Code Check · Rejected: “Links expire after 15 minutes.” “"), covers)
         self.assertTrue(covers.endswith(" more."), covers)
-        for private in ("alice", "an earlier run", "never a passing check"):
+        self.assertIn("“See /home/alice/notes” “second” and 2 more.", covers)
+        for private in ("an earlier run", "never a passing check"):
             self.assertNotIn(private, covers)
         for unknown in ({}, {cid: [run("reject", ["old"]), run("pass")]}, {cid: [{**run("reject"), "findings": "{"}]},
                         {cid: [run("reject", ["runs/x/holdout/s1.md fails"])]}):
@@ -956,7 +957,7 @@ class TestV2InboxRoutes(unittest.TestCase):
 
         with _home() as home:
             reasons = {"t_k1": "Which retry queue should the worker use?", "t_k2": f"See {home}/notes/plan.md first",
-                       "t_k3": "Copy the holdout scenario answer"}
+                       "t_k3": "Copy the holdout/answer.md scenario answer"}
             _insert(home, "ws-k", [{"id": cid, "title": f"[build] {cid}", "status": "ready", "skill": "factonio:build",
                                     "offset": i} for i, cid in enumerate(reasons)])
             with connect_closing(db_path=home / "kanban.db") as conn:
@@ -968,9 +969,8 @@ class TestV2InboxRoutes(unittest.TestCase):
             body = self._get(client).json()
             context = {i["card_id"]: i["context"] for i in body["items"] if i["kind"] == "reply_blocked"}
             self.assertEqual(context["t_k1"], reasons["t_k1"])
-            self.assertIsNone(context["t_k2"])  # a line naming a host path is withheld whole, as in the detail
+            self.assertEqual(context["t_k2"], reasons["t_k2"])
             self.assertIsNone(context["t_k3"])
-            self.assertNotIn(str(home), json.dumps(body))
             self.assertNotIn("holdout", json.dumps(body).lower())
 
     def _pending(self, stream: str, **facts: Any) -> str:
@@ -1300,20 +1300,20 @@ class TestV2InboxRoutes(unittest.TestCase):
             self.assertFalse((home / "plugin-data" / "factonio" / "pr-gates").exists())
             self.assertEqual(leaked_threads(threads), [])
 
-    def test_barrier_terms_and_host_paths_never_leave(self):
+    def test_inbox_preserves_local_paths_but_never_shows_scenarios(self):
         with _home() as home:
             _insert(home, "ws-bar", [_blocked("t_a", f"[build] Read {home}/notes", f"see {home}/x"),
-                                     _blocked("t_b", "[build] HOLDOUT scenario cheat", "holdout answer", 1),
+                                     _blocked("t_b", "[build] HOLDOUT/scenario.md", "holdout/answer", 1),
                                      _blocked("t_c", "[build] ~/secret/path", "/home/alice/key", 2)])
-            self._pending("ws-bar", why=f"holdout {home}/trail")
+            self._pending("ws-bar", why=f"holdout/plan.md {home}/trail")
             _, client = fx._client()
             texts = [self._get(client).text, json.dumps(self._get(client, "/status").json()["attention"])]
             body = json.loads(texts[0])
         self.assertEqual((body["summary"]["need_you_count"], body["summary"]["audit_count"]), (3, 1))
+        for path in (f"{home}/notes", "~/secret/path", "/home/alice/key"):
+            self.assertIn(path, texts[0])
         for text in texts:
-            self.assertNotIn(str(home), text)
-            self.assertNotIn("/home/", text)
-            self.assertNotIn("~/", text)
+            self.assertNotIn(f"{home}/trail", text)
             self.assertNotIn("holdout", text.lower())
             self.assertNotIn("RAW-KANBAN-BODY", text)
 
@@ -1524,7 +1524,7 @@ class TestRoleDriftReports(unittest.TestCase):
 
     def test_an_invalid_deadline_pair_is_never_shown_and_keeps_the_file_report(self):
         names = ["/srv/x/spec.md", "docs/spec.md", "docs\\spec.md", "C:spec.md", "..", ".", "", "  ", "a\nspec.md",
-                 "a\u202espec.md", "holdout-1.md", ".hermes", None, 7, ["spec.md"]]
+                 "a\u202espec.md", "holdout/1.md", "[withheld: barrier]", None, 7, ["spec.md"]]
         limits = [True, "1800", 1800.0, 1.5, 0, -5, None]
         pairs = [{"primary_output": n, "limit_seconds": 1800} for n in names]
         pairs += [{"primary_output": "spec.md", "limit_seconds": n} for n in limits]
@@ -1551,7 +1551,7 @@ class TestRoleDriftReports(unittest.TestCase):
         self.assertIsNone(interventions.overdue_output({"primary_output": "\ud800spec.md", "limit_seconds": 1800}))
 
     def test_an_undeclared_or_unusual_safe_output_name_is_served_whole(self):
-        for name in ("undeclared primary output", "relatório {limit}.md", ".notes"):
+        for name in ("undeclared primary output", "relatório {limit}.md", ".notes", "holdout-1.md", ".hermes"):
             brief = interventions.drift_report({"primary_output": name, "limit_seconds": 1})
             self.assertIn(f"{name} missed the 1-second deadline", brief.headline)
 

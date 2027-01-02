@@ -14,8 +14,8 @@ from .. import ledger
 from ..foundation.vocabulary import StateUnknown
 from ..harness import approval as ha
 from ..ledger import Event, New
-from ..ledger.events import recorded
 from ..ledger.questions import Conflict, Question, questions
+from ..harness.journey_acceptance import LiveCheck
 from ..repos.journey_acceptance import journey_evidence
 from ..verification.decision_host import Caller
 from .common import facade, pinned
@@ -25,12 +25,12 @@ STALE = "The commands or the change under review have changed. Check the change 
 LATER = {"id": "not_now", "label": "Not now", "consequence": "Leave the review stopped."}
 
 
-def _commands(root: Path, head: str) -> dict[str, Any]:
+def _commands(root: Path, head: str) -> LiveCheck:
     manifest, md, _ = ha.read_harness_at_ref(root, head, commands_only=True)
     if manifest is None and md is None:
         raise ValueError("No harness at the head under review.")
     digest, commands = ha.compute_harness_command_digest(manifest, md)
-    return recorded({"command_digest": digest, "commands": ha.display_commands(commands)})
+    return LiveCheck({"command_digest": digest, "commands": ha.display_commands(commands)}, commands)
 
 
 RETRY = "The project checks could not be read. The question is still open. Please try again."
@@ -62,7 +62,7 @@ def _lines(commands: dict[str, Any]) -> list[str]:
 def _command_text(slug: str, facts: dict[str, Any], grants: list[dict[str, Any]]) -> str:
     commands = facts["commands"]
     lines = ["Review stopped before these commands could run:", *_lines(commands)]
-    hidden = ha.commands_digest(commands) != facts["command_digest"]
+    hidden = not ha.commands_match(facts["command_digest"], commands)
     if grants:
         from difflib import ndiff
 
@@ -129,31 +129,31 @@ def _current(root: Path, target: dict[str, Any], local: bool) -> bool:
     return not target["base_sha"] or read_remote_branch(root, "origin", target["base_branch"]) == target["base_sha"]
 
 
-def check(q: Question, *, local: bool) -> None:
+def check(q: Question, *, local: bool) -> dict[str, Any]:
     data = q.asked.data
     target, facts = data["target"], data["check"]
     try:
         ledger.check_location(ha.require_outside_git)
         root = _root(data["repo"], target)
         same = _current(root, target, local)
-        if same and data["kind"] == "commands":
-            if data["live"]:
-                same = ha.compute_harness_command_digest(*ha.read_live_harness(root))[0] == facts["command_digest"]
-            if not local:
-                same = same and _commands(root, target["head_sha"]) == facts
-        elif same and not local:
-            same = recorded(journey_evidence(data["repo"], ref=target["head_sha"], base_ref=target["base_sha"], proposal=True)) == facts
+        if same and data["kind"] == "commands" and data["live"]:
+            same = ha.commands_match(facts["command_digest"], ha.extract_harness_commands(*ha.read_live_harness(root)))
+        if same and not local:
+            live = (_commands(root, target["head_sha"]) if data["kind"] == "commands" else
+                    journey_evidence(data["repo"], ref=target["head_sha"], base_ref=target["base_sha"], proposal=True))
+            same = live.matches(facts)
+            facts = live.facts
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         raise CheckUnavailable(RETRY, q.asked.stream) from exc
     if not same:
         ledger.append(q.asked.stream, lambda events: [New("decision.withdrawn", "system", {"reason": STALE}, cause=q.asked.id)]
                       if questions(events).get(q.asked.id) == q else [])
         raise Conflict(STALE)
+    return dict(facts)
 
 
 def authorize(q: Question, choice: dict[str, str], events: list[Event]) -> dict[str, Any]:
-    check(q, local=False)
-    return dict(q.asked.data["check"])
+    return check(q, local=False)
 
 
 def _same_review(old: dict[str, Any], target: dict[str, Any]) -> bool:
@@ -179,11 +179,12 @@ def _ask(row: dict[str, Any]) -> None:
     root = _root(slug, target)
     ledger.check_location(ha.require_outside_git)
     if kind == "commands":
-        facts = _commands(root, target["head_sha"])
-        live = ha.compute_harness_command_digest(*ha.read_live_harness(root))[0] == facts["command_digest"]
+        snapshot = _commands(root, target["head_sha"])
+        live = ha.commands_match(snapshot.facts["command_digest"], ha.extract_harness_commands(*ha.read_live_harness(root)))
     else:
-        facts = recorded(journey_evidence(slug, ref=target["head_sha"], base_ref=target["base_sha"], proposal=True))
+        snapshot = journey_evidence(slug, ref=target["head_sha"], base_ref=target["base_sha"], proposal=True)
         live = False
+    facts = snapshot.facts
     current = _current(root, target, True)  # Git is never called while the ledger is held for writing
 
     def offer(events: list[Event]) -> list[New]:
@@ -191,14 +192,14 @@ def _ask(row: dict[str, Any]) -> None:
             return []
         grants = ha.grants_from(events, initial=ha.initial_grants().get(stream))
         skip = New("observation.recorded", "system", {"kind": "check_resolved"}, key=key)
-        if facts.get("command_digest") in ha.grant_digests(grants) or not current:
+        if not current or kind == "commands" and any(ha.commands_match(g["digest"], snapshot.commands) for g in grants):
             return [skip]
         writes = []
         for q in reversed(list(questions(events).values())):
             data = q.asked.data
             if data["kind"] != kind or data["repo"] != slug:
                 continue
-            if data["check"] == facts and _same_review(data["target"], target):
+            if snapshot.matches(data["check"]) and _same_review(data["target"], target):
                 if previous := _previous(q, target, key):
                     return previous
                 break

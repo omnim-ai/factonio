@@ -474,7 +474,7 @@ class TestRefusals(unittest.TestCase):
 
     def test_private_verification_material_is_refused_everywhere_and_never_repeated(self):
         for path in (*STRINGS, *TEXTS, (C, 0, "id")):
-            for value in ("see-holdout-late", "hold\u200bout/late"):
+            for value in ("see-holdout/late", "hold\u200bout/late"):
                 with self.subTest(path=path, value=value):
                     reason = self.refused(_edited(_set(*path, value)), "definition_references_private_material")
                     self.assertNotIn("late", reason)
@@ -547,6 +547,14 @@ class TestCommand(unittest.TestCase):
 
         self.assertEqual(run("validate", stdin=RECEIPT), (0, "valid\n", ""))
         self.assertEqual(run("public", "print", stdin=RECEIPT), (0, RECEIPT_CONTRACT, ""))
+        secret = json.loads(RECEIPT)
+        secret["criteria"][0]["outcome"] = "The setting DB_PASSWORD=Kx9fWq7mZtPv2 is read at the start"
+        code, out, _ = run("public", "print", stdin=json.dumps(secret))
+        self.assertEqual((code, "Kx9f" in out, "is read at the start" in out), (0, False, True))
+        alone = subprocess.run([sys.executable, "-S", "-B", str(TOOL), "public", "print"], input=json.dumps(secret), capture_output=True, text=True,
+                               timeout=60, env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
+        self.assertEqual((alone.returncode, alone.stdout, alone.stderr),
+                         (0, "The contract is valid. It is not shown, because this Python has no Hermes to check it for secrets.\n", ""))
         (self.dir / "definition.json").write_text(RECEIPT)
         self.assertEqual(run("render-definition", str(self.dir))[::2], (0, ""))
         self.assertEqual(run("check-definition", str(self.dir))[::2], (0, ""))

@@ -76,6 +76,9 @@ def _run_gh(
     args: list[str], *, cwd: Optional[Path] = None, timeout: int = 30, host: Optional[str] = None,
 ) -> subprocess.CompletedProcess[str]:
     """`gh` seam (patched by tests as ``factonio.issues._run_gh``)."""
+    from ..summaries.outside import forge_operands
+
+    forge_operands(args, host)
     return run_gh(args, cwd=cwd, timeout=timeout, host=host)
 
 

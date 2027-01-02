@@ -215,7 +215,7 @@ def create_judge_card(
     )
     return create_workstream_task(
         conn,
-        title=f"[{target}] [arena:judge] {short_title}"[:120],
+        title=f"[{target}] [arena:judge] {short_title}",
         body=body,
         assignee=WORKER_PROFILE,
         created_by=PLUGIN_ID,

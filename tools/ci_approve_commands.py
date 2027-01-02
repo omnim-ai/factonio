@@ -36,7 +36,9 @@ def main(argv: list[str]) -> int:
     from factonio.config.config import get_root_hermes_home_path
     from factonio.orchestrator.command_owner import approve_harness
     from factonio.verification.decision_host import Caller
+    from hermes_filter import bind_filter
 
+    bind_filter()
     if why := refusal(os.environ.get("HERMES_HOME"), get_root_hermes_home_path()):
         print(json.dumps({"ok": False, "error": f"{why} Only the owner approves commands there."}))
         return 1

@@ -172,8 +172,8 @@ class TestBuildReceipt(unittest.TestCase):
     def test_barrier_scrubbing(self):
         r = _receipt(public_errors=["hook failed in holdout/s1.py", "lint failed"],
                      gate_loosening={"checked": True, "loosened": False, "findings": [{"holdout_path": "x"}]})
-        self.assertEqual(r["public_errors"], [vocabulary.HOLDOUT_REDACTED, "lint failed"])
-        self.assertEqual(r["gate_loosening"]["findings"], [{}])
+        self.assertEqual(r["public_errors"], [vocabulary.WITHHELD_BARRIER, "lint failed"])
+        self.assertEqual(r["gate_loosening"]["findings"], [{"holdout_path": "x"}])
         self.assertEqual(r["status"], "fail")
         self.assertFalse(vocabulary.contains_holdout_reference(json.dumps(r, ensure_ascii=False)))
 
@@ -286,7 +286,7 @@ class TestValidateReceipt(unittest.TestCase):
             "errors not list": lambda r: r.update(public_errors="boom"),
             "errors present": lambda r: r.update(public_errors=["boom"]),
             "barrier": lambda r: r.update(note="see holdout/scenario.md"),
-            "barrier key": lambda r: r.update({"HOLDOUT": 1}),
+            "barrier key": lambda r: r.update({"HOLDOUT/case.md": 1}),
             "unserializable": lambda r: r.update(extra=float("nan")),
         }
         for label, tamper in tampers.items():
@@ -736,7 +736,8 @@ class TestRecordedChecks(unittest.TestCase):
 
         with isolated_hermes_home(stores=True):
             row = seed_checks("t1", {**_receipt(), "counts": {"holdout/test_secret.py": 1, "src/app.py": 2}})
-            self.assertEqual(row["evidence"]["counts"], {"src/app.py": 2})
+            self.assertEqual(row["evidence"]["counts"], {f"{vocabulary.WITHHELD_SENSITIVE} 1": 1, "src/app.py": 2})
+            self.assertNotIn("test_secret.py", json.dumps(row))
 
     def test_latest_matches_the_unit_strictly(self):
         from factonio.ledger import checks
@@ -783,10 +784,11 @@ class TestRecordedChecks(unittest.TestCase):
             histories = ledger.histories("observation.recorded")
             histories["holdout-workstream"] = histories["t1"]
             out = trail.check_summaries(["t1", "t2", "holdout-workstream", "", None], histories=histories)
-            self.assertEqual(set(out), {"t1", "t2"})
+            self.assertEqual(set(out), {"t1", "t2", "holdout-workstream"})
+            self.assertEqual(out["holdout-workstream"], out["t1"])
             self.assertEqual(out["t2"], [])
             by_target = {(g["target_mode"], g["pr_number"] or g["branch"]): g for g in out["t1"]}
-            self.assertEqual(set(by_target), {("pr", 7), ("local", vocabulary.HOLDOUT_REDACTED)})
+            self.assertEqual(set(by_target), {("pr", 7), ("local", "holdout-branch")})
             pr_gate = by_target[("pr", 7)]
             self.assertEqual(pr_gate["decision_id"], newest_pr["id"])
             self.assertEqual({k: pr_gate[k] for k in ("status", "ok", "harness_present", "mechanical_checks",
@@ -2007,7 +2009,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
         from factonio.harness import run_mechanical_verify_local
 
         with isolated_hermes_home(stores=True) as home:
-            for bad in ("../api", "a/b", "", "holdout-a", 7, False):
+            for bad in ("../api", "a/b", "", "holdout/a", 7, False):
                 with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^unit "):
                     run_mechanical_verify_local(str(home / "no-such-repo"), head_sha="x", holdout_dir=home / "nope", unit=bad)
 

@@ -113,7 +113,7 @@ COMPLETION_SUMMARY_FIELDS: tuple[str, ...] = ("summary", "result")
 def completion_barrier_block_message(fields: tuple[str, ...]) -> str:
     return (
         f"BLOCKED: kanban_complete {', '.join(fields)} mentions restricted verification-scenario terms, so the "
-        "Dashboard/API would scrub the whole string to [redacted]. Rephrase with neutral wording such as "
+        "Dashboard would withhold the whole field. Rephrase with neutral wording such as "
         "\"hidden verification scenarios\" or \"prose verification scenarios\", with zero scenario paths or names, "
         "then retry kanban_complete."
     )

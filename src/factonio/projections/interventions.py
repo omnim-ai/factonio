@@ -27,7 +27,7 @@ from typing import Any, NamedTuple, Optional, TypeGuard
 
 from ..foundation.vocabulary import contains_holdout_reference
 from . import taxonomy
-from .served import RUNS_MARKER, ServedLines, path_bytes, path_markers, serve_path, served_lines, served_text
+from .served import ServedLines, path_bytes, serve_path, served_lines, served_text
 
 TYPES: tuple[str, ...] = tuple(code for code, _ in taxonomy.INTERVENTION_TYPES)
 
@@ -585,27 +585,26 @@ DECISIONS_MAX = 20
 _DETAIL_SKIP = frozenset({*BOUND_DECISIONS, RECHECK_DECISION})  # the request rows themselves are not decisions
 
 
-def _markers(roots: Sequence[str]) -> tuple[str, ...]:
-    """Withholding markers: host roots and the runs directory."""
-    return path_markers([*roots, RUNS_MARKER])
+def _markers(row: Mapping[str, Any]) -> Optional[Sequence[str]]:
+    from ..trail.readers import scenario_names
+
+    stream = row.get("workstream")
+    return scenario_names(stream) if stream else ()
 
 
-def _lines(value: Any, markers: Sequence[str], max_bytes: int = MESSAGE_MAX_BYTES, complete: bool = True
+def _lines(value: Any, markers: Optional[Sequence[str]], max_bytes: int = MESSAGE_MAX_BYTES, complete: bool = True
            ) -> Optional[ServedLines]:
-    """`served_lines` of a non-blank string (host paths, host roots, controls and holdout withheld line by line;
-    ``complete=False``: a bounded read cut it, so its last line is withheld too)."""
+    """A bounded read withholds an incomplete last line."""
     if not isinstance(value, str) or not value.strip():
         return None
-    return served_lines(value, markers, max_bytes=max_bytes, host_paths=True, complete=complete)
+    return served_lines(value, markers, max_bytes=max_bytes, complete=complete)
 
 
-def message_lines(value: Any, roots: Sequence[str]) -> Optional[ServedLines]:
-    """A worker message as served everywhere (the list ``context`` previews its `safe_lines`; the detail serves it
-    whole): `_lines` with the host ``roots`` and the runs directory as markers."""
-    return _lines(value, _markers(roots))
+def message_lines(value: Any, card: Mapping[str, Any]) -> Optional[ServedLines]:
+    return _lines(value, _markers(card))
 
 
-def _line(value: Any, markers: Sequence[str], limit: int) -> Optional[str]:
+def _line(value: Any, markers: Optional[Sequence[str]], limit: int) -> Optional[str]:
     """One served line of free text that no `_lines` policy line withholds, else ``None``."""
     served = _lines(value, markers)
     return served_text(served.text, limit) if served is not None and not served.withheld_lines else None
@@ -638,7 +637,7 @@ def _by_worker(row: Mapping[str, Any], assignee: Optional[str]) -> bool:
     return author is not None and author == assignee
 
 
-def _comment(row: Mapping[str, Any], assignee: Optional[str], markers: Sequence[str]) -> dict[str, Any]:
+def _comment(row: Mapping[str, Any], assignee: Optional[str], markers: Optional[Sequence[str]]) -> dict[str, Any]:
     """``truncated`` when the read cut the stored body (``cut``: its last line is withheld, never seen whole) or
     serving cut it to `COMMENT_MAX_BYTES`."""
     served = _lines(row.get("body"), markers, COMMENT_MAX_BYTES, complete=row.get("cut") is not True)
@@ -671,9 +670,9 @@ _CURSOR_TEXT_RE = re.compile(r"[A-Za-z0-9_-]+")
 DecisionsCursor = tuple[int, int, str]  # (block event id, ts_ms, decision id) of the last decision of a page
 
 
-def _encode_cursor(body: Mapping[str, Any]) -> str:
-    """Base64url (unpadded) compact, key-sorted JSON."""
-    raw = json.dumps(body, sort_keys=True, separators=(",", ":"))
+def _encode_cursor(body: Mapping[str, Any], *, compact: bool = False) -> str:
+    """Use the same line-separated JSON layout as change-feed cursors."""
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), indent=None if compact else 0)
     return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
 
 
@@ -686,7 +685,8 @@ def _decode_cursor(text: Any, keys: Sequence[str], error: CursorError) -> dict[s
         body = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode("utf-8"))
     except (binascii.Error, UnicodeDecodeError, ValueError):
         raise error from None
-    if not isinstance(body, dict) or sorted(body) != sorted(keys) or _encode_cursor(body) != text:
+    if not isinstance(body, dict) or sorted(body) != sorted(keys) or (
+            _encode_cursor(body) != text and _encode_cursor(body, compact=True) != text):
         raise error
     return body
 
@@ -745,7 +745,7 @@ def _of_block(rows: Sequence[Mapping[str, Any]], lo: Optional[int], hi: Optional
 
 
 def _decisions(rows: Sequence[Mapping[str, Any]], lo: Optional[int], hi: Optional[int], block_id: Any,
-               before: Optional[DecisionsCursor], markers: Sequence[str]) -> dict[str, Any]:
+               before: Optional[DecisionsCursor], markers: Optional[Sequence[str]]) -> dict[str, Any]:
     """One page of the block's decisions (`_of_block`), newest first by ``(ts_ms, id)`` (the id breaks ties), at
     most `DECISIONS_MAX` strictly older than ``before`` (when it names this block), with ``decisions_total`` and the
     ``decisions_next`` cursor of the next older page (``None`` on the last page). A ``before`` naming this block
@@ -782,7 +782,7 @@ def _asked(event: Mapping[str, Any], rows: Sequence[Mapping[str, Any]], roots: S
 
 
 def _prior(blocks: Sequence[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]]], facts: Mapping[str, Any],
-           roots: Sequence[str], markers: Sequence[str], until: Optional[int],
+           roots: Sequence[str], markers: Optional[Sequence[str]], until: Optional[int],
            before: Optional[DecisionsCursor] = None) -> list[dict[str, Any]]:
     """The earlier ``blocks``, newest first: each one's interval ends where the next block starts, the newest one's
     where the current one starts (``until``); each serves one `_decisions` page (``before`` pages one block).
@@ -815,7 +815,7 @@ def _support(row: Optional[Mapping[str, Any]], brief: Mapping[str, Any]) -> tupl
     return (request["attempts"], request["evidence"]) if request is not None else ([], [])
 
 
-def _runs(runs: Sequence[Mapping[str, Any]], markers: Sequence[str]) -> list[dict[str, Any]]:
+def _runs(runs: Sequence[Mapping[str, Any]], markers: Optional[Sequence[str]]) -> list[dict[str, Any]]:
     """Every run of a card (``runs`` oldest first), oldest first, each with its 1-based index (the whole history:
     the spec bounds no run list, and a card's runs grow only with its retries)."""
     return [{"index": n, **{k: r.get(k) for k in ("outcome", "started_ms", "ended_ms")},
@@ -853,7 +853,7 @@ def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: S
     before = decode_decisions_cursor(decisions_before) if decisions_before is not None else None
     after = decode_prior_cursor(prior_before) if prior_before is not None else None
     facts = facts or {}
-    markers, assignee = _markers(roots), facts.get("assignee")
+    markers, assignee = _markers(item), facts.get("assignee")
     blocks = _blocks(facts.get("events") or ()) if item.get("kind") == "reply_blocked" else []
     current = blocks[-1][0] if blocks else None
     earlier = blocks[:-1]
@@ -866,7 +866,7 @@ def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: S
     message = None
     if item.get("kind") == "reply_blocked":
         reason = (current or {}).get("payload", {}).get("reason")
-        served = message_lines(reason if isinstance(reason, str) and reason.strip() else facts.get("reason"), roots)
+        served = _lines(reason if isinstance(reason, str) and reason.strip() else facts.get("reason"), markers)
         author = next((r.get("profile") for r in facts.get("runs") or () if _int(run_id) and r.get("id") == run_id),
                       None)
         message = None if served is None else {

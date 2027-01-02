@@ -1689,6 +1689,8 @@ class TestToolCliAndBlueprint(unittest.TestCase):
 
         with isolated_hermes_home():
             ctx = _FakeCtx()
+            from tests._env import bind_filter
+            bind_filter(ctx)
             factonio.register(ctx)
             self.assertIn("issue-intake", ctx.blueprints)
             prompt = ctx.blueprints["issue-intake"]["prompt_template"]

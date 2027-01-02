@@ -27,6 +27,8 @@ def land_terms(d: dict[str, Any]) -> dict[str, Any]:
 
 
 def same_land(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    return all(a[k] == b[k] for k in ("target", "change_id", "source", "branch", "head", "base", "base_sha", "method",
-                                       "delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch", "card_id")) and (
-        a["initial"]["authorization"] == b["initial"]["authorization"])
+    # The mark binds the original proposal; missing or changed executable operands still stop it.
+    from ..ledger.questions import same_delivery
+    return (same_delivery(a, b)
+            and all(a.get(k) and a[k] == b.get(k) for k in ("branch", "base", "head"))
+            and "source" in a and "source" in b and a["source"] == b["source"])
