@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
+from ..config.config.settings import digest_matches
 from ..foundation.vocabulary import MERGE_ONLY_REQUEST
 from . import Event, histories
 
@@ -24,7 +25,7 @@ def merge_history(streams: Iterable[list[Event]] | None = None, *, repo: str | N
             question = start.type == "decision.asked"
             facts = start.data["facts"] if question else start.data
             change = facts.get("terms", facts).get("change", {})
-            same_key = key is not None and facts.get("key_digest") == key
+            same_key = key is not None and digest_matches(facts.get("key_digest"), key)
             if not same_key and (repo is not None or key is not None) and (
                     repo is None or change.get("repo") != repo.lower() or change.get("change_id") != change_id):
                 continue

@@ -187,11 +187,25 @@ def acceptance_file_path(workstream: str) -> Path:
 
 
 def stable_digest(text: str) -> str:
-    """A plain digest, as every earlier version recorded it, so what it pinned still holds after an update. Text that holds something
-    private gets the keyed one: a plain digest of it could be guessed."""
+    """Choose a fingerprint for a new record. Never use this choice to compare an old one.
+    Private text needs the keyed form because a plain digest would let someone guess it."""
     import hashlib
     from ...foundation.private_text import for_record
     return hashlib.sha256(text.encode()).hexdigest() if for_record(text) == text else private_digest(text)
+
+
+def digest_matches(saved: object, value: Any, *, plain: str | None = None) -> bool:
+    """Check either historic encoding, never today's disclosure rule. Only writers choose what to expose.
+
+    Plain text used raw UTF-8; structured facts used compact canonical JSON. A note has its own normalization.
+    """
+    import hashlib
+    if not isinstance(saved, str):
+        return False
+    if plain is None:
+        text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, separators=(",", ":"))
+        plain = hashlib.sha256(text.encode()).hexdigest()
+    return saved == plain or saved == private_digest(value)
 
 
 def private_digest(value: Any) -> str:

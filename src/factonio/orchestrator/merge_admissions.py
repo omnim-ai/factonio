@@ -8,8 +8,10 @@ from typing import Any
 from ..foundation.store_kanban import CardStateUnknown
 from ..ledger import LedgerUnavailable
 from ..ledger.merges import merge_history
-from ..config.config.settings import stable_digest as key_digest, private_digest
+from ..config.config.settings import digest_matches, private_digest, stable_digest
 from ..verification.merge_only import Admission, MergeOnlyRequest, admissions, replayed as _replayed
+
+key_digest = stable_digest
 
 
 def binding(change: dict[str, Any], req: MergeOnlyRequest) -> str:
@@ -17,7 +19,8 @@ def binding(change: dict[str, Any], req: MergeOnlyRequest) -> str:
 
 
 def replayed(found: list[Admission], req: MergeOnlyRequest, change: dict[str, Any]) -> Admission | None:
-    return _replayed(found, key_digest(req.idempotency_key), binding(change, req))
+    prior = next((a for a in found if digest_matches(a.key_digest, req.idempotency_key)), None)
+    return _replayed(found, prior.key_digest, binding(change, req)) if prior else None
 
 
 Rows = list[dict[str, Any]]
@@ -40,7 +43,7 @@ def checked_admissions(rows: Rows, workstream: str) -> list[Admission]:
 def refuse_merge_only_key(idempotency_key: str | None, workstream: str) -> None:
     """An ordinary Build cannot reuse a merge-only delivery key."""
     if isinstance(idempotency_key, str) and idempotency_key and any(
-            a.key_digest == key_digest(idempotency_key) for a in checked_admissions(
-                recorded_rows(workstream, key=key_digest(idempotency_key)), workstream)):
+            digest_matches(a.key_digest, idempotency_key) for a in checked_admissions(
+                recorded_rows(workstream, key=idempotency_key), workstream)):
         raise ValueError("idempotency_key belongs to a merge-only Build; an ordinary Build needs its own key. "
                          "No Build Card was created.")

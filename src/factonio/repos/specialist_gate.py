@@ -144,7 +144,7 @@ def _decide(entry: Row, target: Row, rounds: list[Round], answers: Mapping[str, 
             policy = list(validate_policy(stored_policy(entry)))
         except ValueError as exc:
             return _empty(f"The specialist policy is invalid: {exc}")
-        revision = required_policy_revision(policy)
+        revision = required_policy_revision(policy, roster=newest.roster if newest else None)
     error = None
     if view and bound is not _UNBOUND and (revision or view["policy_revision"]) and bound != view["id"]:
         error = "The specialist round is not the Verify round the built-in checks judged. Run Verify again."

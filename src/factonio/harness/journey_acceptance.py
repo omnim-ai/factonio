@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
-from ..config.config.settings import stable_digest
+from ..config.config.settings import digest_matches, private_digest, stable_digest
 from ..foundation.private_text import for_record
 from ..foundation.validators import is_full_sha, validate_repo_path, validate_runner_rel_path
 from ..foundation.vocabulary import JOURNEY_ACCEPTANCE_SCHEMA_VERSION
@@ -45,11 +46,15 @@ def _entries(raw: Any) -> Optional[list[tuple[str, str, str]]]:
 
 def journey_findings_digest(entries: Sequence[Mapping[str, Any]]) -> str:
     """Bind the original distinct findings before saving or presenting any of them."""
+    return stable_digest(findings_text(entries))
+
+
+def findings_text(entries: Sequence[Mapping[str, Any]]) -> str:
     triples = _entries(entries)
     if not triples:
         raise ValueError("loosened_journeys must be a non-empty list of {hook, journey, reason} strings")
-    return stable_digest(json.dumps({"schema_version": JOURNEY_ACCEPTANCE_SCHEMA_VERSION, "journey_findings": triples},
-                                    ensure_ascii=True, separators=(",", ":")))
+    return json.dumps({"schema_version": JOURNEY_ACCEPTANCE_SCHEMA_VERSION, "journey_findings": triples},
+                      ensure_ascii=True, separators=(",", ":"))
 
 
 def accepted_digests(candidates: Iterable[Any], *, base_sha: str, head_sha: str) -> Optional[dict[str, Any]]:
@@ -76,7 +81,10 @@ def accept_journey_loosening(gate: Mapping[str, Any], accepted: Optional[Mapping
                              head_sha: Optional[str]) -> dict[str, Any]:
     """Bind a raw gate, never a Mechanical Verification projection."""
     entries = gate.get("loosened_journeys")
-    digest = journey_findings_digest(entries) if accepted and entries is not None and _entries(entries) else None
+    digest = None
+    if accepted and entries is not None and _entries(entries):
+        text = findings_text(entries)
+        digest = next((d for d in accepted["digests"] if digest_matches(d, text)), None)
     return _accept(gate, accepted, head_sha, digest)
 
 
@@ -100,7 +108,26 @@ def _accept(gate: Mapping[str, Any], accepted: Optional[Mapping[str, Any]], head
     decision = accepted["digests"].get(digest)
     if decision is None:
         return out
-    return {**out, "loosened": False, ACCEPTED_KEY: {"decision_id": decision, "findings_digest": digest}}
+    text = findings_text(out["loosened_journeys"])
+    pin = digest if digest == private_digest(text) else stable_digest(text)
+    return {**out, "loosened": False, ACCEPTED_KEY: {"decision_id": decision, "findings_digest": pin}}
+
+
+@dataclass(repr=False)
+class LiveCheck:
+    """Only facts may leave this process. Compare before withholding any command or finding."""
+
+    facts: dict[str, Any]
+    commands: dict[str, Any]
+    findings: str | None = None
+
+    def matches(self, saved: dict[str, Any]) -> bool:
+        from .approval import commands_match
+        if self.findings is None:
+            return commands_match(saved.get("command_digest"), self.commands)
+        return (all(saved.get(k) == self.facts[k] for k in ("repo", "head_sha", "base_sha"))
+                and commands_match(saved.get("approval_digest"), self.commands)
+                and digest_matches(saved.get("findings_digest"), self.findings))
 
 
 PathMatcher = Callable[[Sequence[str], str], bool]
@@ -151,6 +178,15 @@ def build_acceptance_evidence(*, repo: str, base_sha: str, head_sha: str, loosen
                               approval_digest: str, allowed_paths: Sequence[str] = ()) -> dict[str, Any]:
     """The reserved acceptance row's evidence, plus the owner-named ``allowed_paths`` companion files when any;
     ``ValueError`` on any malformed field (never coerced)."""
+    fields = acceptance_fields(repo=repo, base_sha=base_sha, head_sha=head_sha, loosened_journeys=loosened_journeys,
+                               approval_digest=approval_digest, allowed_paths=allowed_paths)
+    evidence: dict[str, Any] = for_record(dict(fields, findings_digest=journey_findings_digest(loosened_journeys)))
+    return evidence
+
+
+def acceptance_fields(*, repo: str, base_sha: str, head_sha: str, loosened_journeys: Sequence[Mapping[str, Any]],
+                      approval_digest: str, allowed_paths: Sequence[str] = ()) -> dict[str, Any]:
+    """Canonical fields before applying any disclosure rule."""
     for name, sha in (("base_sha", base_sha), ("head_sha", head_sha)):
         if not is_full_sha(sha):
             raise ValueError(f"{name} must be a full commit SHA")
@@ -158,13 +194,11 @@ def build_acceptance_evidence(*, repo: str, base_sha: str, head_sha: str, loosen
         raise ValueError("approval_digest must be a 64-character lowercase hex SHA-256 digest")
     entries = _entries(loosened_journeys) or []
     allowed = {"allowed_paths": validate_allowed_paths(allowed_paths)} if allowed_paths else {}
-    evidence: dict[str, Any] = for_record({
+    return {
         "schema_version": JOURNEY_ACCEPTANCE_SCHEMA_VERSION, "repo": validate_repo_path(repo), "base_sha": base_sha.lower(),
-        "head_sha": head_sha.lower(), "findings_digest": journey_findings_digest(loosened_journeys),
-        "loosened_journeys": [dict(zip(_ENTRY_KEYS, e, strict=True)) for e in entries],
+        "head_sha": head_sha.lower(), "loosened_journeys": [dict(zip(_ENTRY_KEYS, e, strict=True)) for e in entries],
         "approval_digest": approval_digest, **allowed,
-    })
-    return evidence
+    }
 
 
 def valid_acceptance(value: Any) -> TypeGuard[Mapping[str, str]]:

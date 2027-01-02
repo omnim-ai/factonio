@@ -30,7 +30,7 @@ from ..repos.rebase_core import RebaseRefused, RebaseUnreadable, RebaseRequest
 from ..repos.rebase_provenance import Target, fetch_target, read_target
 from ..ledger.merges import merge_history
 from .. import ledger
-from ..config.config.settings import private_digest
+from ..config.config.settings import digest_matches, private_digest
 from ..ledger.questions import Conflict, questions
 from ..verification.findings_ledger import unfinished_verify_cards
 from ..verification.merge_only import (
@@ -239,11 +239,10 @@ def _evidence(found: _Eligible, req: MergeOnlyRequest, floor: str, branch: str, 
 
 def _unchanged(found: _Eligible, req: MergeOnlyRequest) -> None:
     """Inside the reservation transaction: compare the judged history and delivery key across boards."""
-    key = key_digest(req.idempotency_key)
-    rows = _rows(req.workstream, repo=found.repo["repo"], change_id=req.change_id, key=key)
+    rows = _rows(req.workstream, repo=found.repo["repo"], change_id=req.change_id, key=req.idempotency_key)
     every = _admissions(rows, req.workstream)
     now = of_change(every, found.terms["change"])
-    if now != found.prior or any(a.key_digest == key for a in every):
+    if now != found.prior or any(digest_matches(a.key_digest, req.idempotency_key) for a in every):
         raise MergeOnlyRefused("another merge-only request was admitted meanwhile; no Build Card was created. "
                                "Send the request again")
 
@@ -336,7 +335,7 @@ def _spawn(req: MergeOnlyRequest, board: Optional[str], session_id: Optional[str
     repo = _repo(req.repo)
     with state_unknown_boundary(req.workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock():
         preflight_card_creation(req.workstream, board)
-        rows = _rows(req.workstream, repo=repo["repo"], change_id=req.change_id, key=key_digest(req.idempotency_key))
+        rows = _rows(req.workstream, repo=repo["repo"], change_id=req.change_id, key=req.idempotency_key)
         original = _replay(req, repo, board, rows)
         if original is not None:
             return original

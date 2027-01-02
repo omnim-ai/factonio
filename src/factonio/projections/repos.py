@@ -500,7 +500,8 @@ def read_harness_facts(slug: str, entry: Mapping[str, Any], grants: Mapping[str,
     if manifest is None and md is None:
         return HarnessFacts(checkout=True, grants=granted)
     digest, commands = approval.compute_harness_command_digest(manifest, md)
-    return HarnessFacts(checkout=True, present=True, digest=digest, commands=commands, grants=granted)
+    return HarnessFacts(checkout=True, present=True, digest=digest, commands=commands,
+                        grants=tuple(approval.live_grants(granted, digest, commands)))
 
 
 def _models(slug: Optional[str], reads: Optional[config.ConfigReads] = None) -> dict[str, dict[str, Any]]:

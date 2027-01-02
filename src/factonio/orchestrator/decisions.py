@@ -17,7 +17,7 @@ from ..config.config.settings import private_digest
 from ..foundation.private_text import for_record
 from ..ledger.events import recorded
 from ..ledger.questions import Conflict, NoteNeeded as NoteNeeded, Question, bound_terms, questions
-from .question_terms import check_note_length as _check_note, terms as _terms, text as _text
+from .question_terms import check_note_length as _check_note, same_review as _same_review, terms as _terms, text as _text
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
 from . import actions, limit_terms, pause_owner, promise_terms, refreshed_repair
@@ -119,6 +119,7 @@ def _repair_duplicate(q: Question, facts: dict[str, Any], previous: list[Questio
     if q.asked.data["kind"] in ("plan", "design"):
         if old["slug"] != facts["slug"]:
             return []
+        facts = old if _same_review(q.asked.data["kind"], old, facts) else facts
         same_handoff = old == facts and q.asked.data["kind"] == "design"
     if (not q.end and old == facts) or (q.end and q.end.type == "decision.made" and same_handoff):
         previous.append(q)
@@ -127,7 +128,7 @@ def _repair_duplicate(q: Question, facts: dict[str, Any], previous: list[Questio
     return []
 
 
-def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: list[Question]) -> list[New]:
+def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: list[Question], given: dict[str, Any]) -> list[New]:
     writes = []
     for q in (q for q in history.values() if q.asked.data["kind"] == data["kind"]):
         old = q.asked.data
@@ -135,7 +136,8 @@ def _reconcile(history: dict[str, Question], data: dict[str, Any], previous: lis
             writes.extend(_repair_duplicate(q, data["facts"], previous))
             continue
         if data["kind"] not in delivery_same:
-            if not q.end and old["digest"] == data["digest"]:
+            # Withheld questions pin the original request; otherwise the stored terms are the originals.
+            if not q.end and (old["original"] == private_digest(given) if "original" in old else q.terms() == _terms(given)):
                 previous.append(q)
             continue
         kind = data["kind"]
@@ -179,7 +181,7 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
 
     def open_once(events: list[Event]) -> list[New]:
         _require_open(stream)
-        writes = _reconcile(questions(events), data, previous)
+        writes = _reconcile(questions(events), data, previous, given)
         if not previous:
             writes.append(New("decision.asked", "orchestrator", data))
         return writes
@@ -297,6 +299,9 @@ def _check_repair(q: Question, *, local: bool) -> dict[str, Any]:
         from . import review_facts
         old = data["facts"]
         facts = review_facts(q.asked.stream, data["kind"], old["repository"], old["unit"])
+        if (facts and _same_review(data["kind"], old, facts)
+                and q.terms() == dict(_KINDS[data["kind"]][0](old), why=data["why"])):
+            return {"kind": data["kind"]}
         live = _review_data(data, facts) if facts and facts["card_id"] == old["card_id"] else None
         reason = "The question changed since it was shown."
     else:

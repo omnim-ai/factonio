@@ -13,7 +13,7 @@ from typing import Any
 
 from .. import ledger
 from ..config.config import resolve_repo_slug
-from ..config.config.settings import stable_digest, private_digest
+from ..config.config.settings import digest_matches, stable_digest, private_digest
 from ..foundation.private_text import for_record
 from ..foundation.validators import decision_request_fingerprint, normalize_repo, validate_idempotency_key
 from ..foundation.vocabulary import (
@@ -163,20 +163,19 @@ def log_decision_once(decision: str, *, workstream: str | None = None, repo_slug
     observation = decision in RESERVED_SYSTEM_DECISIONS or decision == "verification_fix"  # the one a guard reads
     kind = "observation.recorded" if observation else "note.recorded"
     who = "owner" if actor in ("cli", "human", "owner") else actor if actor in ("system", "orchestrator") else "worker"
-    key = request_hash = None
+    key = None
     if idempotency_key is not None:
-        key = "note:" + stable_digest(validate_idempotency_key(idempotency_key))
+        key = validate_idempotency_key(idempotency_key)
         asked: dict[str, Any] = dict(decision=decision, actor=str(actor or who), phase=phase, why=why, workstream=workstream, repo_slug=repo,
                                      card_id=card_id, result=result, supersedes_id=supersedes_id,
                                      evidence=dict(evidence or {}) if request_evidence is None else dict(request_evidence))
-        request_hash = decision_request_fingerprint(**asked) if for_record(json_value(asked)) == json_value(asked) else private_digest(asked)
     status = "written"
     found: Row = {}
 
     def build(events: list[ledger.Event]) -> list[ledger.New]:
         nonlocal status, found
-        if key and (prior := next((e for e in events if e.key == key), None)):
-            if prior.data.get("request_hash") != request_hash:
+        if key and (prior := next((e for e in events if e.key and e.key.startswith("note:") and digest_matches(e.key[5:], key)), None)):
+            if not digest_matches(prior.data.get("request_hash"), asked, plain=decision_request_fingerprint(**asked)):
                 raise IdempotencyConflictError("idempotency_key was already used for a different request.")
             status = "replayed"
             found = next(r for r in history_rows({stream: events}) if r["id"] == prior.id)
@@ -191,11 +190,11 @@ def log_decision_once(decision: str, *, workstream: str | None = None, repo_slug
         data["evidence"] = json_value(_recorded_evidence(decision, data["evidence"]))
         if observation:
             data["kind"] = decision if decision in SAID else "transition"
-        if request_hash:
-            data["request_hash"] = request_hash
+        if key:
+            data["request_hash"] = decision_request_fingerprint(**asked) if for_record(json_value(asked)) == json_value(asked) else private_digest(asked)
         if decision == "intervention_request":
             data["request_mark"] = private_digest(data["evidence"])
-        return [ledger.New(kind, str(who), data, cause=sup, key=key, identity=row_id)]
+        return [ledger.New(kind, str(who), data, cause=sup, key="note:" + stable_digest(key) if key else None, identity=row_id)]
 
     written = _append_note(stream, workstream, build)
     if written:

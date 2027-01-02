@@ -24,7 +24,7 @@ from ..metrics.workstream_closure import manual_done_decision, owed_changes
 from .. import ledger
 from ..foundation import host_bindings
 from ..foundation.validators import validate_idempotency_key
-from ..config.config.settings import private_digest
+from ..config.config.settings import digest_matches, private_digest
 from .change_looks import look
 from .common import digest_of
 from .pause_actions import require_archive_board
@@ -128,7 +128,7 @@ def _missing_start(name: str, path: Path, res: dict[str, Any]) -> Never:
 def _check_key(key: str | None, request: str, res: dict[str, Any], reviewed: bool) -> None:
     if key is None:
         return
-    prior = next((e for e in ledger.commands(["done"]) if e.key == key), None)
+    prior = next((e for e in ledger.commands(["done"]) if e.key and e.key.startswith("done:") and digest_matches(e.key[5:], {"key": key})), None)
     if prior and prior.stream == res["workstream"] and prior.data.get("request") == request:
         raise _Settled({**res, "ok": True, "done": True, "decision_id": prior.id,
                         **({"replayed": True} if reviewed else {})})
@@ -172,7 +172,7 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
         with kanban_spawn_lock(resolve_kanban_db_path(board)):
             if not ledger.read(clean):  # Never create a ledger to check Done.
                 _missing_start(clean, path, res)
-            decide = _decide(res, clean, path, key, request, reviewed)
+            decide = _decide(res, clean, path, pin.get("key"), request, reviewed)
             stored = host_bindings.record_command(clean, "done", who, decide, note=clean_why or "", key=key)
     except _Settled as settled:
         return {**settled.result, "error": settled.result["error"] + unread} if settled.result["open_unit_keys"] else settled.result

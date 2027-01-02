@@ -20,6 +20,13 @@ def text(value: Any, field: str) -> str:
     return str(value.strip())
 
 
+def same_review(kind: str, old: dict[str, Any], live: dict[str, Any]) -> bool:
+    # The immutable version and documents pin the excerpt. The file set pins every name and byte.
+    # These two display fields alone can change when a later version withholds different words.
+    display = "names" if kind == "design" else "excerpt"
+    return old == {**live, display: old[display]} if display in old and display in live else old == live
+
+
 def terms(args: dict[str, Any]) -> dict[str, Any]:
     if args.keys() - {"workstream", *FIELDS}:
         raise ValueError("Give only the Workstream and the terms of the question.")
