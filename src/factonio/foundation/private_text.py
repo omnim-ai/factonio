@@ -57,17 +57,20 @@ def decoded(text: str) -> str:
 # Carry source ranges through decoding and folding: never return the matching spelling to the caller.
 _View = tuple[str, Sequence[tuple[int, int]]]
 _ESCAPE = re.compile(r"%[c-fC-F][\da-fA-F](?:%[89aAbB][\da-fA-F]){1,3}|%[\da-fA-F]{2}|\\/")
-# A terminal code that a log or JSON spells out, or that has lost its escape character: `\x1b[31m`, `\033[0K`, `[31m`.
-_SPELLED_CODE = r"\\(?<!\\\\)\\*+(?:[uU]0*1[bB]|x1[bB]|0?33|e)\[[0-?]*[ -/]*[@-~]|\[(?:[\d;]*[mK]|\d[\d;]*[A-Za-z])"
+_BACKSLASH = r"\\(?<!\\\\)\\*+"
+_ESC, _CSI, _CODE_END = r"(?:[uU]0*1[bB]|x1[bB]|0?33|e)", r"(?:[uU]0*9[bB]|x9[bB]|0?233)", r"[0-?]*[ -/]*[@-~]"
+# A terminal code that a log or JSON spells out, or that has lost its escape character: `\x1b[31m`, `\x1b(B`, `\x9b0K`, `[31m`.
+_SPELLED_CODE = rf"{_BACKSLASH}(?:{_ESC}(?:\[{_CODE_END}|[()][0-9A-Z])|{_CSI}{_CODE_END})|(?<!\x1b)\[(?:[\d;]*[mK]|\d[\d;]*[A-Za-z])"
 _CODE = re.compile(_SPELLED_CODE)
-_WRITTEN = re.compile(_SPELLED_CODE + r"|\\(?<!\\\\)\\*+(?:[abfnrtv]|x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|[0-7]{1,3})")
+_WRITTEN = re.compile(_SPELLED_CODE + "|" + _BACKSLASH + r"(?:[abfnrtv]|x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|[0-7]{1,3})")
+_JSON = re.compile(r"\\[\\nrt]")  # once, as JSON reads it: `holdout\\a.md` is a folder and a file, not the sign `\a`
 _ODD = re.compile(r"[\\%\[]")
 
 
 def _spoken(written: str) -> str:
     """The character that an escape stands for. Anything that is not printed is a gap between two words."""
     plain = written.lstrip("\\")
-    if "[" in plain or plain[0] in "abfnrtv":
+    if _CODE.fullmatch(written) or plain[0] in "abfnrtv":
         return "\t" if plain == "t" else "\n"
     code = int(plain[1:], 16) if plain[0] in "xuU" else int(plain, 8)
     ch = chr(code) if code < 0x110000 else "\n"
@@ -99,6 +102,7 @@ def _rewrite(view: _View, pattern: re.Pattern[str], read: Callable[[str], str] |
 def _fold(view: _View, ansi: bool, gap: str = "") -> _View:
     keep = ANSI_SYNTAX if ansi else frozenset()
     parts = {ch: normalize("NFKC", replacement(ch, keep) or "") for ch in set(view[0])}
+    parts.update({ch: f" {part} " for ch, part in parts.items() if unicodedata.category(ch) == "No"})  # `①` before a name, `²` after it
     changed = "".join(ch for ch, part in parts.items() if ch != part)
     folded = _rewrite(view, re.compile(f"[{re.escape(changed)}]"), parts.__getitem__) if changed else view
     if ansi:
@@ -125,8 +129,12 @@ def _views(text: str, *, placed: bool = False) -> Iterator[_View]:
         return
     positions = [(i, i + 1) for i in range(len(text))] if placed else ()
     starts: list[_View] = [(t, positions) for t in dict.fromkeys((text, text.translate(_BREAKS)))]
+    if (stripped := _rewrite(starts[0], ANSI_ESCAPE_RE)) is not starts[0]:  # before `…` becomes dots and `\` joins a name
+        starts.append(stripped)
     if written:
-        starts += _rewrite(starts[0], _WRITTEN, _spoken), _rewrite(starts[0], _CODE)
+        bare = _rewrite(starts[0], _CODE)
+        starts += (_rewrite(starts[0], _WRITTEN, _spoken), bare, _rewrite(bare, _WRITTEN, _spoken),
+                   _rewrite(starts[0], _JSON, lambda m: "\\" if m == r"\\" else "\n"))
     seen = {text}
     for start in starts:
         for view in _readings(start):
@@ -167,7 +175,9 @@ def _scenario_names(names: Collection[str]) -> re.Pattern[str] | None:
 
 def _scenario(text: str, pattern: re.Pattern[str] | None) -> bool:
     for view, _ in _views(text):
-        if _SCENARIO.search(re.sub(r"\s+", " ", view)) or pattern and pattern.search(normalize("NFKC", view).casefold()):
+        if _SCENARIO.search(re.sub(r"\s+", " ", view)):
+            return True
+        if pattern and any(pattern.search(t.casefold()) for t in dict.fromkeys((normalize("NFKC", view), view))):
             return True
     return False
 
@@ -178,7 +188,7 @@ def names_a_scenario_path(text: str, names: Collection[str] = ()) -> bool:
 
 _ROOT = "(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes|etc|usr|data|run|Library)"
 _START = rf"(?:/{_ROOT}/|~[/\\]|[A-Za-z]:[/\\](?!/)|(?i:file):/|(?<![A-Za-z0-9\\])\\\\[\w.$-]+[/\\])"
-_ADDRESS = (r"(?P<address>(?i:(?<![A-Za-z0-9+.-])(?:https?(?::|%3a|%253a)|(?<![/\\~])(?:(?:[\w-]+\.)+[\w-]+(?::\d+)?(?=/|%2f|%252f)|localhost:\d+/))"
+_ADDRESS = (r"(?P<address>(?i:(?<![A-Za-z0-9+.-])(?:https?(?::|%3a|%253a)|(?<![/\\~])(?:(?:[\w-]{1,63}\.)+[\w-]+(?::\d+)?(?=/|%2f|%252f)|localhost:\d+/))"
             r'''|(?<![A-Za-z0-9./~-])(?:\\?/|%2f|%252f)|[?&#])[^\s"'`<>]++(?:(?<==)(?:"[^"\r\n]*"|'[^'\r\n]*'))?)''')
 _FOLDER = re.compile(r"/@fs/|/(?:home|Users)/(?!(?:\d+|[\da-f-]{36}|[:{][^/]*)/)[^/?#]+/|/Volumes/|/var/folders/|\b[A-Za-z]:[/\\]|(?i:\.hermes|hermes[_-]home|plugin-data)")
 _PARAM = re.compile(r'''([?#&])([^?#&=]*+=(?:"[^"]*"|'[^']*'|[^&#]*)|[^?#&]+)''')
@@ -263,8 +273,14 @@ _UNCHECKED = "Hermes could not check for secrets. Nothing was recorded."
 
 
 def _instead(value: str, mark: str) -> str:
-    """Our own sentence says why nothing is shown. Nothing else of the text comes with it."""
-    return _UNCHECKED if _UNCHECKED in value else mark
+    """While Hermes cannot check, our own sentence says why nothing is shown. Nothing else of the text comes with it. At any
+    other time a text that holds the sentence gets the mark like every other text."""
+    if _UNCHECKED in value:
+        try:
+            _filter(_UNCHECKED)
+        except ValueError:
+            return _UNCHECKED
+    return mark
 
 
 def _filter(text: str) -> str:

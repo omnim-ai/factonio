@@ -310,17 +310,17 @@ PRIVATE_PROMISE = "The changed promise cannot be shown in full. Remove private d
 
 
 def public_promise(before: Definition, after: Definition, digest: str) -> tuple[str, str] | None:
-    """Only an unchanged outcome may be hidden on both sides. Prove it against the original mark."""
+    """The owner reads the whole new promise. Only an unchanged outcome may be hidden in it, proved against the original mark."""
     from ..foundation.private_text import for_record
 
     hidden = {c.id: c.outcome for c in after.criteria if for_record(c.outcome) != c.outcome}
     if not hidden.keys() <= {c.id for c in before.criteria}:
         return None
     # Substituting a different private value (even one with the same visible copy) must fail.
-    if promise_digest(before, hidden) != digest:
+    if hidden and promise_digest(before, hidden) != digest:
         return None
-    original, proposed = promise_text(before), promise_text(after, {c.id: for_record(c.outcome) for c in after.criteria})
-    if for_record(original) != original or for_record(proposed) != proposed or original == proposed:
+    original, proposed = for_record(promise_text(before)), promise_text(after, {c.id: for_record(c.outcome) for c in after.criteria})
+    if for_record(proposed) != proposed or original == proposed:
         return None
     return original, proposed
 

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..foundation.git_cli import clean_git_env, run_gh, run_git, run_git_lookup
-from ..foundation.validators import is_full_sha, is_network_remote_url
+from ..foundation.validators import is_full_sha
 from ..summaries.outside import forge_operands, outgoing, require_public
 
 
@@ -38,9 +38,7 @@ def remote_address(cwd: Path, remote: str, *, push: bool) -> str:
         raise ValueError("Check the remote. Git must name exactly one destination.")
     else:
         address = proc.stdout.splitlines()[0]
-    # A filesystem remote is a local Git argument. Its path never travels in the protocol.
-    if is_network_remote_url(address):
-        require_public(address=address)
+    # Git gives an address only to the server it names. A user name or a folder in it is no reason to stop.
     return address
 
 
@@ -114,7 +112,8 @@ def _inspect(cwd: Path, head: str, *, address: str | None = None, base: str | No
             raise OSError("Incomplete commit history")
         return bytes(proc.stdout)
 
-    if not is_full_sha(head) or read("rev-parse", "--is-shallow-repository").strip() != b"false":
+    # Before review a shallow clone says nothing. At a push Git lists every commit that is here, and no other can leave.
+    if not is_full_sha(head) or (base is not None and read("rev-parse", "--is-shallow-repository").strip() != b"false"):
         raise ValueError("Full history required")
 
     ids = read("rev-list", "--stdin", data="\n".join([head, *_known(read, cwd, env, address, base)]) + "\n").decode().splitlines()

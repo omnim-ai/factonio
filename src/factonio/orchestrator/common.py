@@ -19,6 +19,14 @@ from ..foundation.vocabulary import StateUnknown
 from ..verification.panel import parse_unit_slug, unit_slug_anywhere
 
 
+def own_label(original: str, shown: str) -> str:
+    """Two requests whose titles hide different words stay two Workstreams."""
+    from ..config.config.settings import private_digest
+
+    line = original.strip().partition("\n")[0][:72].strip()
+    return shown if line == shown else f"{private_digest(['title', original.strip()])[:8]} {shown}"
+
+
 def hidden_notice(*fields: tuple[str, Any, Any]) -> dict[str, str]:
     """Use only fixed field labels, never an excerpt from either value."""
     changed = [label for label, original, shown in fields if original != shown]

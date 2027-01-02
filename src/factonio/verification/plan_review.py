@@ -14,7 +14,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar, Union
 
-from ..foundation.private_text import for_reader
+from ..foundation.private_text import for_reader, names_a_scenario_path
 from ..foundation.vocabulary import (
     INVISIBLE_CODE_POINTS, PLAN_APPROVAL_POLICIES, WITHHELD_BARRIER, is_utf8_text,
 )
@@ -341,7 +341,7 @@ def feedback_failure(why: Any, *, projected: bool = False) -> Optional[str]:
     """Check the note Define can read. A projected note has already faced the current scenario list."""
     if isinstance(why, str) and why.strip() and len(why) <= FEEDBACK_MAX_CHARS and is_utf8_text(why) \
             and all(char == "\n" or _inert_char(char) == char for char in why) \
-            and (why if projected else for_reader(why, names=())) != WITHHELD_BARRIER:
+            and (why != WITHHELD_BARRIER if projected else not names_a_scenario_path(why)):
         return None
     return (f"A note must be 1 to {FEEDBACK_MAX_CHARS} characters of visible text (line breaks and tabs are fine) "
             "without private verification material.")

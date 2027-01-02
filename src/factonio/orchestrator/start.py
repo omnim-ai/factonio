@@ -328,12 +328,12 @@ def start_workstream(
     project_slug = str(repo.get("project_slug") or slug)
     from ..foundation.store_kanban import notice_text
     from ..trail.reader_text import clip
-    from .common import hidden_notice
+    from .common import hidden_notice, own_label
 
     visible_title = notice_text(title or request)
     short_title = clip(visible_title.strip().partition("\n")[0], 72).strip()
     workstream = validate_workstream_slug(
-        make_workstream(slug, issue_number=issue_number, label=short_title if issue_number is None else None))
+        make_workstream(slug, issue_number=issue_number, label=own_label(title or request, short_title) if issue_number is None else None))
     go_direct = skip_define or canon_mode == "quick"
     if go_direct:
         refuse_direct_start(repo, workstream)

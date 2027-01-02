@@ -2,7 +2,7 @@
 
 from typing import Collection
 
-from ..foundation.private_text import HIDDEN, for_reader
+from ..foundation.private_text import HIDDEN, for_reader, names_a_scenario_path
 from ..foundation.vocabulary import HOLDOUT_REDACTED, WITHHELD_BARRIER, WITHHELD_SENSITIVE
 
 
@@ -12,7 +12,7 @@ def excerpt(text: str, names: Collection[str] | None, limit: int | None) -> str:
 
 
 def references_scenario(text: str, names: Collection[str] | None) -> bool:
-    return bool(for_reader(text, names=names) == WITHHELD_BARRIER)
+    return names is None or bool(names_a_scenario_path(text, names))  # asked directly: what a reader sees has more than one reason
 
 
 def clip(text: str, limit: int) -> str:

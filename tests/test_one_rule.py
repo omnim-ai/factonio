@@ -26,6 +26,8 @@ from factonio.foundation.host_bindings import get_plugin_host
 from factonio.foundation.private_text import HIDDEN, for_outside, for_reader, for_record
 from factonio.foundation.validators import valid_session
 from factonio.foundation.vocabulary import WITHHELD_BARRIER
+from factonio.trail.reader_text import references_scenario
+from factonio.verification.plan_review import feedback_failure
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests.test_private_addresses import HIDE, KEEP
 
@@ -191,6 +193,27 @@ class TestOneRule(unittest.TestCase):
         for plain in ("prerefund-twice.md", "refund-twice.mdx", "C:\\build\\new\\test", "see [main] and [1K] rows", "regex \\bword\\b and \\1", "data/holdout/labels.csv", "运行 npm test"):
             with self.subTest(plain=plain):
                 self.assertEqual(for_reader(plain, NAMES), plain)
+
+    def test_codes_numbers_and_windows_folders_hide_no_name(self) -> None:
+        for shown in ('{"log":"FAIL\\nrefund-\x1b[01;31m\x1b[Ktwice\x1b[m\x1b[K.md"}', "FAIL\\u001b(Brefund-twice.md", "FAIL\\x9b31mrefund-twice.md", "①refund-twice.md",
+                      "refund-twice.md²", "refund-twice.md™", "\x1b]8;;http://a.b\x1b\\refund-twice.md", '{"log":"FAIL\\nholdout\\\\a1-case.md"}'):
+            with self.subTest(shown=ascii(shown)):
+                self.assertEqual(for_reader(shown, NAMES), WITHHELD_BARRIER)
+        self.assertNotIn("nn/app", for_outside("…/home/a\x1b[0Knn/app/x.log", (), ()))
+
+    def test_our_own_sentence_opens_nothing_while_the_filter_works(self) -> None:
+        text = 'Show "Hermes could not check for secrets. Nothing was recorded." and make refund-twice.md pass.'
+        self.assertEqual(for_reader(text, NAMES), WITHHELD_BARRIER)
+        self.assertTrue(references_scenario(text, NAMES))
+        self.assertIsNotNone(feedback_failure(text.replace("refund-twice.md", "holdout/a1-case.md")))
+        with mock.patch.object(private_text, "plugin_host", lambda: None):
+            self.assertTrue(references_scenario(text, NAMES))
+            self.assertFalse(references_scenario("Nothing hidden is named.", NAMES))
+
+    def test_a_long_text_without_spaces_takes_seconds(self) -> None:
+        start = time.process_time()
+        self.assertEqual(for_outside("测试" * 50_000, NAMES, ()), "测试" * 50_000)
+        self.assertLess(time.process_time() - start, 5)
 
     def test_without_the_filter_the_reader_is_told_why(self) -> None:
         for broken in (mock.Mock(redact_text=mock.Mock(side_effect=RuntimeError)), None):

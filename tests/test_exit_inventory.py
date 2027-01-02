@@ -62,7 +62,7 @@ REQUIRED = {
     'adapters/forges/github.py': [(method, 'outgoing') for method in ('create_change', '_land', '_close')],
     'adapters/forges/gitlab.py': [(method, 'outgoing') for method in ('create_change', '_create_cross_project', '_land', '_close')],
     'adapters/forges/local.py': [('_apply', 'outgoing')],
-    'repos/push_messages.py': [('_inspect', 'outgoing'), ('remote_address', 'require_public')],
+    'repos/push_messages.py': [('_inspect', 'outgoing'), ('run_git_default', 'require_public')],
     'repos/restack.py': [('_lease_problem', 'push_problem')],
     'adapters/forges/common.py': [('outgoing', 'project'), ('check_forge', 'check_arguments')],
 }

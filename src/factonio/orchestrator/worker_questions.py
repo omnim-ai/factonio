@@ -101,7 +101,7 @@ class WorkerRelease:
         self.mark = f"Recorded as decision {decision.id}."
         from ..foundation.private_text import for_reader
         from .guards import restricted_scenario_names
-        names = restricted_scenario_names(self.stream)
+        self.names = names = restricted_scenario_names(self.stream)
         self.label = for_reader(self.q.option(decision.data["option"])["label"], names)
         note = for_reader(decision.data["note"], names)
         headline = for_reader(self.facts["headline"], names)
@@ -136,6 +136,9 @@ class WorkerRelease:
         return "refused"
 
     def look(self) -> str:
+        if self.names is None:  # the worker would get a mark in place of the answer
+            self.result = {"error": "The folder with the hidden scenarios cannot be read. Check it. The answer is saved."}
+            return "wait"
         live = worker_facts(self.stream, self.card, self.facts["board_mark"])
         if not live or not same_facts("worker_question", self.facts, live):
             return self._after_release()

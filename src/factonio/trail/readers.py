@@ -72,10 +72,9 @@ def local_reply(value: Any, workstream: str | None, *, check_actions: bool = Fal
         return set()
 
     names: set[str] = set()
-    # A committed Card can be identified against a complete listing even when a link blocks new work.
-    receipt = check_actions and isinstance(value, dict) and value.get("replayed") is True and bool(value.get("task_id"))
+    # A page or a reply is complete with the names of all entries. A link in one folder blocks new work there, not every page.
     for stream in {workstream} if workstream else streams(value):
-        current = scenario_names(stream, receipt=receipt)
+        current = scenario_names(stream, receipt=check_actions)
         if current is None:
             shown = for_reader(value, names=None)
             break

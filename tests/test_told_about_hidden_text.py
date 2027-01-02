@@ -6,6 +6,8 @@ from unittest import mock
 
 from factonio import ledger, trail
 from factonio.config.config import run_data_dir
+from factonio.foundation.vocabulary import WITHHELD_BARRIER
+from factonio.orchestrator import actions
 from factonio.repos import push_messages
 from factonio.repos.publish_remote import push_commit
 from factonio.summaries import outside
@@ -80,11 +82,11 @@ class TestTold(LimitCase):
 
     def test_only_the_changed_outcome_has_to_be_visible(self):
         w, j, card, path, original = self.amendment()
-        for value in ("Use DB_PASSWORD=Yt87kML6wX04", "Now public."):
+        for value, said in (("Use DB_PASSWORD=Yt87kML6wX04", "Remove private details"), ("Now public.", "kanban_block")):
             data = json.loads(original)
             data["criteria"][0].update(id="value-new", outcome=value)
             path.write_text(json.dumps(data))
-            self.assertIn("Remove private details", j.hand_off(card.id)["error"])
+            self.assertIn(said, j.hand_off(card.id)["error"])  # without the secret the owner can be asked, as the advice says
         path.write_bytes(original.replace(b"No other constant changes.", b"No other module changes."))
         self.assertIn("kanban_block", j.hand_off(card.id)["error"])
         self.assertTrue(w.work(card.id, "factonio_request_intervention", kind="blocker", headline="Change the goal?",
@@ -119,6 +121,89 @@ class TestTold(LimitCase):
                 pw._git(tree, "commit", "--amend", "-qm", "fix: log")
                 metadata = {"head_sha": pw._git(tree, "rev-parse", "HEAD"), "branch": j.branch}
                 self.assertTrue(w.work(j.last("build").id, metadata=metadata)["ok"])
+
+    def test_a_promise_can_change_once_the_phone_number_is_out_of_it(self):
+        define = pw.Work.define
+        with mock.patch.object(pw.Work, "define", lambda j: define(j, goal="app.VALUE is 2. Call +351912345678.")):
+            w, j = self.at_limit("feature")
+        self.assertEqual(self.pressed(w, w.offers(j.id, "limit")["another approach"])[0], 201)
+        card = j.ready("define").id
+        w.claim(card)
+        j.edit_plan("app.VALUE is 2. Call +351912345678.", "app.VALUE is 3. Call +351912345678.")
+        self.assertIn("Remove private details", j.hand_off(card)["error"])
+        j.edit_plan("app.VALUE is 3. Call +351912345678.", "app.VALUE is 3. Call the help line.")
+        w.work(card, "factonio_request_intervention", kind="blocker", headline="May it change?", why="It is computed.")
+        self.assertTrue((done := w.work(card, "kanban_block", reason="May it change?", kind="needs_input")).get("ok"), done)
+        approve = w.offers(j.id, "promise")["approve"]
+        self.assertIn("app.VALUE is 3. Call the help line.", json.dumps(approve.action) + w.screens(j.id))
+        self.assertEqual(self.pressed(w, approve)[0], 201)
+        self.assertTrue((done := j.hand_off(card)).get("ok"), done)
+
+    def test_titles_that_hide_different_words_stay_different_work(self):
+        with pw.world() as w:
+            titles = ("Rotate /var/log/app.log", "Rotate /var/log/db.log", "Use " + SECRET, "Use DB_PASSWORD=Yt87kML6wX04", "Rotate the logs")
+            names = [w.start(title=t).id for t in titles]
+            self.assertEqual(len(set(names)), len(titles), names)
+            self.assertEqual(names[-1], "local-app-rotate-the-logs")
+
+    def test_one_odd_folder_does_not_hide_the_text_of_other_work(self):
+        with pw.world() as w, w.messages() as said:
+            one = w.start(title="one")
+            hidden = one.folder() / "holdout"
+            hidden.mkdir(exist_ok=True)
+            (hidden / "shared-case.md").symlink_to("/etc/hostname")
+            (one.folder().parent / "elsewhere").symlink_to(w.home)
+            two = w.start(title="Update the docs")
+            self.assertEqual(two.id, "local-app-update-the-docs")
+            card = two.ready("build").id
+            self.assertIn("Update the docs", w.card(card).title)
+            w.question(card)
+            self.assertEqual(w.press(w.offers(two.id, "question")["b"].action)[0], 201)
+            w.tick()
+            self.assertIn("Option b", json.dumps(said))
+            self.assertTrue((done := two.build()).get("ok"), done)
+            for page in ("/v2/workstreams", f"/v2/workstreams/{one.id}", f"/v2/workstreams/{two.id}", "/v2/inbox"):
+                self.assertEqual(w.api("GET", page)[0], 200, page)
+            self.assertEqual(outside.outgoing("see shared-case.md"), WITHHELD_BARRIER)
+
+    def test_an_answer_waits_until_it_can_be_written_in_full(self):
+        with pw.world() as w, w.messages():
+            j = w.start()
+            card = j.ready("build").id
+            w.question(card)
+            with mock.patch.object(actions, "after_commit"):
+                self.assertEqual(w.press(w.offers(j.id, "question")["b"].action, note="Use the second.")[0], 201)
+            hidden = j.folder() / "holdout"
+            hidden.mkdir(exist_ok=True)
+            (hidden / "case.md").symlink_to("/etc/hostname")
+            w.tick()
+            self.assertEqual((w.card(card).status, "Recorded as decision" in w.said(card)), ("blocked", False))
+            (hidden / "case.md").unlink()
+            actions._next_check.clear()
+            w.tick()
+            self.assertEqual(w.card(card).status, "ready")
+            self.assertIn("Use the second.", w.said(card))
+
+    def test_any_address_that_git_knows_can_be_published_to(self):
+        with pw.world() as w:
+            for address in ("git@github.com:acme/app.git", "ssh://git@github.com/acme/app.git", "ssh://git@github.com:22/acme/app.git",
+                            "https://alex@github.com/acme/app.git", "git@host:/srv/git/app.git", "git@host:~/app.git", "https://git.local/opt/team/app.git"):
+                with self.subTest(address=address):
+                    self.assertEqual(push_messages.remote_address(w.repo, address, push=True), address)
+
+    def test_a_shallow_clone_publishes_what_it_has_and_every_message_is_checked(self):
+        commit = pw._commit
+        for message, published in (("feat: value", True), ("log to /var/log/app.log", False)):
+            with self.subTest(message=message), pw.world(hosted=True) as w:
+                (w.repo / ".git/shallow").write_text(w.git("rev-parse", "HEAD") + "\n")
+                self.assertEqual(w.git("rev-parse", "--is-shallow-repository"), "true")
+                j = w.start()
+                with mock.patch.object(pw, "_commit", lambda tree, files, _, message=message: commit(tree, files, message)):
+                    self.assertTrue((done := j.build()).get("ok"), done)
+                j.review()
+                result = j.publish()
+                self.assertEqual(bool(result.get("published")), published, result)
+                self.assertEqual("private text in its message" in str(result), not published, result)
 
     def test_only_the_workers_own_commits_stop_a_handoff(self):
         def behind(w, tree):  # somebody else's commit is published, and the local main has not followed

@@ -13,6 +13,13 @@ from ..foundation.run_files import private_names
 
 
 def current_names() -> set[str] | None:
+    for _ in range(5):  # another Workstream can start, or write a scenario, while this is read
+        if (names := _names_now()) is not None:
+            return names
+    return None
+
+
+def _names_now() -> set[str] | None:
     try:
         runs = config.get_root_hermes_home_path() / "plugin-data" / config.PLUGIN_ID / "runs"
         try:
@@ -24,11 +31,10 @@ def current_names() -> set[str] | None:
         result: set[str] = set()
         for stream in runs.iterdir():
             mode = stream.lstat().st_mode
-            if stat.S_ISREG(mode):
-                continue
             if not stat.S_ISDIR(mode):
-                return None
-            for path, kind in private_names(stream / "holdout"):
+                continue  # no Workstream: Factonio never follows a link there
+            # The name of a link counts, and nothing opens it. One bad folder must not withhold the text of all the others.
+            for path, kind in private_names(stream / "holdout", include_special=True):
                 if kind != "dir":
                     result.add(Path(path).name)
         after = runs.lstat()
