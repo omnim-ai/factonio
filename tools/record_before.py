@@ -1,28 +1,34 @@
-"""Run from the root of a416b686f with python3 -B /path/to/record_before.py OUTPUT.
+"""Run from the root of a416b686f with python3 -B /path/to/record_before.py OUTPUT [shown].
+
+``shown`` writes the other store: text that the old filter showed and Hermes hides, in everything that can wait.
 
 Unlike verify_fixture_store, use real owner decisions, worker handoffs and Git. All credentials are fake.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 sys.path.insert(0, str(Path.cwd()))
-from tests._promise_world import world
+from tests._promise_world import Work, world
 from tests._repo_fixtures import _commit
 from tests.test_journey_contracts import hook, journey, report
+from tests.test_limit_choice import LimitCase
 from tests.test_owner_questions import OPTIONS
 from factonio import ledger
 from factonio.foundation.store_kanban import resolve_kanban_db_path
 from factonio.orchestrator import actions
 
 DATE = "2026-12-01T10:00:00Z"
+SHOWN = "Call +351912345678 or open https://x.test/cb?code=abc123def456."
 BRIEF = "Reject any code that logs in with password: admin or sends Authorization: Basic."
 
 
@@ -99,6 +105,51 @@ def record(w):
     return info
 
 
+def record_shown(w):
+    """One answer or approval of each kind that an update finds unfinished. The Git objects come along as a bundle."""
+    case, start, assess = LimitCase(), w.start, Work.assess
+    info: dict[str, Any] = {}
+
+    def assessed(job):
+        work = job.w.work
+        with mock.patch.object(job.w, "work", lambda card, metadata: work(card, metadata=dict(metadata, why=SHOWN, recommendation=SHOWN))):
+            return assess(job)
+
+    def at_limit(name, mode):
+        with mock.patch.object(w, "start", lambda mode: start(mode=mode, title=name)), mock.patch.object(Work, "assess", assessed):
+            return case.at_limit(mode, w=w)[1]
+
+    job = at_limit("promise", "feature")
+    assert w.press(w.offers(job.id, "limit")["another approach"].action)[0] == 201
+    w.tick()
+    info.update(promise=job.id, amendment=job.amend(SHOWN))
+    assert w.press(w.offers(job.id, "promise")["approve"].action)[0] == 201
+    w.tick()
+    job = start(title="rejection")
+    job.build(3)
+    job.review(code="reject", issue=SHOWN)
+    w.tick()
+    info["rejection"] = [job.id, job.branch, job.head, w.offers(job.id, "rejection")["accept"].action]
+    job = start(mode="feature", title="plan")
+    assert job.define(goal=SHOWN)["ok"]
+    info["plan"] = [job.id, w.ask("change_plan", job.id)]
+    limited, asking = at_limit("limit", "quick"), start(title="worker")
+    card = asking.ready("build").id
+    w.question(card, headline=SHOWN)
+    info.update(limit=limited.id, worker=[asking.id, card])
+    # Last, because any later turn would carry these two out.
+    with mock.patch.object(actions, "after_commit"):
+        assert w.press(w.offers(limited.id, "limit")["another approach"].action, note=SHOWN)[0] == 201
+        assert w.press(w.offers(asking.id, "question")["b"].action, note=SHOWN)[0] == 201
+    assert not limited.cards("build", "ready") and w.card(card).status == "blocked"
+    info["base"] = w.tip()
+    info["home"] = str(w.home).split("/")  # a digest of the settings covers the folder of the Repository
+    bundle = w.home / "all.bundle"
+    w.git("bundle", "create", "-q", str(bundle), "--branches")
+    info["bundle"] = base64.b64encode(bundle.read_bytes()).decode()
+    return info
+
+
 def dump(w, info, out):
     data = ledger.ledger_path().parent
     rows = [["inputs", info], ["fake-key", (data / "digest-key/key").read_bytes().hex()]]
@@ -122,8 +173,8 @@ def dump(w, info, out):
 
 if __name__ == "__main__":
     assert Path(ledger.__file__).resolve().is_relative_to(Path.cwd() / "src")
-    with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=DATE, GIT_COMMITTER_DATE=DATE), world() as shop, shop.messages():
+    with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=DATE, GIT_COMMITTER_DATE=DATE), world(max_retries="1" if sys.argv[2:] else "3") as shop, shop.messages():
         # Give the board one portable absolute filename for its path fingerprint, in both processes.
         board, encode = str(resolve_kanban_db_path()), os.fsencode
         with mock.patch.object(os, "fsencode", lambda p: b"/fixture/kanban.db" if str(p) == board else encode(p)):
-            dump(shop, record(shop), Path(sys.argv[1]))
+            dump(shop, (record_shown if sys.argv[2:] else record)(shop), Path(sys.argv[1]))

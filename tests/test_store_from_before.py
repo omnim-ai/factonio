@@ -1,5 +1,6 @@
 """Resume the store made by a416b686f. No re-encoding through the current writer or filter."""
 
+import base64
 import json
 import os
 import sqlite3
@@ -15,14 +16,16 @@ from tests._repo_fixtures import _commit
 from factonio import ledger
 from factonio.harness import require_harness_approved
 from factonio.harness.journey_acceptance import accept_journey_loosening, accepted_digests, journey_finding_text
+from factonio.orchestrator import repair_questions
 from factonio.repos.journey_acceptance import journey_acceptances
 
 STORE = Path(__file__).parent / "fixtures/before/store.jsonl"
+SHOWN = STORE.with_name("shown.jsonl")  # the old filter showed a phone number and a `?code=` address, Hermes hides both
 DATE = "2026-12-01T10:00:00Z"
 
 
-def restore(home):
-    text = STORE.read_text().replace("@HOME@", str(home)).replace("@PLUGIN@", str(PLUGIN_ROOT)).replace("@PYTHON@", sys.executable)
+def restore(home, store=STORE):
+    text = store.read_text().replace("@HOME@", str(home)).replace("@PLUGIN@", str(PLUGIN_ROOT)).replace("@PYTHON@", sys.executable)
     inputs, key, *rows = map(json.loads, text.splitlines())
     ledger.append("factory", lambda events: [])
     data = ledger.ledger_path().parent
@@ -46,7 +49,9 @@ def restore(home):
     return inputs[1]
 
 
-class Before(unittest.TestCase):
+class Stored(unittest.TestCase):
+    store = STORE
+
     def setUp(self):
         self.enterContext(mock.patch.dict(os.environ, GIT_AUTHOR_DATE=DATE, GIT_COMMITTER_DATE=DATE))
         self.w = self.enterContext(world())
@@ -54,12 +59,14 @@ class Before(unittest.TestCase):
         # Same board path identity as the old process. No substitution inside the recorded evidence.
         board, encode = str(self.w.home / "kanban.db"), os.fsencode
         self.enterContext(mock.patch.object(os, "fsencode", lambda p: b"/fixture/kanban.db" if str(p) == board else encode(p)))
-        self.old = restore(self.w.home)
+        self.old = restore(self.w.home, self.store)
         self.assertEqual(self.w.tip(), self.old["base"])
 
     def job(self, name):
         return Work(self.w, self.old[name], {})
 
+
+class Before(Stored):
     def test_approved_design(self):
         result = self.job("approved design").spawn_build(unit="value")
         self.assertTrue(result["ok"], result)
@@ -227,3 +234,60 @@ class Before(unittest.TestCase):
         self.w.tick()
         self.w.tick()
         self.assertEqual((self.w.card(card).status, self.w.said(card).count("Use the second.")), ("ready", 1))
+
+
+class ShownBefore(Stored):
+    """Each answer was given, or is given now, to words that today's filter shows differently."""
+    store = SHOWN
+
+    def setUp(self):
+        super().setUp()
+        bundle = self.w.home / "all.bundle"
+        bundle.write_bytes(base64.b64decode(self.old["bundle"]))
+        self.w.git("fetch", "-q", "--update-head-ok", str(bundle), "refs/heads/*:refs/heads/*")
+        self.assertIn("code=abc123", self.store.read_text())
+        # The same folder for the digest of the settings, as above for the board.
+        here, there, digest = str(self.w.home), "/".join(self.old["home"]), repair_questions.private_digest
+        self.enterContext(mock.patch.object(repair_questions, "private_digest", lambda v: digest(json.loads(json.dumps(v).replace(here, there)))))
+
+    def test_a_saved_answer_reaches_the_worker(self):
+        _, card = self.old["worker"]
+        self.assertEqual(self.w.card(card).status, "blocked")
+        self.w.tick()
+        self.w.tick()
+        self.assertEqual((self.w.card(card).status, self.w.said(card).count("Recorded as decision")), ("ready", 1))
+        self.assertNotIn("abc123", self.w.said(card))
+
+    def test_a_saved_answer_at_the_repair_limit_starts_its_build(self):
+        job = self.job("limit")
+        self.assertEqual(job.cards("build", "ready"), [])
+        self.w.tick()
+        self.w.tick()
+        self.assertEqual(len(job.cards("build", "ready")), 1)
+
+    def test_a_rejection_is_accepted_with_the_first_press_and_lands(self):
+        stream, branch, head, accept = self.old["rejection"]
+        self.assertEqual(self.w.press(accept, note="Known.")[0], 201)
+        job = Work(self.w, stream, {})
+        job.branch, job.head = branch, head
+        result = job.land()
+        self.assertTrue(result.get("merged"), result)
+
+    def test_a_plan_is_changed_with_the_first_press(self):
+        stream, change = self.old["plan"]
+        self.assertEqual(self.w.press(change, note="Again.")[0], 201)
+        self.w.tick()
+        job = Work(self.w, stream, {})
+        self.assertEqual([c.status for c in job.cards("define")], ["done", "ready"])
+        self.assertIn("code=abc123", (job.folder() / "definition.json").read_text())
+
+    def test_an_approved_promise_still_counts_and_another_does_not(self):
+        job, card = self.job("promise"), self.old["amendment"]
+        draft = job.folder() / "definition.json"
+        approved = draft.read_text()
+        draft.write_text(approved.replace("or open", "and open"))
+        self.w.claim(card)
+        self.assertIn("promise_changed", self.w.work(card)["error"])
+        draft.write_text(approved)
+        result = job.hand_off(card)
+        self.assertTrue(result.get("ok"), result)
