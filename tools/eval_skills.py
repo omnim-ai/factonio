@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone blind skill & model eval harness. `ab` needs Hermes's Python for its secret filter; the rest is stdlib only.
+"""Standalone blind skill & model eval harness. Stdlib only. To show texts, `ab` needs Hermes's Python and its secret filter.
 
 Usage:
     python3 tools/eval_skills.py ab A.json B.json --phase build [--seed S] [--judge-model M] [--dry-run] [--json]
@@ -44,8 +44,8 @@ def main(argv: list[str] | None = None) -> int:
     from hermes_filter import bind_filter
 
     if not bind_filter(package=_PKG) and args.action == "ab":
-        print("eval_skills: this Python has no Hermes to check the text for secrets. Use `hermes factonio eval`.", file=sys.stderr)
-        return 1
+        print("eval_skills: this Python has no Hermes to check the texts for secrets, so they are withheld. The verdicts stand. "
+              "`hermes factonio eval ab` shows the texts.", file=sys.stderr)
     return mod.run_eval_cli(args)
 
 

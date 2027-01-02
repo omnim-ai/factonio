@@ -177,17 +177,19 @@ class TestOneRule(unittest.TestCase):
         self.assertEqual(for_reader({"session": "agent:main:telegram:dm:refund-twice.md"}, NAMES), {"session": WITHHELD_BARRIER})
 
     def test_a_tool_without_hermes_shows_nothing(self) -> None:
-        """A program that runs Factonio's code alone binds the filter first. Without Hermes it refuses, and says so."""
+        """A program that runs Factonio's code alone binds the filter first. Without Hermes it withholds the text, and says so."""
         bare = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         with isolated_hermes_home() as home:
             for name in ("a", "b"):
                 (home / f"{name}.json").write_text(json.dumps({"transcript": f"Candidate {name} ran the tests."}))
-            for argv, stdin, want in ((["eval_skills.py", "ab", "a.json", "b.json", "--phase", "build"], "", (1, "")),
-                                      (["report_field.py", "--field", "total"], '{"total": 7}', (1, "withheld\n"))):
+            for argv, stdin, code, said in ((["eval_skills.py", "ab", "a.json", "b.json", "--phase", "build", "--json"], "", 0, "so they are withheld"),
+                                            (["report_field.py", "--field", "total"], '{"total": 7}', 1, "withheld")):
                 with self.subTest(tool=argv[0]):
                     done = subprocess.run([sys.executable, "-S", "-B", str(PLUGIN_ROOT / "tools" / argv[0]), *argv[1:]], input=stdin, cwd=home,
                                           capture_output=True, text=True, timeout=60, env=bare, check=False)
-                    self.assertEqual((done.returncode, done.stdout), want, done.stderr)
+                    self.assertEqual(done.returncode, code, done.stderr)
+                    self.assertIn(said, done.stdout + done.stderr)
+                    self.assertNotRegex(done.stdout, "ran the tests|found")
 
     def test_a_text_is_checked_once_in_a_read_and_again_in_the_next(self) -> None:
         asked: list[str] = []

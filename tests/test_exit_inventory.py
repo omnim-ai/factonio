@@ -11,7 +11,7 @@ RETIRED = set('''stored_text barrier_text SENSITIVE_TEXT_RE scrub_host_paths is_
 redact_holdout_text private_location review_text withhold_addresses redact_host_paths redactor _without_host_paths
 _SECRET_RE _OTHER_HOME_RE _HOME_RE _secret_redactor redact_text'''.split())
 MARKER = re.compile(r'(?<!\?P)<(?:path|checkout|hermes-home)>|\[(?:redacted|withheld(?::[^\]]*)?)\]|«redacted»', re.I)
-PRIVATE = re.compile(r'gh(?:[pousr]|\[[pousr]+\])_|glpat-|AKIA|xox[bpa]|sk-|token|password|api.?.?key|bearer|secret|/home/|/Users/|'
+PRIVATE = re.compile(r'gh(?:[pousr]|\[[pousr]+\])_|glpat-|AKIA|xox[bpa]|sk-|token|passw|credential|cookie|api.?.?key|bearer|secret|/home/|/Users/|'
                      r'/root/|/tmp/|[~]/|hold.?out|scenario|private.?(key|path)', re.I)
 SEND = set('''run_gh run_glab inject inject_message send send_message sendall sendmail notify_fn complete post urlopen
 post_request plugin_llm_complete inject_session_notice write_export_file add_notify_sub send_message_to_session
@@ -55,6 +55,7 @@ REQUIRED = {
     'repos/publish_change.py': [('_create', 'forge_text')],
     'runtime/otlp_sinks.py': [('write_export_file', '_wire'), ('_wire', 'outgoing')],
     'summaries/outside.py': [('outgoing', 'for_outside')],
+    'ledger/events.py': [('encode', 'recorded'), ('recorded', 'for_record')],
     'foundation/store_kanban.py': [('create_workstream_task', 'notice_text')],
     '__init__.py': [('_notice_text', 'outgoing')],
     'orchestrator/pause_resume.py': [('release_holds', 'notice_text')],
@@ -66,7 +67,9 @@ REQUIRED = {
     'adapters/forges/common.py': [('outgoing', 'project'), ('check_forge', 'check_arguments')],
 }
 # Command barrier and instruction-injection signal, not text filters.
-EXCEPTIONS = {('evals/barrier.py', '<module>', 'holdout|git'), ('repos/issue_text.py', '<module>', r'\b(token|secret|password'),
+EXCEPTIONS = {('evals/barrier.py', '<module>', 'holdout|git'), ('evals/barrier_argv.py', 'scratch_path', '/tmp/'),
+              ('harness/work_root.py', 'work_root_spellings', '/var//tmp//etc/'),  # which folder a command may use
+              ('repos/issue_text.py', '<module>', r'\b(token|secret|password'),
               ('foundation/private_text.py', '<module>', r'|(?:(?<![\w:/.~-])[~/]|(?<![\w/-])runs/')}
 
 
@@ -106,8 +109,9 @@ class Sweep(ast.NodeVisitor):
 
     def visit_Call(self, node):
         target = ast.unparse(node.func)
-        name = target.split('.')[-1]
-        if name in {'compile', 'match', 'fullmatch', 'search', 'findall', 'finditer', 'sub', 'subn', 'replace'} and node.args:
+        name = self.aliases.get(target, target.split('.')[-1])
+        if name in {'compile', 'match', 'fullmatch', 'search', 'findall', 'finditer', 'sub', 'subn', 'split', 'replace',
+                    'startswith', 'endswith'} and node.args:
             arg = node.args[0]
             if isinstance(arg, ast.Name):
                 arg = self.patterns.get(arg.id, arg)
@@ -126,7 +130,7 @@ class Sweep(ast.NodeVisitor):
         values = [n.value for n in node.elts if isinstance(n, ast.Constant) and isinstance(n.value, str)]
         if values and values[0] == '-c' and 'push' in values:
             values = ['push']
-        if values and values[0] in {'push', 'send-pack', 'gh', 'glab'} and values != ['push', 'create']:
+        if values and values[0] in {'push', 'send-pack', 'gh', 'glab', 'curl', 'wget', 'ssh', 'scp', 'nc'} and values != ['push', 'create']:
             self.calls[f'{self.path}:{self.scope}:{values[0]}'] += 1
         self.generic_visit(node)
 
@@ -151,6 +155,7 @@ def check(path, source):
         tree = ast.parse(source)
         scan.patterns = {t.id: n.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
                          for t in n.targets if isinstance(t, ast.Name)}
+        scan.aliases = {a.asname: a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names if a.asname}
         scan.visit(tree)
         for node in ast.walk(tree):
             if isinstance(node, (ast.Name, ast.Attribute, ast.alias)):
@@ -184,6 +189,8 @@ class TestExitInventory(unittest.TestCase):
         for kind, source in [('marker', 'text = "<path>"'), ('retired', 'from other import stored_text'),
                              ('pattern', r're.compile(r"password=\S+")'), ('pattern', r're.sub("/home/.*", "", s)'),
                              ('pattern', r're.search("holdout/", s)'), ('sender', 'client.complete(raw)'),
+                             ('pattern', r're.split("cookie=", s)'), ('pattern', 's.startswith("/home/")'), ('pattern', 'RULE = "passwd="\nre.search(RULE, s)'),
+                             ('sender', 'from factonio.foundation.git_cli import run_gh as ask\nask(args)'), ('sender', 'run(["curl", url])'),
                              ('sender', 'run_gh(args)'), ('sender', 'requests.post(url, data)')]:
             with self.subTest(kind=kind, source=source):
                 self.assertIn(kind, str(check('new.py', source)))

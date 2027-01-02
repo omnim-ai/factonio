@@ -246,6 +246,16 @@ class TestKeptOut(LedgerCase):
                 for words in kept:
                     self.assertIn(words, event.data["text"])
 
+    def test_one_deep_fact_cannot_stop_later_reads(self) -> None:
+        deep: Any = "x"
+        for _ in range(300):
+            deep = [deep]
+        with self.assertRaisesRegex(ValueError, "nested more than 100 levels"):
+            ledger.append("w", lambda _: [ledger.New("note.recorded", "owner", {"text": "ok", "more": deep})])
+        self.assertEqual(list(ledger.read("w")), [])
+        ledger.append("w", lambda _: [ledger.New("note.recorded", "owner", {"text": "ok", "more": [[["x"]]]})])
+        self.assertEqual(len(list(ledger.read("w"))), 1)
+
     def test_ordinary_words_and_addresses_are_kept_as_written(self) -> None:
         for text in ("Drop the holdout idea and ship it.", "Use /api/v2/decide, not /api/v1.", "See https://example.com/a/b for why.",
                      "Tokens are counted per run; the secret is patience.", "Fix src/factonio/ledger/store.py and docs/PROMISES.md."):

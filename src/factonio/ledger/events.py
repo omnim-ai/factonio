@@ -101,12 +101,26 @@ def _envelope(kind: str, actor: str, key: str | None) -> None:
         raise ValueError("Expected a nonempty event key.")
 
 
+MAX_DEPTH = 100
+
+
+def _check_depth(data: Any) -> None:
+    """One fact nested too deeply would stop every later read of the history."""
+    level = [data]
+    for _ in range(MAX_DEPTH):
+        level = [child for x in level if isinstance(x, (dict, list, tuple)) for child in (x.values() if isinstance(x, dict) else x)]
+        if not level:
+            return
+    raise ValueError(f"The facts are nested more than {MAX_DEPTH} levels deep.")
+
+
 def encode(kind: str, actor: str, data: dict[str, Any], key: str | None) -> str:
     _envelope(kind, actor, key)
     if type(data) is not dict or not data.keys() >= set(_REQUIRED[kind].split()):
         raise ValueError("Missing event facts.")
     if kind == "action.settled" and data["outcome"] not in ("done", "refused", "unknown"):
         raise ValueError("Unknown action outcome.")
+    _check_depth(data)
     clean = recorded(data)
     if key is not None and (clean != data or "event_mark" in data):
         from ..config.config.settings import private_digest
