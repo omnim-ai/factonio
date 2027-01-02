@@ -1,0 +1,37 @@
+src/factonio/arena/arena/public.py:_partition_arena_rows:In:dd42d60b8dac4b570021	Arena judge role inferred from the Card body
+src/factonio/metrics/build_progress.py:card_stamps:card_header_block:abbf4ad21702e8687094	Progress depends on Card header fields
+src/factonio/metrics/build_progress.py:card_stamps:search:9e66089f84f986f252ba	Progress depends on Card header fields
+src/factonio/metrics/card_memo.py:_retry_sources:parse_mandatory_findings:936ffbcc02adf668c19d	Cached Card identity and findings come from header stamps
+src/factonio/metrics/card_memo.py:build_stamps:card_header_block:a554b88a13a0bdadf1f3	Cached Card identity and findings come from header stamps
+src/factonio/metrics/card_memo.py:header_once:startswith:1fd2b3fc8408b409552d	Cached Card identity and findings come from header stamps
+src/factonio/metrics/card_memo.py:header_stamps:parse_unit_slug:3397b753b3d76af16a62	Cached Card identity and findings come from header stamps
+src/factonio/metrics/card_memo.py:with_units:parse_unit_slug:1fb0c9d4ae050a64739d	Cached Card identity and findings come from header stamps
+src/factonio/metrics/card_repos.py:_body_repo:card_header_block:d34b8850903ac3de6c75	Repository association reads a Workstream prefix or Card stamp
+src/factonio/metrics/card_repos.py:_body_repo:findall:7e5b38c6a4bb8fc54e85	Repository association reads a Workstream prefix or Card stamp
+src/factonio/metrics/card_repos.py:_workstream_prefix_repo:startswith:9158ae22a3005a674b0b	Repository association reads a Workstream prefix or Card stamp
+src/factonio/metrics/card_summaries.py:is_boilerplate_verify:startswith:42239b82311bef60510e	Verification classification falls back to the title
+src/factonio/metrics/cards.py:_thread_card:card_header_block:77f16103803f55ad88e3	Card counts and grouping use header and Arena stamps
+src/factonio/metrics/cards.py:_thread_card:header_stamps:3dd87cec90832bd0fe29	Card counts and grouping use header and Arena stamps
+src/factonio/metrics/cards.py:_thread_card:parse_arena_tag:ca6289935b003fb2a22b	Card counts and grouping use header and Arena stamps
+src/factonio/metrics/workstream_summary/projection.py:_name_parts:startswith:898c88ce04e4a42b88e7	Summary attribution infers the repository from a Workstream prefix
+src/factonio/metrics/workstream_summary/projection.py:_ws_repo:startswith:3628d8e1ee2202644387	Summary attribution infers the repository from a Workstream prefix
+src/factonio/orchestrator/specialists.py:specialist_card_body:parse_unit_slug:6ab4d058679574915899	Specialist assignment checks a generated Unit stamp
+src/factonio/projections/stack_parent.py:stamped_parent:card_header_block:b43c31097b38a493ebbe	Stack relationship reads the Card header
+src/factonio/projections/unit_history.py:retry_used:parse_unit_slug:f1dc25adfade86b679b1	Retry accounting falls back to a Unit stamp
+src/factonio/runtime/watchdog.py:repo_slug_for_workstream:startswith:0cf755a69ac0c1b3b1e1	Watchdog attributes a Workstream by prefix
+src/factonio/verification/findings_ledger.py:requires_repro_detail:card_header_block:abbf4ad21702e8687094	Reproduction obligations depend on Card header labels
+src/factonio/verification/panel_parts/stamps.py:classify_phase:In:dc4f0a7ff2a6fd6f6d54	Card role, panel or selected findings read from title and stamps
+src/factonio/verification/panel_parts/stamps.py:classify_phase:startswith:6d1d204dba2743c73623	Card role, panel or selected findings read from title and stamps
+src/factonio/verification/panel_parts/stamps.py:parse_panel_tag:card_header_block:abbf4ad21702e8687094	Card role, panel or selected findings read from title and stamps
+src/factonio/verification/panel_parts/stamps.py:parse_specialist_stamp:card_header_block:abbf4ad21702e8687094	Card role, panel or selected findings read from title and stamps
+src/factonio/verification/panel_parts/stamps.py:selected_finding_ids:card_header_block:abbf4ad21702e8687094	Card role, panel or selected findings read from title and stamps
+src/factonio/verification/pause.py:card_phase:startswith:94348d57af39270212f5	Pause routing reads a title or a generated block reason
+src/factonio/verification/pause.py:resume_plan:startswith:35fcc776ac343ad4ec20	Pause routing reads a title or a generated block reason
+src/factonio/verification/retry_assessment.py:amendment_stamps:card_header_block:abbf4ad21702e8687094	Retry obligations depend on amendment or blocker stamps
+src/factonio/verification/retry_assessment.py:stamp_repeated_blockers:parse_repeated_blockers:da167ad1c2789d5674dd	Retry obligations depend on amendment or blocker stamps
+src/factonio/verification/review_correction.py:_header_has:card_header_block:abbf4ad21702e8687094	Review scope and required findings read from Card headers
+src/factonio/verification/review_correction.py:assessment_stamps:header_stamp:4a4d768d0a36a8f98234	Review scope and required findings read from Card headers
+src/factonio/verification/review_correction.py:assessment_stamps:header_stamp:6a64216660bb3267a20b	Review scope and required findings read from Card headers
+src/factonio/verification/review_correction.py:assessment_stamps:parse_unit_slug:6999599554943ffd21db	Review scope and required findings read from Card headers
+src/factonio/verification/review_correction.py:header_stamp:card_header_block:abbf4ad21702e8687094	Review scope and required findings read from Card headers
+src/factonio/verification/review_correction.py:parse_mandatory_findings:card_header_block:abbf4ad21702e8687094	Review scope and required findings read from Card headers

@@ -1,0 +1,3 @@
+src/factonio/foundation/vocabulary.py:scrub_loosening_hints:In:8a8b839ad67932910e19	Token scanning selects clauses to strip from weakening hints
+src/factonio/foundation/vocabulary.py:scrub_loosening_hints:split:4a83e49935dd81845830	Token scanning selects clauses to strip from weakening hints
+src/factonio/trail/audit.py:_loosening:In:6f5b754f8f975da639d0	Trail infers weakening from normalized evidence and explanation tokens
