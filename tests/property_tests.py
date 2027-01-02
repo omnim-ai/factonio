@@ -244,11 +244,19 @@ class TestHostPathScrubProperties(unittest.TestCase):
     @given(value=HOST_JSON)
     def test_scrub_host_paths_leaves_no_host_path_value_and_is_idempotent(self, value: Any) -> None:
         scrubbed = vocabulary.scrub_host_paths(value)
-        if not vocabulary.is_host_path_value(value):
-            self.assertFalse(any(vocabulary.is_host_path_value(x) for x in _leaves(scrubbed)))
+        self.assertFalse(vocabulary.is_host_path_value(scrubbed))
         self.assertEqual(vocabulary.scrub_host_paths(scrubbed), scrubbed)
-        kept = [x for x in _leaves(value) if not vocabulary.is_host_path_value(x)]
-        self.assertTrue(all(x in kept for x in _leaves(scrubbed)))
+        if vocabulary.is_host_path_value(value):
+            self.assertIsNone(scrubbed)
+        else:
+            self.assertFalse(any(vocabulary.is_host_path_value(x) for x in _leaves(scrubbed)))
+            kept = [x for x in _leaves(value) if not vocabulary.is_host_path_value(x)]
+            self.assertTrue(all(x in kept for x in _leaves(scrubbed)))
+
+    @BOUNDED
+    @given(path=HOST_PATHS)
+    def test_scrub_host_paths_drops_a_bare_host_path(self, path: str) -> None:
+        self.assertIsNone(vocabulary.scrub_host_paths(path))
 
     @BOUNDED
     @given(path=HOST_PATHS, prose=PROSE)
