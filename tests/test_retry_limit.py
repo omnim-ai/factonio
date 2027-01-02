@@ -1361,7 +1361,7 @@ class TestAmendmentSpawning(unittest.TestCase):
     def setUp(self) -> None:
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
-        _register(stack.enter_context(isolated_hermes_home(stores=True)), max_retries=1)
+        _register(stack.enter_context(isolated_hermes_home(stores=True)), git_repo=True, max_retries=1)
         self.tools = _tools()
 
     def assert_nothing_created(self, out: dict[str, Any], needle: str, before: set[str]) -> None:

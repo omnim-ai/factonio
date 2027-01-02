@@ -9,6 +9,7 @@ import contextlib
 import json
 import re
 import sqlite3
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -549,8 +550,9 @@ class TestBehaviorBasenameBarrier(unittest.TestCase):
 # --- Shell: `spawn_build_card` on a real Kanban board -------------------------------------------------------------
 
 
-def _register(home: Path, **kw: Any) -> None:
-    """Register the Repository and record the start of ``WS`` on the installed board and in the ledger."""
+def _register(home: Path, *, git_repo: bool = False, **kw: Any) -> None:
+    """Register the Repository and record the start of ``WS`` on the installed board and in the ledger. ``git_repo``: a real one.
+    Hermes v1.1.3 runs two Cards of one Repository at once only where it can give each a worktree."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     from factonio import trail
@@ -558,6 +560,8 @@ def _register(home: Path, **kw: Any) -> None:
 
     local = home / "dev" / "svc"
     (local / ".git").mkdir(parents=True, exist_ok=True)
+    if git_repo:
+        subprocess.run(["git", "init", "-q", str(local)], check=True)
     add_repo(REPO, local_path=str(local), clone=False, inspect_remote=False, **kw)
     with connect_closing(db_path=_board()):
         pass

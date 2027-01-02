@@ -16,7 +16,7 @@ import threading
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union, cast
 
 from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task, resolve_calling_session_id as resolve_calling_session_id  # re-exports
 from .kanban_subscribe import subscribe_driver as subscribe_driver  # re-export
@@ -273,19 +273,30 @@ def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _moved_specify() -> Callable[..., Any]:
+    """Where Hermes v1.1.3 has the function that used to be in `kanban_db`."""
+    from hermes_cli.kanban_triage.promote import specify_triage_task
+
+    return cast(Callable[..., Any], specify_triage_task)
+
+
 def _host_operation(name: str) -> Callable[[], Callable[..., Any]]:
     """Import the host once; resolve its public function when called."""
     from hermes_cli import kanban_db as kb
 
     lookups: dict[str, Callable[[], Callable[..., Any]]] = {
         "create_task": lambda: kb.create_task, "add_comment": lambda: kb.add_comment,
-        "specify_triage_task": lambda: kb.specify_triage_task, "archive_task": lambda: kb.archive_task, "unblock_task": lambda: kb.unblock_task}
+        "specify_triage_task": lambda: kb.specify_triage_task if hasattr(kb, "specify_triage_task") else _moved_specify(),
+        "archive_task": lambda: kb.archive_task, "unblock_task": lambda: kb.unblock_task}
     return lookups[name]
 
 
 def resume_amendment(conn: sqlite3.Connection, card: str, *, triage: bool) -> bool:
-    """Hermes sends triaged Cards back to the parent-gated queue."""
-    return bool(_host_operation("specify_triage_task" if triage else "unblock_task")()(conn, card))
+    """Hermes sends triaged Cards back to the parent-gated queue. This is the owner's answer, so it may also move a Card
+    that Hermes holds for a person after repeated stops (v1.1.3)."""
+    call = _host_operation("specify_triage_task" if triage else "unblock_task")()
+    held = {"allow_loop_parked": True} if _accepts_kwarg(call, "allow_loop_parked") else {}
+    return bool(call(conn, card, **held))
 
 
 def host_add_comment() -> Callable[..., Any]:
