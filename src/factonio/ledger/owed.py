@@ -51,7 +51,7 @@ def delayed() -> list[dict[str, Any]]:
                              and e.type == "observation.recorded" and e.data["kind"] == "waiting"), {})
             if progress.get("check") == "base_check_failed":
                 why = "Factonio cannot check the target branch"
-            more = f" {progress['error']}" if data["kind"] == "worker_question" and progress.get("error") else ""
+            more = f" {progress['error']}" if data["kind"] in ("worker_question", "plan", "design", "retry_limit") and progress.get("error") else ""
             decision = known.get(request.cause or "")
             question = known.get(decision.cause or "") if decision else None
             asked = question.data if question else {}

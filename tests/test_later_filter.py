@@ -6,6 +6,7 @@ import re
 from unittest import mock
 
 from factonio import ledger
+from factonio.ledger import owed
 from factonio.orchestrator import actions
 from hermes_cli.plugins_context import PluginContext
 from tests import _promise_world as pw
@@ -161,6 +162,20 @@ class TestALaterFilter(LimitCase):
             self.assertTrue(any(r.get("change_id") for r in done), done)
         self.both("question", "publish", "Publish|passed", published)
 
+    def test_a_landing(self):
+        def make(w):
+            j = w.start()
+            self.assertTrue(j.build(opens_pr=True)["ok"])
+            j.review()
+            j.agent("land")
+            return j
+        self.asked = lambda: self.world(make, hosted=True, merge_policy="ask")
+
+        def landed(_, j):
+            done = [e.data["result"] for e in ledger.read(j.id) if e.type == "action.settled" and e.data.get("result")]
+            self.assertTrue(any(r.get("merged") for r in done), done)
+        self.both("question", "land", "ci|Land|Merge|reviews", landed)
+
 
 class TestTheDraft(LimitCase):
     """The saved plan hides a secret, so only the worker's own file can start a revision."""
@@ -179,20 +194,15 @@ class TestTheDraft(LimitCase):
             self.assertEqual(statuses(j, "define"), ["done", "ready"])
             self.assertIn(SECRET, draft.read_text())
 
-    def test_another_promise_waits_with_the_reason_and_starts_by_itself(self):
+    def test_a_draft_that_changed_meanwhile_starts_too_and_needs_the_owner(self):
+        """Nobody may have the first file any more, for example after its Card was deleted. Waiting for it would never end."""
         with pw.world() as w, w.messages():
             j, draft = self.planned(w)
-            original = draft.read_text()
-            draft.write_text(original.replace("Use DB", "Never use DB"))
-            [change] = [a for a in w.asks(j.id) if a["kind"] == "change_plan"]
-            status, said = w.press(change, note="Again.")
-            self.assertEqual((status, said["delivery"]), (201, "pending"))
-            self.assertIn("definition.json no longer holds the promise of this plan", said["message"])
-            w.tick()
-            self.assertEqual(statuses(j, "define"), ["done"])
-            draft.write_text(original)
+            draft.write_text(draft.read_text().replace("Use DB", "Never use DB"))
+            self.assertEqual(w.press(w.ask("change_plan", j.id), note="Again.")[0], 201)
             w.tick()
             self.assertEqual(statuses(j, "define"), ["done", "ready"])
+            self.assertIn("Never use " + SECRET, draft.read_text())
 
     def test_at_the_repair_limit_too(self):
         with pw.world(max_retries="1") as w, w.messages():
@@ -204,8 +214,24 @@ class TestTheDraft(LimitCase):
             draft.write_text(original.replace("Use DB", "Never use DB"))
             self.assertEqual(w.press(w.offers(j.id, "limit")["another approach"].action)[0], 201)
             w.tick()
-            self.assertEqual(statuses(j, "define"), ["done"])
-            draft.write_text(original + "\n")
+            self.assertEqual(statuses(j, "define"), ["done", "ready"])
+            card = j.ready("define").id
+            w.claim(card)
+            self.assertIn("promise_changed", w.work(card)["error"])  # no promise changes without the owner
+            draft.write_text(original)
+            self.assertNotIn("promise_changed", str(j.hand_off(card)))
+
+    def test_a_missing_draft_waits_and_the_inbox_says_why(self):
+        with pw.world() as w, w.messages():
+            j, draft = self.planned(w)
+            original = draft.read_text()
+            draft.unlink()
+            status, said = w.press(w.ask("change_plan", j.id), note="Again.")
+            self.assertEqual((status, said["delivery"]), (201, "pending"))
+            self.assertIn("definition.json is missing", said["message"])
+            with mock.patch.object(owed, "DELAY_SECONDS", 0):
+                self.assertIn("definition.json is missing", str(owed.delayed()))
+            draft.write_text(original)
             w.tick()
             self.assertEqual(statuses(j, "define"), ["done", "ready"])
 

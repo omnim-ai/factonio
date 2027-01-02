@@ -16,7 +16,7 @@ from tests._repo_fixtures import _commit
 from factonio import ledger
 from factonio.harness import require_harness_approved
 from factonio.harness.journey_acceptance import accept_journey_loosening, accepted_digests, journey_finding_text
-from factonio.orchestrator import repair_questions
+from factonio.orchestrator import actions, repair_questions
 from factonio.repos.journey_acceptance import journey_acceptances
 
 STORE = Path(__file__).parent / "fixtures/before/store.jsonl"
@@ -246,6 +246,7 @@ class ShownBefore(Stored):
         bundle.write_bytes(base64.b64decode(self.old["bundle"]))
         self.w.git("fetch", "-q", "--update-head-ok", str(bundle), "refs/heads/*:refs/heads/*")
         self.assertIn("code=abc123", self.store.read_text())
+        actions._next_check.clear()  # an update restarts Hermes. In one process the next try waits longer the older the store is
         # The same folder for the digest of the settings, as above for the board.
         here, there, digest = str(self.w.home), "/".join(self.old["home"]), repair_questions.private_digest
         self.enterContext(mock.patch.object(repair_questions, "private_digest", lambda v: digest(json.loads(json.dumps(v).replace(here, there)))))

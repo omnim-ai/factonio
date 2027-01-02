@@ -375,7 +375,7 @@ class SpecialistAttempt:
         return "attempt"
 
     def perform(self, step: str) -> str:
-        from ..config.config.settings import private_digest
+        from ..config.config.settings import digest_matches, private_digest
         f, rid = self.asked.data["facts"], self.request.data["reviewer"]
         note = self.decision.data["note"]
         why = note or "Owner requested a fresh review."
@@ -384,10 +384,8 @@ class SpecialistAttempt:
                                      reviewer_id=rid, round_id=f["round"], expected_attempt=f["reruns"][rid]["attempt"],
                                      idempotency_key=self.request.id, why=why), why_mark=mark)
         try:
-            import hashlib
-            key = hashlib.sha256(self.request.id.encode()).hexdigest()
             started = any(e.type == "action.requested" and e.data["kind"] == "specialist_card"
-                          and e.data["key"] == key for e in ledger.read(self.asked.stream))
+                          and digest_matches(e.data["key"], self.request.id) for e in ledger.read(self.asked.stream))
             if not started and not any(_same(f, live) for live in _read(self.asked.stream, local=False)):
                 raise ValueError(_MOVED)
             self.result = facade().review_rerun(request, "human", None, None, dict(f["review"], unit=f["unit"]))

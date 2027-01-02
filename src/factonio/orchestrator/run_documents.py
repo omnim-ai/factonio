@@ -210,17 +210,7 @@ def before_request(repo: Mapping[str, Any], stream: str, key: str) -> Plan:
 
 
 class DraftChanged(ValueError):
-    """The saved copy hides a part of the plan, and the draft promises something else than what was handed over."""
-
-
-def _keeps_promise(draft: str, plan: Plan) -> bool:
-    from ..verification.definition import decode_definition
-    from ..verification.retry_assessment import promise_digest
-
-    try:
-        return promise_digest(decode_definition(draft.encode())) == plan.promise_digest
-    except ValueError:
-        return False
+    """The saved copy hides a part of the plan, and the worker's own file is gone."""
 
 
 def restore_draft(plan: Plan) -> None:
@@ -236,12 +226,12 @@ def restore_draft(plan: Plan) -> None:
     if plan.definition_text and original(plan.definition_text):
         replace_public_documents(directory, {"definition.json": plan.definition_text}, lambda: True)
         return
-    # A masked version cannot restore the draft. The worker's own file stays in place while it keeps the promise: an editor
-    # may have added a line break. The revision is handed over and checked again in any case.
+    # A masked version cannot restore the draft, so the worker's own file stays as it is. Nobody may have the original any
+    # more, and waiting for it would stop the work for good. The handoff still refuses a promise that nobody approved.
     draft, _ = read_public_document(directory, "definition.json")
-    if not draft or not (original(draft) or _keeps_promise(draft, plan)):
-        raise DraftChanged("definition.json no longer holds the promise of this plan, and the saved copy hides a part of it. "
-                           "The work can start once the original definition.json is back.")
+    if not draft:
+        raise DraftChanged("definition.json is missing, and the saved copy of the plan hides a part of it. "
+                           "The work can start once a definition.json is back.")
 
 
 def amendment_source(repo: Mapping[str, Any], stream: str, key: str | None, board: str | None) -> Plan:

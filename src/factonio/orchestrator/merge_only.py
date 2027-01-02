@@ -31,7 +31,8 @@ from ..repos.rebase_provenance import Target, fetch_target, read_target
 from ..ledger.merges import merge_history
 from .. import ledger
 from ..config.config.settings import digest_matches, private_digest
-from ..ledger.questions import Conflict, questions
+from ..ledger.questions import Conflict, bound_terms, questions
+from ..verification.decision_host import terms_digest
 from ..verification.findings_ledger import unfinished_verify_cards
 from ..verification.merge_only import (
     CAP, REASONS, Admission, MergeOnlyMoved, MergeOnlyRefused, MergeOnlyRequest, MergeOnlyUnavailable,
@@ -153,7 +154,9 @@ def _grant(found: _Eligible, rows: Rows, session: Optional[str]) -> tuple[Option
     q = next((q for q in reversed(history.values()) if q.asked.data["kind"] == "merge_only"
               and q.asked.data["facts"] == facts), None)
     choice = None
-    if q and q.end and q.end.type == "decision.made" and q.end.actor == "owner" and q.asked.data["digest"] == digest:
+    if q and q.end and q.end.type == "decision.made" and q.end.actor == "owner" \
+            and terms_digest(bound_terms(q.asked.data)) == q.asked.data["digest"]:
+        digest = q.asked.data["digest"]  # the facts are the same. A later filter can show the question differently
         fields = {"request_id": q.asked.id}
         choice = dict(q.end.data, id=q.end.id)
     problem = grant_problem(facts, digest, choice, found.terms, found.prior)

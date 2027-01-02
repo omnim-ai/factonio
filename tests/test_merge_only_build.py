@@ -779,6 +779,14 @@ class TestMergeOnlyLimitGrant(_Case):
             res = ask(fx, "mo-3", card_id=source)
             self.assertEqual((res["ok"], res["count_used"]), (True, 3), res)
 
+    def test_limit_grant_counts_although_a_later_filter_shows_the_question_differently(self):
+        from tests.test_later_filter import hides_also
+        with self.asked() as (fx, source, request_id):
+            answer(request_id, "grant", fx=fx)
+            with hides_also("Change", "Build", "Workstream"):
+                res = ask(fx, "mo-3", card_id=source)
+            self.assertEqual((res["ok"], res.get("count_used")), (True, 3), res)
+
     def test_limit_grant_question_shows_every_earlier_admission(self):
         from factonio.ledger.questions import bound_terms
         from factonio.verification.decision_host import terms_digest
