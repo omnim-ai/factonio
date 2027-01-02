@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Callable
 
 from ..foundation.git_cli import clean_git_env, run_gh, run_git, run_git_lookup
 from ..foundation.validators import is_full_sha, is_network_remote_url
@@ -55,15 +56,13 @@ def push_problem(cwd: Path, destination: str, head: str, branch: str) -> str | N
 
 
 def build_problem(workspace: str | None, head: str, base: str) -> str | None:
-    """Check the Build range locally, before anyone reviews it. Push checks the live destination."""
-    if not workspace:
-        return "Cannot locate the Build workspace to check commit messages."
+    """An early word to the worker, before anyone reviews the Build. Nothing leaves here and every push checks again, so a
+    removed workspace, a shallow clone or an unknown base stops nobody."""
     try:
-        if problem := _inspect(Path(workspace), head, base=base):
-            return f"{problem} Rewrite the message before handing over the Build."
+        problem = _inspect(Path(workspace), head, base=base) if workspace else None
     except (OSError, ValueError, subprocess.SubprocessError):
-        return "Cannot check commit messages. Check the Build head, base and full local history."
-    return None
+        return None
+    return f"{problem} Rewrite the message before handing over the Build." if problem else None
 
 
 def _location(original: str, shown: str) -> str:
@@ -88,6 +87,24 @@ def _location(original: str, shown: str) -> str:
     return f"line {line_no}, character {column}{where}"
 
 
+def _known(read: Callable[..., bytes], cwd: Path, env: dict[str, str], address: str | None, base: str | None) -> list[str]:
+    """The commits that are not about to leave, each as `^commit`."""
+    if base is not None:
+        # The local base can be behind or missing. What a remote has is not this worker's either.
+        known = read("for-each-ref", "--format=^%(objectname)", "refs/heads/" + base, "refs/remotes").decode().split()
+        if not known:
+            raise ValueError("Unknown base")
+        return known
+    if not address:
+        raise ValueError("Missing push destination")
+    advertised = run_git_lookup(["ls-remote", "--heads", "--", address], cwd=cwd, timeout=30, env=env)
+    if advertised.returncode:
+        raise OSError("Cannot confirm published commits")
+    tips = {line.partition("\t")[0] for line in advertised.stdout.splitlines()}
+    rows = read("cat-file", "--batch-check", data="".join(t + "\n" for t in tips if is_full_sha(t)))
+    return ["^" + row.split()[0] for row in rows.decode().splitlines() if row.split()[1] == "commit"]
+
+
 def _inspect(cwd: Path, head: str, *, address: str | None = None, base: str | None = None) -> str | None:
     env = dict(clean_git_env(), GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
 
@@ -100,19 +117,7 @@ def _inspect(cwd: Path, head: str, *, address: str | None = None, base: str | No
     if not is_full_sha(head) or read("rev-parse", "--is-shallow-repository").strip() != b"false":
         raise ValueError("Full history required")
 
-    if base is not None:
-        excluded = ["^refs/heads/" + base]
-    else:
-        if not address:
-            raise ValueError("Missing push destination")
-        advertised = run_git_lookup(["ls-remote", "--heads", "--", address], cwd=cwd, timeout=30, env=env)
-        if advertised.returncode:
-            raise OSError("Cannot confirm published commits")
-        tips = {line.partition("\t")[0] for line in advertised.stdout.splitlines()}
-        known = read("cat-file", "--batch-check", data="".join(t + "\n" for t in tips if is_full_sha(t)))
-        excluded = ["^" + row.split()[0] for row in known.decode().splitlines() if row.split()[1] == "commit"]
-
-    ids = read("rev-list", "--stdin", data="\n".join([head, *excluded]) + "\n").decode().splitlines()
+    ids = read("rev-list", "--stdin", data="\n".join([head, *_known(read, cwd, env, address, base)]) + "\n").decode().splitlines()
     for i in range(0, len(ids), 128):
         batch = ids[i:i + 128]
         objects = read("cat-file", "--batch", data="\n".join(batch) + "\n")

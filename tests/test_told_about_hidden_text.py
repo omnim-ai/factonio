@@ -120,6 +120,40 @@ class TestTold(LimitCase):
                 metadata = {"head_sha": pw._git(tree, "rev-parse", "HEAD"), "branch": j.branch}
                 self.assertTrue(w.work(j.last("build").id, metadata=metadata)["ok"])
 
+    def test_only_the_workers_own_commits_stop_a_handoff(self):
+        def behind(w, tree):  # somebody else's commit is published, and the local main has not followed
+            other = w.home / "other"
+            pw._git(w.repo, "clone", "-q", str(w.forge.origin), str(other))
+            pw._commit(other, {"b.py": "1\n"}, "fix: write to /var/log/app.log")
+            pw._git(other, "push", "-q", "origin", "main")
+            pw._git(tree, "fetch", "-q", "origin")
+            pw._git(tree, "reset", "-q", "--hard", "origin/main")
+
+        def no_main(w, _):
+            pw._git(w.repo, "checkout", "-q", "--detach")
+            pw._git(w.repo, "branch", "-q", "-D", "main")
+
+        def shallow(w, _):
+            (w.repo / ".git/shallow").write_text(w.git("rev-parse", "HEAD") + "\n")
+
+        commit = pw._commit
+        for before, message, stopped in ((behind, "feat: two", False), (behind, "log to /var/log/app.log", True),
+                                         (no_main, "feat: two", False), (no_main, "log to /var/log/app.log", True), (shallow, "log to /var/log/app.log", False)):
+            with self.subTest(before=before.__name__, message=message), pw.world(hosted=True) as w:
+                j = w.start()
+
+                def prepared(tree, files, _, w=w, before=before, message=message):
+                    with mock.patch.object(pw, "_commit", commit):
+                        before(w, tree)
+                    return commit(tree, files, message)
+
+                with mock.patch.object(pw, "_commit", prepared):
+                    result = j.build()
+                self.assertEqual("private text in its message" in result.get("error", ""), stopped, result)
+                self.assertEqual(any(e.type == "attempt.reported" for e in ledger.read(j.id)), not stopped)
+        for gone in (None, "/nowhere/at/all"):
+            self.assertIsNone(push_messages.build_problem(gone, "a" * 40, "main"))
+
     def test_a_commit_message_is_located_without_quoting_it(self):
         secret = "Kx9fWq7mZtPv2"
         with mock.patch.object(outside, "current_names", lambda: {"refund-twice.md"}), \
