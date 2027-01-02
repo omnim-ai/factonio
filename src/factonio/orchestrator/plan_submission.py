@@ -96,7 +96,21 @@ def repair_views(stream: str, submission: ledger.Event, previous: tuple[Any, ...
     return stamp
 
 
-def record_plan(card: DefineCard, state: HandoffState, run_id: int | None) -> None:
+def plan_notice(text: str) -> str:
+    import json
+    from ..foundation.private_text import for_record
+    from .common import hidden_notice
+
+    fields = json.loads(text)
+    shown = for_record(fields)
+    changes = [(f"outcome {i}", original, cut) for i, (original, cut) in
+               enumerate(zip(fields["criteria"], shown["criteria"], strict=True), 1)]
+    changes.extend((key.replace("_", " "), fields.get(key), shown.get(key)) for key in
+                   ("title", "units", "non_goals", "approach", "regression", "gap_analysis", "synthesis"))
+    return hidden_notice(*changes).get("message", "")
+
+
+def record_plan(card: DefineCard, state: HandoffState, run_id: int | None) -> int:
     stream = card.workstream
     if not state.definition or card.primary_path != run_data_dir(stream) / "definition.json":
         raise ValueError("Missing definition.json at the Workstream's output path.")
@@ -120,3 +134,4 @@ def record_plan(card: DefineCard, state: HandoffState, run_id: int | None) -> No
         # A failed copy is recoverable on the next dispatch tick. The submission already governs.
         with contextlib.suppress(OSError, ValueError):
             publish_views(stream, data["documents"])
+        return int(row["current_run_id"])

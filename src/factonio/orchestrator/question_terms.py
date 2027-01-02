@@ -9,6 +9,11 @@ from ..foundation.vocabulary import is_utf8_text
 from ..ledger.questions import FIELDS
 
 
+def check_note_length(note: str) -> None:
+    if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
+        raise ValueError("A note can have at most 4000 characters and no NUL.")
+
+
 def text(value: Any, field: str) -> str:
     if not is_utf8_text(value) or not value.strip() or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value):
         raise ValueError(f"{field} needs nonempty text without control characters.")

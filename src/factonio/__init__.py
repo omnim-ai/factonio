@@ -442,7 +442,9 @@ def register(ctx: Any) -> None:
     _register_prompt_section(ctx)
     _register_worker_section(ctx)
     register_tools(ctx)
+    from .entrypoints.agent_tools import plan_handoff_result
     ctx.register_hook("pre_tool_call", make_pre_tool_call_hook(ctx))
+    ctx.register_hook("transform_tool_result", plan_handoff_result)
     register_cli(ctx, PLUGIN_DIR)
     _register_watchdog(ctx)
     _register_summary_hooks(ctx)

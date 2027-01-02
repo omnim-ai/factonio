@@ -125,28 +125,32 @@ def record_build(card_id: str, metadata: Any) -> None:
     from ..ledger.builds import builds, report
     from ..verification.review_correction import correction_failures, correction_handoff_message
 
-    row = read_task_row(resolve_kanban_db_path(), card_id, f"status, current_run_id, {WORKSTREAM_SELECT}")
+    row = read_task_row(resolve_kanban_db_path(), card_id, f"status, current_run_id, workspace_path, {WORKSTREAM_SELECT}")
     if not row or not row["workstream"]:
         raise ValueError("Cannot identify the Build's Workstream.")
     if row["status"] not in INACTIVE_CARD_STATUSES:
         assigned_run(row, "Build")
     meta = metadata if isinstance(metadata, dict) else {}
 
-    def write(events: list[ledger.Event]) -> list[ledger.New]:
-        attempt = next((a for group in builds(events).values() for a in group.attempts if a.card_id == card_id), None)
-        if not attempt:
-            raise ValueError("This Card has no recorded Build.")
-        facts = attempt.start.data
-        failures = correction_failures(meta, facts["mandatory"]) if facts["mandatory"] else []
-        if failures:
-            raise _CorrectionRefused(correction_handoff_message(failures))
-        corrections = [{k: item[k] for k in ("finding_ids", "scope", "proof")} for item in meta.get("corrections") or []] if facts["mandatory"] else []
-        # Defaults and aliases can spell the same delivery. Bind the actual handoff before any text is masked.
-        delivery = dict(_delivered(meta, facts), corrections=corrections)
-        return report(events, card_id, delivery, closed=row["status"] in INACTIVE_CARD_STATUSES,
-                      original_mark=private_digest([card_id, delivery]))
-
-    ledger.append(row["workstream"], write)
+    # The assigned base is immutable. Read Git before taking the ledger's write lock.
+    groups = builds(ledger.read(row["workstream"]))
+    attempt = next((a for group in groups.values() for a in group.attempts if a.card_id == card_id), None)
+    if not attempt:
+        raise ValueError("This Card has no recorded Build.")
+    facts = attempt.start.data
+    failures = correction_failures(meta, facts["mandatory"]) if facts["mandatory"] else []
+    if failures:
+        raise _CorrectionRefused(correction_handoff_message(failures))
+    corrections = [{k: item[k] for k in ("finding_ids", "scope", "proof")} for item in meta.get("corrections") or []] if facts["mandatory"] else []
+    # Defaults and aliases can spell the same delivery. Bind the actual handoff before any text is masked.
+    delivery: dict[str, Any] = dict(_delivered(meta, facts), corrections=corrections)
+    closed = row["status"] in INACTIVE_CARD_STATUSES
+    if delivery["head"] and not closed:
+        from ..repos.push_messages import build_problem
+        if problem := build_problem(row["workspace_path"], delivery["head"], facts["base"]):
+            raise ValueError(problem)
+    mark = private_digest([card_id, delivery])
+    ledger.append(row["workstream"], lambda events: report(events, card_id, delivery, closed=closed, original_mark=mark))
 
 
 def _delivered(meta: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:

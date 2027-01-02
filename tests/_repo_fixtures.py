@@ -648,7 +648,9 @@ def build_worker(card: str) -> Iterator[None]:
         with db:
             db.execute("UPDATE tasks SET current_run_id=? WHERE id=?", (run, card))
         try:
-            with mock.patch.dict(os.environ, HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(run)):
+            # These synthetic runs use invented SHAs, not a Git checkout. Real workers run the Git check.
+            with mock.patch.dict(os.environ, HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(run)), \
+                    mock.patch("factonio.repos.push_messages.build_problem", return_value=None):
                 yield
         finally:
             with db:

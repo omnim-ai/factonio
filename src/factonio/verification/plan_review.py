@@ -147,6 +147,7 @@ class Plan:
     has_ui: Optional[bool] = None
     direct: bool = False
     definition_text: str = ""
+    definition_digest: str = ""
     request: str = ""
 
     units: tuple[str, ...] = ()

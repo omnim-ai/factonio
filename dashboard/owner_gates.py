@@ -106,5 +106,6 @@ def _record(response: Response, caller: Any, stream: str, question: str, option:
     response.status_code = 200 if result["replayed"] else 201
     receipt = _actions.receipt(stream, result["decision_id"], result["replayed"])
     # Only the message is prose. A withheld message cannot turn a committed decision into a failed write.
-    receipt["message"] = validation.scrub_public(receipt["message"], workstream=stream)
+    message = " ".join(filter(None, (receipt["message"], result.get("message"))))
+    receipt["message"] = validation.scrub_public(message, workstream=stream)
     return dict(_schemas.DecideResponse.model_validate({"ok": True, **result, **receipt}).model_dump(mode="json", exclude_unset=True))

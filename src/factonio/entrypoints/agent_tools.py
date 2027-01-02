@@ -269,6 +269,30 @@ def completion_barrier_directive(ctx: Any, tool_name: str, args: Any) -> Optiona
     return decide_completion_barrier_gate(is_worker=is_worker_profile(ctx), args=args)
 
 
+# Hermes isolates hook contexts. Pair its successful completion with this exact Card run.
+_plan_notices: dict[tuple[str, int], str] = {}
+
+
+def plan_handoff_result(tool_name: str, result: str, **_: Any) -> str | None:
+    """Hermes owns kanban_complete. Add the notice to its successful reply, not the Card."""
+    if tool_name != "kanban_complete" or not _plan_notices:
+        return None
+    try:
+        reply = json.loads(result)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        return None
+    card, run = reply.get("task_id"), reply.get("run_id")
+    if not isinstance(card, str) or not isinstance(run, int):
+        return None
+    notice = _plan_notices.pop((card, run), None)
+    if not notice:
+        return None
+    reply["message"] = f"{reply.get('message', '')} {notice}".strip()
+    return json.dumps(reply)
+
+
 def define_handoff_directive(args: Any = None) -> Optional[dict[str, Any]]:
     """Block a Define handoff until its checks pass and its plan is recorded."""
     from ..orchestrator import define_guardrails
@@ -294,14 +318,19 @@ def define_handoff_directive(args: Any = None) -> Optional[dict[str, Any]]:
 
 def _submit_define(card: define_guardrails.DefineCard, state: Any, args: Any) -> Optional[dict[str, Any]]:
     from ..foundation.vocabulary import StateUnknown
-    from ..orchestrator.plan_submission import record_plan
+    from ..orchestrator.plan_submission import plan_notice, record_plan
 
     supplied = args.get("metadata") if isinstance(args, dict) else None
     metadata = {} if supplied is None else completion_metadata(args)
     if not isinstance(metadata, dict):
         return {"action": "block", "message": "BLOCKED: kanban_complete metadata must be a JSON object."}
     try:
-        record_plan(card, state, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
+        notice = plan_notice(state.text)
+        run = record_plan(card, state, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
+        if notice:
+            _plan_notices[card.card_id, run] = notice
+        else:
+            _plan_notices.pop((card.card_id, run), None)
     except StateUnknown:
         reason = "The Workstream record is unavailable. Try again when it can be read and written."
     except ValueError as exc:

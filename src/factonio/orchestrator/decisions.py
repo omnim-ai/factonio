@@ -9,7 +9,7 @@ from typing import Any, Callable
 from .. import ledger
 from ..foundation.store_kanban import gate_state, open_board_ro, require_known_state
 from ..foundation.validators import valid_session, validate_workstream_slug
-from ..foundation.vocabulary import StateUnknown, is_utf8_text
+from ..foundation.vocabulary import StateUnknown
 from ..config.config import in_worker_context
 from ..ledger import Event, New
 from ..ledger.landings import PriorLand
@@ -17,12 +17,12 @@ from ..config.config.settings import private_digest
 from ..foundation.private_text import for_record
 from ..ledger.events import recorded
 from ..ledger.questions import Conflict, NoteNeeded as NoteNeeded, Question, bound_terms, questions
-from .question_terms import terms as _terms, text as _text
+from .question_terms import check_note_length as _check_note, terms as _terms, text as _text
 from ..runtime import decision_host as host
 from ..verification.decision_host import Caller, Terms, caller_verdict, confirmed_desktop, terms_digest, typed_prefix_verdict
 from . import actions, limit_terms, pause_owner, promise_terms, refreshed_repair
 from . import command_questions, check_review, review_answer, review_follow_up, review_lock, review_terms
-from .common import digest_of, facade, pinned
+from .common import digest_of, facade, hidden_notice, pinned
 from . import delivery_command, delivery_stream, propose_delivery, delivery_same, delivery_policy, delivery_field, related_delivery
 from .publish_questions import publish_terms
 from .land_questions import land_terms
@@ -194,7 +194,9 @@ def ask(stream: str, kind: str, args: dict[str, Any], session: str | None) -> di
         reason = "Landing needs human approval" if kind == "land" else "Publishing needs human approval"
         return {"ok": False, outcome: False, "question_id": question.asked.id, "directive": directive,
                 "error": f"{reason} (show this question and wait for the owner)."}
-    return {"ok": True, **question.view(), "directive": directive}
+    labels = {"question": "the question", "why": "the reason (why)", "options": "the options", "blocks": "what this blocks"}
+    notice = hidden_notice(*((label, given.get(key), args.get(key)) for key, label in labels.items())) if kind == "question" else {}
+    return {"ok": True, **question.view(), "directive": directive, **notice}
 
 
 def _card_fields(q: Question) -> dict[str, Any]:
@@ -538,11 +540,6 @@ def _checked_command(stream: str, events: list[Event], event: New,
     return [event]
 
 
-def _check_note(note: str) -> None:
-    if not is_utf8_text(note) or len(note) > 4000 or "\0" in note:
-        raise ValueError("A note can have at most 4000 characters and no NUL.")
-
-
 def decide(stream: str, question: str, option: str, note: str, digest: str, caller: Caller | _Authorized,
            *, typed: str | None = None, command: dict[str, Any] | None = None,
            identity: str | None = None, key: str | None = None, cutoff: ledger.store.Cutoff | None = None) -> dict[str, Any]:
@@ -596,4 +593,6 @@ def decide(stream: str, question: str, option: str, note: str, digest: str, call
     with review_lock(change or review), plan_approval_lock() if change else nullcontext():
         snapshot, prepared = _prepare_answer(stream, question, digest, option, note) if question else ([], None)
         written = ledger.append(stream, answer)
-    return _receipt(written, previous, stream, command, result, desktop=isinstance(caller, Caller) and caller.surface == "desktop")
+    receipt = _receipt(written, previous, stream, command, result, desktop=isinstance(caller, Caller) and caller.surface == "desktop")
+    receipt.update(hidden_notice(("your note", note, shown)))
+    return receipt

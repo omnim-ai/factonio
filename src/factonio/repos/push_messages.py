@@ -47,12 +47,48 @@ def push_problem(cwd: Path, destination: str, head: str, branch: str) -> str | N
     try:
         require_public(branch=branch, commit=head)
         address = remote_address(cwd, destination, push=True)
-        return _inspect(cwd, address, head)
+        if problem := _inspect(cwd, head, address=address):
+            return f"Push stopped. {problem} Remove it and repeat verification before publishing."
+        return None
     except (OSError, ValueError, subprocess.SubprocessError):
         return "Push stopped. Check the destination, branch and commit history before trying again."
 
 
-def _inspect(cwd: Path, address: str, head: str) -> str | None:
+def build_problem(workspace: str | None, head: str, base: str) -> str | None:
+    """Check the Build range locally, before anyone reviews it. Push checks the live destination."""
+    if not workspace:
+        return "Cannot locate the Build workspace to check commit messages."
+    try:
+        if problem := _inspect(Path(workspace), head, base=base):
+            return f"{problem} Rewrite the message before handing over the Build."
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "Cannot check commit messages. Check the Build head, base and full local history."
+    return None
+
+
+def _location(original: str, shown: str) -> str:
+    """Quote only safe preceding words. A barrier can hide the entire message."""
+    import re
+    from ..foundation.private_text import WITHHELD_BARRIER, for_record
+
+    if shown == WITHHELD_BARRIER:
+        lines = original.splitlines(keepends=True)
+        for number, (line, safe) in enumerate(zip(lines, outgoing(lines), strict=True), 1):
+            if line != safe:
+                words = line.split()
+                for index, (word, visible) in enumerate(zip(words, outgoing(words), strict=True), 1):
+                    if word != visible:
+                        return f"line {number}, word {index}"
+                return f"line {number}"
+        return "across multiple lines"
+    at = next((i for i, (a, b) in enumerate(zip(original, shown, strict=False)) if a != b), min(len(original), len(shown)))
+    line_no, column = shown.count("\n", 0, at) + 1, at - shown.rfind("\n", 0, at)
+    before = re.sub(r"[a-fA-F0-9]{40,}", "…", shown[:at]).split("\n")[-1].strip()[-72:]
+    where = f" after ‘{before}’" if before and for_record(original) == original else ""
+    return f"line {line_no}, character {column}{where}"
+
+
+def _inspect(cwd: Path, head: str, *, address: str | None = None, base: str | None = None) -> str | None:
     env = dict(clean_git_env(), GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
 
     def read(*args: str, data: str = "") -> bytes:
@@ -63,28 +99,39 @@ def _inspect(cwd: Path, address: str, head: str) -> str | None:
 
     if not is_full_sha(head) or read("rev-parse", "--is-shallow-repository").strip() != b"false":
         raise ValueError("Full history required")
-    advertised = run_git_lookup(["ls-remote", "--heads", "--", address], cwd=cwd, timeout=30, env=env)
-    if advertised.returncode:
-        raise OSError("Cannot confirm published commits")
-    tips = {line.partition("\t")[0] for line in advertised.stdout.splitlines()}
-    known = read("cat-file", "--batch-check", data="".join(t + "\n" for t in tips if is_full_sha(t)))
-    exclude = ["^" + row.split()[0] for row in known.decode().splitlines() if row.split()[1] == "commit"]
-    ids = read("rev-list", "--stdin", data="\n".join([head, *exclude]) + "\n").decode().splitlines()
+
+    if base is not None:
+        excluded = ["^refs/heads/" + base]
+    else:
+        if not address:
+            raise ValueError("Missing push destination")
+        advertised = run_git_lookup(["ls-remote", "--heads", "--", address], cwd=cwd, timeout=30, env=env)
+        if advertised.returncode:
+            raise OSError("Cannot confirm published commits")
+        tips = {line.partition("\t")[0] for line in advertised.stdout.splitlines()}
+        known = read("cat-file", "--batch-check", data="".join(t + "\n" for t in tips if is_full_sha(t)))
+        excluded = ["^" + row.split()[0] for row in known.decode().splitlines() if row.split()[1] == "commit"]
+
+    ids = read("rev-list", "--stdin", data="\n".join([head, *excluded]) + "\n").decode().splitlines()
     for i in range(0, len(ids), 128):
         batch = ids[i:i + 128]
         objects = read("cat-file", "--batch", data="\n".join(batch) + "\n")
-        at, messages = 0, []
-        for sha in batch:
-            end = objects.index(b"\n", at)
-            oid, kind, size = objects[at:end].decode().split()
-            at = end + 1 + int(size)
-            _, separator, message = objects[end + 1:at].partition(b"\n\n")
-            if oid != sha or kind != "commit" or not separator or objects[at:at + 1] != b"\n":
-                raise ValueError("Cannot confirm commit bytes")
-            messages.append(message.decode("utf-8"))
-            at += 1
+        messages = _messages(batch, objects)
         for sha, original, shown in zip(batch, messages, outgoing(messages), strict=True):
             if original != shown:
-                return (f"Push stopped. Unpublished commit {sha[:12]} has private text in its message. "
-                        "Remove it and repeat verification before publishing.")
+                return f"Commit {sha[:12]} has private text in its message at {_location(original, shown)}."
     return None
+
+
+def _messages(batch: list[str], objects: bytes) -> list[str]:
+    at, messages = 0, []
+    for sha in batch:
+        end = objects.index(b"\n", at)
+        oid, kind, size = objects[at:end].decode().split()
+        at = end + 1 + int(size)
+        _, separator, message = objects[end + 1:at].partition(b"\n\n")
+        if oid != sha or kind != "commit" or not separator or objects[at:at + 1] != b"\n":
+            raise ValueError("Cannot confirm commit bytes")
+        messages.append(message.decode("utf-8"))
+        at += 1
+    return messages

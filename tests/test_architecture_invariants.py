@@ -1409,7 +1409,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trace_record", "ledger_measurements", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
-    **_domain("orchestrator", "promises", "limit_choice", "repair_questions", "repair_start", "start_repairs", "owner_questions", "question_card", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
+    **_domain("orchestrator", "promises", "limit_choice", "repair_questions", "told_about_hidden_text", "repair_start", "start_repairs", "owner_questions", "question_card", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
               "build_record", "private_examples", "prior_privacy", "one_rule", "landed_record", "private_terms", "private_addresses", "decision_edges", "switch_list", "each_on_its_own", "board_turns", "review_record", "review_history", "checks_record", "any_finished_card", "worker_results", "define_publication", "plan_choice", "plan_receipt", "plan_receipt_stages", "plan_record", "plan_newer", "plan_typed", "plan_change", "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs", "code_check_build_count",

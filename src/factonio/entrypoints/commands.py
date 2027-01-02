@@ -525,6 +525,9 @@ def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
         limit=args.limit if args.limit is not None else 50,
     )
     payload["decisions"] = with_assignments(payload["decisions"])
+    if in_worker_context():
+        from ..trail.readers import local_reply
+        payload["decisions"] = [local_reply(row, row["workstream"]) for row in payload["decisions"]]
     emit_rendered(
         payload, as_json, args.markdown, lambda p: render_trail_markdown(p["decisions"]), render_trail_summary_text
     )

@@ -113,9 +113,10 @@ def _promise(unit: str | None, tasks: list[dict[str, Any]], runs: dict[str, Any]
     proposed = rules.promise_digest(after)
     if proposed == digest:
         raise Changed("There is no longer a changed promise to approve.")
-    original, shown = public_promise(before), public_promise(after)
-    if not original or not shown:
+    pair = public_promise(before, after, digest)
+    if not pair:
         raise Changed(PRIVATE_PROMISE)
+    original, shown = pair
     return {"unit": unit, "card_id": card_id, "block": block["id"], "wait": private_digest(block),
             "run_id": rules.newest_run_id(runs.get(card_id)), "original": digest,
             "proposed": proposed, "before": original, "promise": shown}

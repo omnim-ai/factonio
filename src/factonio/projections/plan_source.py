@@ -41,6 +41,19 @@ def recorded_definition(event: Event) -> Definition:
     return decode_definition((doc.text or "").encode())
 
 
+def promise_mark(submission: Event, definition: Definition) -> str:
+    from ..ledger.events import valid_mark
+    from ..ledger.plans import before_marks
+    from ..verification.retry_assessment import promise_digest
+
+    if before_marks(submission):
+        return promise_digest(definition)
+    mark = submission.data.get("promise_mark")
+    if not isinstance(mark, str) or not valid_mark(mark):
+        raise ValueError("The original promise cannot be compared. Request a fresh plan.")
+    return mark
+
+
 def _checkpoint(repo: Mapping[str, Any], choices: tuple[OwnerChoice, ...]) -> Checkpoint:
     setting = stored_plan_approval(repo)
     if setting.policy == PLAN_APPROVAL_INVALID:
@@ -107,10 +120,12 @@ def observe_plan(repo: Mapping[str, Any], workstream: str, events: list[Event]) 
     if names is None or any(references_scenario(doc.text or "", names) for doc in docs):
         return Plan(target, NotReady("The plan cannot be shared safely. Ask for a new Define result."), checkpoint=checkpoint)
     from ..verification.definition import unit_acceptance_view
-    from ..verification.retry_assessment import promise_digest, promise_text
+    from ..verification.retry_assessment import promise_text
 
-    text = recorded_document(workstream, "definition.json", data["documents"]["definition.json"]).text or ""
+    digest = data["documents"]["definition.json"]
+    text = recorded_document(workstream, "definition.json", digest).text or ""
     definition = decode_definition(text.encode())
     return Plan(target, producer, docs, names, checkpoint, data["version"], record.adoption is not None, data["has_ui"],
-                definition_text=text, units=tuple(u.id for u in definition.units), promise=promise_text(definition), lost_revision=record.lost_revision,
-                promise_digest=promise_digest(definition), acceptance_for=lambda unit: unit_acceptance_view(definition, unit))
+                definition_text=text, definition_digest=digest, units=tuple(u.id for u in definition.units),
+                promise=promise_text(definition), lost_revision=record.lost_revision,
+                promise_digest=promise_mark(subject, definition), acceptance_for=lambda unit: unit_acceptance_view(definition, unit))

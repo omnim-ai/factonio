@@ -309,13 +309,23 @@ def keep_wait(stream: str, board: Optional[str], card: Mapping[str, Any], repeat
 PRIVATE_PROMISE = "The changed promise cannot be shown in full. Remove private details before requesting approval."
 
 
-def public_promise(spec: Definition) -> str | None:
-    """Scenario references still refuse a request. The original promise has its own keyed digest."""
+def public_promise(before: Definition, after: Definition, digest: str) -> tuple[str, str] | None:
+    """Only an unchanged outcome may be hidden on both sides. Prove it against the original mark."""
+    from dataclasses import replace
     from ..foundation.private_text import for_record
-    from ..foundation.vocabulary import WITHHELD_BARRIER
 
-    shown = for_record(promise_text(spec))
-    return None if shown == WITHHELD_BARRIER else str(shown)
+    hidden = {c.id: c.outcome for c in after.criteria if for_record(c.outcome) != c.outcome}
+    if not hidden.keys() <= {c.id for c in before.criteria}:
+        return None
+    # Substituting a different private value (even one with the same visible copy) must fail.
+    prior = replace(before, criteria=tuple(replace(c, outcome=hidden.get(c.id, c.outcome)) for c in before.criteria))
+    if promise_digest(prior) != digest:
+        return None
+    visible = replace(after, criteria=tuple(replace(c, outcome=for_record(c.outcome)) for c in after.criteria))
+    original, proposed = promise_text(before), promise_text(visible)
+    if for_record(original) != original or for_record(proposed) != proposed or original == proposed:
+        return None
+    return original, proposed
 
 
 def promise_change_allowed(card_id: str, workstream: str, unit: Optional[str],

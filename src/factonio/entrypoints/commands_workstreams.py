@@ -163,6 +163,8 @@ def handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
         emit_json(res)
         return
     print(f"Started {res['mode']} workstream {res['workstream']} on {res['repo']}")
+    if res.get("message"):
+        print(res["message"])
     print(f"  Card: {res['task_id']} ({res['phase']}, skill {res['skill']})")
     if res.get("unit"):
         print(f"  Unit: {res['unit']}")

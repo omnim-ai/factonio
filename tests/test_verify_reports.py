@@ -1717,6 +1717,8 @@ class TestReviewCorrectionThroughCards(unittest.TestCase):
 
     @staticmethod
     def _hook(stack: contextlib.ExitStack) -> Any:
+        # The correction board supplies SHA_2, not a Git object.
+        stack.enter_context(mock.patch("factonio.repos.push_messages.build_problem", return_value=None))
         return TestVerifyHandoffThroughTheHook()._hook(stack)
 
     def test_review_correction_new_code_check_cards_require_checked_evidence_and_a_cause_per_blocker(self):

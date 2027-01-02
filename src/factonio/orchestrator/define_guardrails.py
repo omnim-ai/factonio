@@ -90,6 +90,22 @@ _cached_define_card = functools.lru_cache(maxsize=64)(_read_define_card)
 clear_define_card_cache = _cached_define_card.cache_clear
 
 
+def _unreadable_change(card: DefineCard, definition: Definition) -> bool:
+    from .. import ledger
+    from ..ledger.plans import amendment_request, governing_plan
+    from .run_documents import recorded_promise
+
+    if not card.amendment or not card.amendment.digest or promise_digest(definition) == card.amendment.digest:
+        return False
+    events = ledger.read(card.workstream)
+    request = amendment_request(events, card.card_id)
+    prior = governing_plan(events[:request.n - 1]).submission if request else None
+    if not prior:
+        return True
+    before, digest = recorded_promise(prior)
+    return digest != card.amendment.digest or public_promise(before, definition, digest) is None
+
+
 def private_promise_refusal(card_id: str) -> Optional[str]:
     """Do not let an amendment stop on a question the owner cannot read. Leaves the cached Card to the guards that own it."""
     card = _read_define_card(str(resolve_kanban_db_path()), card_id)
@@ -98,7 +114,7 @@ def private_promise_refusal(card_id: str) -> Optional[str]:
             _, definition = read_definition(card.primary_path.parent)
         except DefinitionRefused:
             return PRIVATE_PROMISE
-        if promise_digest(definition) != card.amendment.digest and public_promise(definition) is None:
+        if _unreadable_change(card, definition):
             return PRIVATE_PROMISE
     return None
 
@@ -137,8 +153,6 @@ def _document_failures(card: DefineCard, state: HandoffState) -> list[str]:
     if not definition:
         return [state.problem or "definition.json is missing or empty."]
     failures = promise_changed_failures(card.amendment_stamped, card.amendment, definition, approved=state.promise_approved)
-    if failures and public_promise(definition) is None:
-        return ["promise_changed: " + PRIVATE_PROMISE]
     for needed, field in ((card.mode == "bug", "regression"), (card.escaped, "gap_analysis"),
                           (card.arena == "judge", "synthesis")):
         if needed and not getattr(definition, field):
@@ -222,6 +236,8 @@ def read_handoff_state(card: DefineCard) -> HandoffState:
         text, definition = read_definition(card.primary_path.parent)
     except DefinitionRefused as exc:
         return HandoffState(problem=str(exc), scenario_entries=entries)
+    if _unreadable_change(card, definition):
+        return HandoffState(problem="promise_changed: " + PRIVATE_PROMISE, scenario_entries=entries)
     approved = promise_change_allowed(card.card_id, card.workstream, card.unit, card.amendment, definition)
     return HandoffState(text, definition, scenario_entries=entries, promise_approved=approved)
 

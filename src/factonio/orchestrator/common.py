@@ -19,6 +19,12 @@ from ..foundation.vocabulary import StateUnknown
 from ..verification.panel import parse_unit_slug, unit_slug_anywhere
 
 
+def hidden_notice(*fields: tuple[str, Any, Any]) -> dict[str, str]:
+    """Use only fixed field labels, never an excerpt from either value."""
+    changed = [label for label, original, shown in fields if original != shown]
+    return {"message": f"Factonio hid private text in {', '.join(changed)}."} if changed else {}
+
+
 class OtherBoard(StateUnknown):
     """This Workstream lives on another board. Nothing is wrong: its own board's turn looks after it."""
 

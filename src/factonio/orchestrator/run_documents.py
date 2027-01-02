@@ -196,11 +196,20 @@ def before_request(repo: Mapping[str, Any], stream: str, key: str) -> Plan:
 def restore_draft(plan: Plan) -> None:
     """A revision starts from the checked bytes, even if somebody has edited the output paths."""
     from ..config.config import run_data_dir
-    from ..foundation.run_files import replace_public_documents
+    from ..foundation.run_files import read_public_document, replace_public_documents
 
-    if not plan.definition_text:
-        raise ValueError("The plan has no recorded definition.json.")
-    replace_public_documents(run_data_dir(plan.target.workstream), {"definition.json": plan.definition_text}, lambda: True)
+    def original(text: str) -> bool:
+        data = text.encode()
+        return hashlib.sha256(seal(data, private_digest(data), name="definition.json")).hexdigest() == plan.definition_digest
+
+    directory = run_data_dir(plan.target.workstream)
+    if plan.definition_text and original(plan.definition_text):
+        replace_public_documents(directory, {"definition.json": plan.definition_text}, lambda: True)
+        return
+    # A masked version cannot restore the draft. Only the exact original can stay in place.
+    draft, _ = read_public_document(directory, "definition.json")
+    if not draft or not original(draft):
+        raise ValueError("Restore the original definition.json before starting the revision.")
 
 
 def amendment_source(repo: Mapping[str, Any], stream: str, key: str | None, board: str | None) -> Plan:
@@ -250,16 +259,10 @@ def original_promise(events: list[ledger.Event], request: ledger.Event) -> str |
 
 
 def recorded_promise(submission: ledger.Event) -> tuple[Definition, str]:
-    from ..projections.plan_source import recorded_definition
-    from ..verification.retry_assessment import promise_digest
+    from ..projections.plan_source import promise_mark, recorded_definition
 
     definition = recorded_definition(submission)
-    if ledger.plans.before_marks(submission):
-        return definition, promise_digest(definition)
-    mark = submission.data.get("promise_mark")
-    if not isinstance(mark, str) or not ledger.events.valid_mark(mark):
-        raise ValueError("The original promise cannot be compared. Request a fresh plan.")
-    return definition, mark
+    return definition, promise_mark(submission, definition)
 
 
 def _contract_side(stream: str, submission: ledger.Event | None) -> Gap | Version:

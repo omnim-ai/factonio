@@ -255,6 +255,8 @@ def _emit(result: dict[str, Any], as_json: bool, text: Optional[str]) -> None:
         emit_json({"ok": True, **result})
     elif text is not None:
         print(text)
+        if result.get("message"):
+            print(result["message"])
 
 
 def _change(args: Any, as_json: bool, display: TextIO) -> None:

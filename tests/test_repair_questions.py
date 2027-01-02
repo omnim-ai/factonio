@@ -66,6 +66,31 @@ class TestRepairHandoff(LimitCase):
         self.assertEqual([e.data["outcome"] for e in ledger.read(j.id) if e.type == "action.settled"
                           and e.data.get("result", {}).get("card_id") == card], ["done"])
 
+    def test_amendment_with_private_text_must_be_rewritten_before_blocking(self):
+        w, j = self.at_limit("feature")
+        self.assertEqual(self.pressed(w, w.offers(j.id, "limit")["another approach"])[0], 201)
+        card = j.ready("define").id
+        w.claim(card)
+        private = "app.VALUE is DB_PASSWORD=Kx9fWq7mZtPv2"
+        j.edit_plan("app.VALUE is 2.", private)
+        self.assertIn("Remove private details", j.hand_off(card)["error"])
+        self.assertTrue(w.work(card, "factonio_request_intervention", kind="blocker", headline="Change the goal?",
+                               why="It is computed.")["ok"])
+        for _ in range(3):
+            refusal = w.work(card, "kanban_block", reason="Change the goal?", kind="needs_input")
+            self.assertIn("Remove private details", refusal["error"])
+            self.assertNotIn(private, str(refusal))
+        self.assertEqual(w.card(card).status, "running")
+        self.assertFalse(w.offers(j.id, "promise"))
+        self.assertNotIn(private, str(ledger.read(j.id)))
+        j.edit_plan(private, "app.VALUE is 3.")
+        with mock.patch.object(ledger, "append", side_effect=ledger.LedgerUnavailable("Lost handoff")):
+            self.assertTrue(w.work(card, "kanban_block", reason="Change the goal?", kind="needs_input")["ok"])
+        for _ in range(2):
+            w.tick()
+        self.assertEqual(set(w.offers(j.id, "promise")), {"approve", "keep"})
+        self.assertEqual([about for _, about in w.waiting()].count("promise"), 1)
+
     def test_amendment_with_a_local_path_can_ask_about_a_changed_promise(self):
         w, j = self.at_limit("feature")
         self.assertEqual(self.pressed(w, w.offers(j.id, "limit")["another approach"])[0], 201)
