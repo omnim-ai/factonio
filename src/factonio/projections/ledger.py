@@ -359,7 +359,7 @@ def strip_terminal_controls(text: str) -> str:
 
 
 def reader_item(item: dict[str, Any]) -> dict[str, Any]:
-    """Project one classified item, before searching it. Keep the protocol and IDs intact."""
+    """Project one classified item, before searching it. Keep the protocol intact; a real Card id passes as it is."""
     from ..trail.readers import local_reply
 
     def terminal(node: Any) -> Any:
@@ -371,7 +371,7 @@ def reader_item(item: dict[str, Any]) -> dict[str, Any]:
             return [terminal(v) for v in node]
         return node
 
-    fields = ("code", "canonical_code", "label", "actor", "why", "phase", "repo", "result", "result_label", "evidence")
+    fields = ("code", "canonical_code", "label", "actor", "why", "phase", "repo", "result", "result_label", "evidence", "card_id")
     values = local_reply([item[k] for k in fields], item["workstream"])
     return {**item, **dict(zip(fields, terminal(values), strict=True))}
 

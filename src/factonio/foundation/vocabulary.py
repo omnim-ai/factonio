@@ -16,6 +16,7 @@ from types import MappingProxyType
 from typing import Any, Optional
 
 from .private_text import (
+    names_a_scenario_path,
     ANSI_ESCAPE_RE as _ANSI_ESCAPE_RE, ANSI_SYNTAX as _ANSI_SYNTAX, replacement as _replacement,
     INVISIBLE_CODE_POINTS as INVISIBLE_CODE_POINTS, HOLDOUT_REDACTED as HOLDOUT_REDACTED,
     REDACTED_PATH as REDACTED_PATH, WITHHELD_BARRIER as WITHHELD_BARRIER, MARK,
@@ -526,7 +527,7 @@ def contains_holdout_reference(text: Any) -> bool:
     """Test a directory reference, not the word alone or an already withheld field. A recorded receipt that still has the
     retired flag is refused too: nothing checks that flag any more."""
     s = str(text or "")
-    return s != WITHHELD_BARRIER and (RETIRED_FLAG in s or for_record(s) == WITHHELD_BARRIER)
+    return s != WITHHELD_BARRIER and (RETIRED_FLAG in s or names_a_scenario_path(s))
 
 
 _ASCII_CONTROLS_TO_SPACE = {cp: " " for cp in (*range(0x20), 0x7F)}

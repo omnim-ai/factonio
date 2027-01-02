@@ -2,6 +2,7 @@
 
 import json
 import re
+from functools import lru_cache
 from collections.abc import Callable, Collection, Iterator, Sequence
 from typing import Any
 from unicodedata import normalize
@@ -41,6 +42,7 @@ def replacement(ch: str, keep: frozenset) -> str | None:
     return ch
 
 
+@lru_cache(maxsize=1 << 12)
 def folded_character(ch: str, keep_ansi: bool) -> str:
     return normalize("NFKC", replacement(ch, ANSI_SYNTAX if keep_ansi else frozenset()) or "")
 
@@ -75,6 +77,11 @@ _HINT = _SECRET | _MAYBE | set("hook hooks webhook webhooks reset invite invitat
 _FOLDER = re.compile(r"/@fs/|/(?:home|Users)/(?!(?:\d+|[\da-f-]{36}|[:{][^/]*)/)[^/?#]+/|/Volumes/|/var/folders/|\b[A-Za-z]:[/\\]|(?i:\.hermes|hermes[_-]home|plugin-data)")
 
 
+@lru_cache(maxsize=1 << 10)
+def _escape(text: str) -> str:
+    return decoded(text)
+
+
 def decoded(text: str) -> str:
     for _ in range(5):
         if '%' not in text or (plain := unquote(text)) == text:
@@ -83,8 +90,13 @@ def decoded(text: str) -> str:
     return text.replace(r"\/", "/")
 
 
-def _words(name: str) -> set[str]:
-    return {_MANY.get(w.lower(), w.lower()) for w in re.split(r"[-_.]|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", name)}
+def _words(name: str) -> frozenset[str]:
+    return _split(name) if len(name) <= 200 else _split.__wrapped__(name)
+
+
+@lru_cache(maxsize=1 << 13)
+def _split(name: str) -> frozenset[str]:
+    return frozenset({_MANY.get(w.lower(), w.lower()) for w in re.split(r"[-_.]|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", name)})
 
 
 def _random(value: str, hinted: bool) -> bool:
@@ -119,7 +131,7 @@ def _secret_field(name: str, value: str) -> bool:
     return bool(_strong(words) or words & _MAYBE and (_one_time_code(value) or _random(value, True)) or _random(value, False))
 
 
-def _strong(words: set[str]) -> bool:
+def _strong(words: frozenset[str]) -> bool:
     return bool(words & _SECRET or "authorization" in words or "key" in words and words & {"api", "private", "access"}
                 or any(w.endswith(_ENDS) for w in words))
 
@@ -208,7 +220,7 @@ def _rewrite(view: _View, pattern: re.Pattern[str]) -> _View:
         out.append(text[at:start])
         indices.extend(positions[at:start])
         if pattern is _ESCAPE:
-            part = decoded(match[0])
+            part = _escape(match[0])
             out.append(part)
             indices.extend([(positions[start][0], positions[end - 1][1])] * len(part))
         at = end
@@ -245,22 +257,28 @@ def _views(text: str) -> Iterator[_View]:
     positions = [(i, i + 1) for i in range(len(text))]
     seen = {text}
     # A control can split a percent escape, or be encoded itself. Check both orders. A rare line break can also begin a line of its own.
-    for start, ansi in ((t, a) for t in dict.fromkeys((text, text.translate(_BREAKS))) for a in (None, False, True)):
-        view: _View = (start, positions)
-        for _ in range(6):
-            if ansi is not None and not (view[0].isascii() and view[0].isprintable()):
-                view = _fold(view, ansi)
-            if view[0] not in seen:
-                seen.add(view[0])
-                yield view
-            if (plain := _rewrite(view, _ESCAPE)) is view:
-                break
-            view = plain
+    for start in dict.fromkeys((text, text.translate(_BREAKS))):
+        for ansi in (None, False, True):
+            view: _View = (start, positions)
+            unusual = False
+            for _ in range(6):
+                if not (view[0].isascii() and view[0].isprintable()):
+                    unusual = True
+                    if ansi is not None:
+                        view = _fold(view, ansi)
+                if view[0] not in seen:
+                    seen.add(view[0])
+                    yield view
+                if (plain := _rewrite(view, _ESCAPE)) is view:
+                    break
+                view = plain
+            if not unusual:
+                break  # nothing to fold on the way, so the other orders read the same
 
 
 _QUOTE = "|".join(rf"{q}(?:[^\\{q}\r\n]|\\.)*+{q}?" for q in "\"'`")
 # A word, a quoted text, and a quoted text inside JSON that is itself a text.
-_VALUE = re.compile(rf'''(?:{_QUOTE}|\\+"(?:(?!\\+")[^\r\n])*+(?:\\+")?|[^\s"'`<>()[\]{{}},;]{{1,1000}})''')
+_VALUE = re.compile(rf'''(?:{_QUOTE}|\\+"(?:(?!\\+")[^\r\n])*+(?:\\+")?|[^\s"'`<>()[\]{{}},;]{{1,256}})''')
 _REST = re.compile(r'''[^\s"'`<>()[\]{},;]*''')  # a longer word is judged by its start and goes as a whole
 _BLOCK = re.compile(r"[|>][+-]?\d?[ \t]*\r?\n(?:[ \t]+[^\n]*(?:\n|\Z))+")  # YAML: the indented lines are the value
 _AUTH = re.compile(r"(?i)(?:bearer|basic|token)\b[ \t]+")
@@ -325,7 +343,7 @@ def _told(m: re.Match[str], plain: str) -> bool:
 
 def _shell_word(text: str, v: re.Match[str]) -> int:
     """Where the word ends: a shell joins `a"b c"` and `'a'\\''b c'` into one."""
-    rest = _REST.match(text, v.end()) if len(v[0]) == 1000 and v[0][0] not in "\"'`\\" else None
+    rest = _REST.match(text, v.end()) if len(v[0]) == 256 and v[0][0] not in "\"'`\\" else None
     end = rest.end() if rest else v.end()
     while more := re.compile(r"""\\(['"])(?=\1)|(?=["'])""").match(text, end):
         quote = re.compile(_QUOTE).match(text, more.end())
@@ -357,8 +375,17 @@ def _field_value(m: re.Match[str], v: re.Match[str], plain: str) -> bool:
 _SCENARIO = re.compile(r"(?<!\w)" + HOLDOUT_PATH_RE.pattern + r"|(?:(?<![\w:/.~-])[~/]|(?<![\w/-])runs/)[^\s\"'`]*/holdouts?(?![\w./-])", re.I)
 
 
+def _in_directory(text: str) -> bool:
+    return _SCENARIO.search(re.sub(r"\s+", " ", text)) is not None
+
+
+def names_a_scenario_path(text: str) -> bool:
+    """Whether `for_record` would withhold the whole text, without working out the rest of its answer."""
+    return any(_in_directory(view) for view, _ in _views(text))
+
+
 def _classify(text: str, scans: tuple[re.Pattern[str], re.Pattern[str]], folders: Sequence[str], scenario: re.Pattern[str] | None) -> Iterator[_Span]:
-    if _SCENARIO.search(re.sub(r"\s+", " ", text)) or scenario and scenario.search(normalize("NFKC", text).casefold()):
+    if _in_directory(text) or scenario and scenario.search(normalize("NFKC", text).casefold()):
         yield 0, len(text), "scenario"
         return
     yield from ((*m.span(), "path") for m in scans[1].finditer(text) if not _COMMON.match(m[0]))
@@ -381,18 +408,38 @@ def _classify(text: str, scans: tuple[re.Pattern[str], re.Pattern[str]], folders
             yield m.start(), m.end(), "secret"
 
 
+_BLANK, _COUNT = r"\s*", r"[\d.,_ eE+-]*"  # what may stay under the name of a secret: a report can keep its numbers as text
+
+
+def _worded(data: Any) -> dict[int, set[str]]:
+    """For every list and object in ``data``: which of the two patterns some text in it does not match."""
+    inside = lambda item: list(item.values() if isinstance(item, dict) else item)
+    every = [data] if isinstance(data, (dict, list)) else []
+    for item in every:
+        every += [child for child in inside(item) if isinstance(child, (dict, list))]
+    found: dict[int, set[str]] = {}
+    for item in reversed(every):
+        found[id(item)] = {p for child in inside(item) for p in (found[id(child)] if isinstance(child, (dict, list)) else (_BLANK, _COUNT))
+                           if isinstance(child, (dict, list)) or isinstance(child, str) and not re.fullmatch(p, child)}
+    return found
+
+
 def _listed(text: str) -> Iterator[tuple[int, int]]:
     """In a text that is JSON, a list or an object can follow the name of a secret: where the strings in it stand."""
     try:
         data = json.loads(text) if text.lstrip()[:1] in ("{", "[") else None
     except (ValueError, RecursionError):
         return
+    worded = _worded(data)
     found: set[str] = set()
     todo = [(data, False)]
     while todo:
         item, secret = todo.pop()
         if isinstance(item, dict):
-            todo += [(child, secret or (key.lower() == "pass" or not isinstance(child, str)) and _under(key, child)) for key, child in item.items()]
+            for key, child in item.items():
+                holds = _holds(key) if isinstance(child, (dict, list)) and not secret else None
+                todo.append((child, secret or key.lower() == "pass" and isinstance(child, str) and _under(key, child)
+                             or holds is not None and holds in worded[id(child)]))
         elif isinstance(item, list):
             todo += [(child, secret) for child in item]
         elif secret and isinstance(item, str) and item.strip():
@@ -410,30 +457,45 @@ def _masked(text: str, cuts: bytearray) -> str:
     return "".join(pieces) + text[at:]
 
 
-def _project(value: Any, names: Collection[str] | None, roots: Collection[str] | None, outside: bool) -> Any:
-    folders = [rf"{re.escape(f.rstrip('/'))}(?![\w.-])" for f in roots or () if f]
-    scans = _scanners(folders if roots is not None else ["/"])
-    if roots is None:
-        folders = [r"^/"]  # An absolute parameter, not the slash in an ordinary web address.
-    cases = {normalize("NFKC", t).casefold() for name in names or () for t, _ in _views(name) if t.strip()}
-    scenario = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, cases)) + r")(?!\w)") if cases else None
+class _Rule:
+    """What one kind of reader may see. Most strings of a page are the same few field names, states and ids, so the answer for a short
+    text is remembered: a page asks for hundreds of thousands of them."""
 
-    def clean(text: str) -> str:
-        if names is None:
-            return WITHHELD_BARRIER
+    def __init__(self, names: frozenset[str], roots: frozenset[str] | None, outside: bool) -> None:
+        self.folders = [rf"{re.escape(f.rstrip('/'))}(?![\w.-])" for f in sorted(roots or ()) if f]
+        self.scans = _scanners(self.folders if roots is not None else ["/"])
+        if roots is None:
+            self.folders = [r"^/"]  # An absolute parameter, not the slash in an ordinary web address.
+        cases = {normalize("NFKC", t).casefold() for name in names for t, _ in _views(name) if t.strip()}
+        self.scenario = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, cases)) + r")(?!\w)") if cases else None
+        self.outside = outside
+        self.short = lru_cache(maxsize=1 << 13)(self.read)
+
+    def clean(self, text: str) -> str:
+        return self.short(text) if len(text) <= 200 else self.read(text)
+
+    def read(self, text: str) -> str:
         cuts = bytearray(len(text))
         for a, b in _listed(text):
             cuts[a:b] = b"x" * (b - a)
         for view, positions in _views(text):
-            for a, b, kind in _classify(view, scans, folders, scenario):
+            for a, b, kind in _classify(view, self.scans, self.folders, self.scenario):
                 if kind == "scenario":
                     return WITHHELD_BARRIER
-                if kind == "secret" or outside:
+                if kind == "secret" or self.outside:
                     if positions:
                         a, b = positions[a][0], positions[b - 1][1]
                     cuts[a:b] = b"x" * (b - a)
-        return _masked(text, cuts)
-    return _walk(value, clean)
+        return _masked(text, cuts) if any(cuts) else text[:]  # a plain string, also for a subclass
+
+
+_rule = lru_cache(maxsize=16)(_Rule)
+
+
+def _project(value: Any, names: Collection[str] | None, roots: Collection[str] | None, outside: bool) -> Any:
+    if names is None:
+        return _walk(value, lambda text: WITHHELD_BARRIER)
+    return _walk(value, _rule(frozenset(names), None if roots is None else frozenset(roots), outside).clean)
 
 
 def _argument(words: list[Any], i: int, clean: Callable[[str], str]) -> bool:
@@ -449,23 +511,34 @@ def _singular(name: str) -> str:
     return re.sub(r"(?i)(token|key|cookie)s$", r"\1", name)
 
 
+@lru_cache(maxsize=1 << 12)
+def _holds(key: str) -> str | None:
+    """What may stay in a list or an object under ``key``, when that is the name of a secret: nothing but spaces, or the numbers of a
+    report that keeps them as text."""
+    if key.lower() == "authorization" or not any(_named(_singular(name), "") for name, _ in _views(key)):
+        return None
+    return _COUNT if key.lower().endswith("tokens") else _BLANK
+
+
+@lru_cache(maxsize=1 << 12)
+def _ordinary(key: str) -> bool:
+    """Whether no value at all makes a secret of the field ``key``."""
+    return key.lower() != "pass" and not any(_may_name(n) for name, _ in _views(key) for n in (name, _singular(name)))
+
+
 def _under(key: str, child: Any) -> bool:
     """Whether everything under ``key`` is secret. In data the name decides for several too: `tokens`, `keys`. Counts stay, and so does
     data under `authorization`: it says who allowed something, while a header is text."""
+    if child is None or isinstance(child, bool) or _ordinary(key):
+        return False
     if isinstance(child, str):
         if key.lower() == "pass":  # in prose this word counts tests
             return _chosen(child) and not re.search(r"\s", child)
         return any(_named(name if re.fullmatch(r"[\d.,_ ]+", child) else _singular(name), child) for name, _ in _views(key))
-    if not isinstance(child, (dict, list)) or key.lower() == "authorization":
+    if not isinstance(child, (dict, list)):
         return type(child) in (int, float) and bool(_words(key) & {"otp", "password", "passwd", "pwd"}) and _named(key, str(child))
-    counts = key.lower().endswith("tokens")  # a report can keep its numbers as text
-    return _worded(child, r"[\d.,_ eE+-]*" if counts else r"\s*") and any(_named(_singular(name), "") for name, _ in _views(key))
-
-
-def _worded(item: Any, ordinary: str) -> bool:
-    if isinstance(item, (dict, list)):
-        return any(_worded(child, ordinary) for child in (item.values() if isinstance(item, dict) else item))
-    return isinstance(item, str) and not re.fullmatch(ordinary, item)
+    holds = _holds(key)
+    return holds is not None and holds in _worded(child)[id(child)]
 
 
 def _walk(item: Any, clean: Callable[[str], str], secret: bool = False) -> Any:

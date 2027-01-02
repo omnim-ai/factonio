@@ -171,12 +171,19 @@ class TestPrivateAddresses(unittest.TestCase):
                 self.assertEqual(set(readers(text).values()), {WITHHELD_BARRIER})
 
     def test_a_long_text_takes_no_longer_than_its_length(self) -> None:
-        for part in ("https://a.test/", "aB3", "%25", "?token=", "&key=", "hooks.slack.com/", "webhook/", "https%3A%2F%2F", "#", "a.b/"):
-            text = part * (400_000 // len(part))
-            with self.subTest(part=part):
+        """Four times the text takes about four times as long, on any machine. With the square of the length it would be sixteen times."""
+        def seconds(text: str) -> float:
+            took = []
+            for _ in range(3):
                 start = time.perf_counter()
                 readers(text)
-                self.assertLess(time.perf_counter() - start, 6)
+                took.append(time.perf_counter() - start)
+            return max(min(took), .005)
+
+        for part in ("https://a.test/", "aB3", "%25", "?token=", "&key=", "hooks.slack.com/", "webhook/", "https%3A%2F%2F", "#", "a.b/", "key=", "code:",
+                     "\u200b", "\x1b[1m", "\u2028x"):
+            with self.subTest(part=part):
+                self.assertLess(seconds(part * (80_000 // len(part))) / seconds(part * (20_000 // len(part))), 9)
 
 
 if __name__ == "__main__":
