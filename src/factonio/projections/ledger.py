@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 from ..config.config import get_root_hermes_home_path, in_worker_context
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.private_text import HIDDEN
+from ..foundation.private_text import HIDDEN, one_read
 from ..foundation.vocabulary import (
     HOLDOUT_REDACTED, MECHANICAL_VERIFY_DECISIONS, WITHHELD_BARRIER, WITHHELD_SENSITIVE, contains_holdout_reference,
 )
@@ -410,6 +410,7 @@ def path_prefixes(registered: Mapping[str, Mapping[str, Any]]) -> list[str]:
     return found
 
 
+@one_read()
 def _items(histories: Histories, registered: Mapping[str, Mapping[str, Any]], preset: str = "all") -> list[Keyed]:
     out = []
     try:

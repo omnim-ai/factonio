@@ -473,7 +473,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   After owner status's store checks, one chunked Trail query and one hold Card query feed
   `verification.pause.settled_state`. The Card creation gate and the owner's pause and resume read the same rule. The
   detail reads the same batch for its row. Only when paused does it read owner status's `pause_fields`, for its
-  host-path-redacted `pause` summary. A Trail that cannot be read leaves both reads `200` with `paused: null`. A paused
+  `pause` summary without secrets or hidden scenarios. A Trail that cannot be read leaves both reads `200` with `paused: null`. A paused
   Workstream shows `Paused` in the status label slot.
 - `inbox.py` (`GET /v2/inbox`, `GET /status` `attention`) turns those same memoized Workstream views, the `repos.py`
   harness snapshot and the `trail --audit` flagged rows into attention items. A Workstream's `needs_you_count` is its

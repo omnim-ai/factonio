@@ -8,7 +8,7 @@ from typing import Any, Iterable
 
 from .. import ledger
 from ..config.config import resolve_repo_slug
-from ..foundation.vocabulary import RECALL_CATEGORIES
+from ..foundation.vocabulary import RECALL_CATEGORIES, one_read
 from .history import history_rows
 
 RECALL_DEFAULT_LIMIT = 12
@@ -61,6 +61,7 @@ def _category(row: Row, hits: list[str]) -> str | None:
     return "keyword" if hits or row["type"] == "decision.made" else None
 
 
+@one_read()
 def recall_decisions(*, repo: str | Iterable[str] | None = None, query: str | None = None,
                      exclude_workstream: str | None = None, limit: Any = RECALL_DEFAULT_LIMIT) -> Row:
     try:
