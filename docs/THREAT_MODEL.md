@@ -21,13 +21,17 @@ Factonio's own rules.
 
 **The filter does not recognize every secret. One it misses is saved and shown as typed, and can reach a public pull
 request.** It hides settings such as `DB_PASSWORD=…`, a line `password: …`, JSON with a field `password`, `--password …`,
-and passwords in addresses. It misses a password
+and passwords in addresses. It misses a password in these forms, and perhaps in others:
 
 - in a list item (`- password: …`) or a table row,
 - inside a sentence (`use the password: … here`, `see token=…, then go`, `my password is …`),
 - after `Bearer` when `Authorization:` does not stand before it,
 - in `curl -u name:…` and at the end of `htpasswd -b`,
-- in a JSON list (`"passwords": ["…"]`), in XML (`<password>…</password>`), or after a written-out `\n`,
+- in a JSON list (`"passwords": ["…"]`), in XML (`<password>…</password>`), or after a written-out `\n`. There it also misses known tokens such as `ghp_…`,
+- in a header given to a command (`curl -H 'password: …'`), and as `pwd=` or `otp=` in a web address,
+- after a lower-case name inside a command or a log line (`env token=… npm test`, `FAIL token=…: 403`),
+- in `mysql -p…`, `sshpass -p …` and `redis-cli -a …`,
+- with an invisible character inside a token, before Hermes 1.1.2,
 - that is short or an ordinary word, such as `--token abc`.
 
 Do not write real credentials into requests, notes, questions or reports.

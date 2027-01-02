@@ -99,4 +99,4 @@ Factonio no longer looks for secrets itself. It uses Hermes's filter, which leav
 - in a JSON list, in XML, or after a written-out `\n`,
 - that are short or ordinary words.
 
-So do not write real credentials into requests, notes or reports. The [threat model](THREAT_MODEL.md#trust-boundaries) has the full list.
+So do not write real credentials into requests, notes or reports. The [threat model](THREAT_MODEL.md#trust-boundaries) has a longer list.
