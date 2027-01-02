@@ -170,7 +170,7 @@ def registered_repo(slug: str) -> Optional[dict[str, Any]]:
 def scrub_public(value: Any, *, workstream: str | None = None) -> Any:
     """Keep responses JSON-safe, including legacy non-finite numbers and invalid Unicode."""
     try:
-        return _readers.local_reply(_vocabulary.json_value(value), workstream, check_actions=True)
+        return _readers.local_reply(_vocabulary.json_value(value), workstream, check_actions=True, page=True)
     except _readers.UnavailableAction as exc:
         raise HTTPException(status_code=503, detail={"code": "store_unavailable", "message": str(exc)}) from None
 

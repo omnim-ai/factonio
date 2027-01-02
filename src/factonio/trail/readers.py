@@ -59,7 +59,7 @@ def _check_operands(original: Any, shown: Any) -> None:
                 _check_operands(value, shown[key])
 
 
-def local_reply(value: Any, workstream: str | None, *, check_actions: bool = False) -> Any:
+def local_reply(value: Any, workstream: str | None, *, check_actions: bool = False, page: bool = False) -> Any:
     """Project a JSON reply as a whole; a nested value cannot escape its parent key or scope."""
     def streams(node: Any) -> set[str]:
         if isinstance(node, dict):
@@ -72,9 +72,11 @@ def local_reply(value: Any, workstream: str | None, *, check_actions: bool = Fal
         return set()
 
     names: set[str] = set()
-    # A page or a reply is complete with the names of all entries. A link in one folder blocks new work there, not every page.
+    # On the owner's page the names of all entries are enough: a link in one folder must not take every page away. An agent
+    # gets a reply only from a complete folder, except about a Card that is already there.
+    receipt = page or check_actions and isinstance(value, dict) and value.get("replayed") is True and bool(value.get("task_id"))
     for stream in {workstream} if workstream else streams(value):
-        current = scenario_names(stream, receipt=check_actions)
+        current = scenario_names(stream, receipt=receipt)
         if current is None:
             shown = for_reader(value, names=None)
             break
