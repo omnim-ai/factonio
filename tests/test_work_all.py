@@ -557,6 +557,12 @@ FAULT_JS = r"""window.held = []; window.refuse = null; globalThis.__fcRestFault 
   return window.holding ? new Promise(done => { const fault = globalThis.__fcRestFault; window.held.push([path, () => { globalThis.__fcRestFault = undefined; done(window.answer(path)); globalThis.__fcRestFault = fault; }]); }) : undefined; };
   window.answer = undefined; import('/__harness/mock-data.js').then(m => { window.answer = m.v2Fixture; });"""
 # Another profile comes in front, whose Workstreams are its own; the host asks again and keeps what it has cached meanwhile.
+# The scene counts back from now, and its 50th and 51st row are 20 hours apart: for 20 hours of every week a week would end exactly
+# between them. Its older rows move back until the two stand in the middle of a week, whenever this runs.
+MIDWEEK_JS = r"""const scene = globalThis.__fcV2Scene, all = scene.wkAll, HOUR = 3600000, WEEK = 168 * HOUR, now = Date.now();
+  const [a, b] = all().map(w => w.created_ms).sort((x, y) => y - x).slice(49, 51);
+  const by = ((a + b) / 2 - 96 * HOUR + WEEK / 2) % WEEK;  // 1 January 1970 was a Thursday, 96 hours before a Monday
+  scene.wkAll = () => all().map(w => (now - w.created_ms < 24 * HOUR ? w : { ...w, created_ms: w.created_ms - by }));"""
 SWITCH_JS = r"""if (window.mine === undefined) { const scene = globalThis.__fcV2Scene, all = scene.wkAll; window.mine = 'default';
     scene.wkAll = () => (window.mine === 'default' ? all() : all().slice(0, 60).map(w => ({ ...w, workstream: `${window.mine}-${w.workstream}` }))); }
   window.mine = '%s'; window.__fcSetProfile(window.mine); import('@hermes/plugin-sdk').then(sdk => sdk.useQueryClient().invalidateQueries({ queryKey: ['factonio'] }));"""
@@ -590,6 +596,7 @@ class TestPageInChromium(unittest.TestCase):
             """Active, with the replies of All under the test's hand."""
             page.goto(f"{base}/__harness/dashboard.html?tab=work&scene=work-all&visit={name}#/factonio?tab=work")
             page.settle(400)
+            do(MIDWEEK_JS)
             do(FAULT_JS)
 
         def find(text: str, ms: int = 450) -> Any:

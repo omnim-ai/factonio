@@ -210,6 +210,35 @@ class TestDecision(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(core.trail_refusal(self.wait, {**self.trail, "requests": rows}), "request_changed")
 
+    def test_only_a_proven_loop_can_be_specified_and_promoted(self):
+        old, claim, block, comment = self.board["events"]
+        for count in (2, 3):
+            wait = replace(self.wait, recurrences=count)
+            payload = dict(BLOCK, recurrences=count, limit=2)
+            loop = dict(block, kind="block_loop_detected", payload=payload)
+            task = dict(self.board["task"], status="triage", block_recurrences=count)
+            events = [old, claim, loop, comment]
+            board = dict(self.board, task=task, events=events)
+            self.assertIsNone(core.board_refusal(wait, board))
+            self.assertEqual(core.board_refusal(self.wait, board), "block_mismatch")
+            self.assertTrue(core.landing_allowed(wait, board, "todo"))
+            self.assertFalse(core.landing_allowed(wait, board, "ready"))
+            for bad in (dict(payload, limit=1), dict(payload, limit=2.0), dict(payload, kind="capability"),
+                        dict(payload, requested_kind="dependency"), BLOCK):
+                changed = dict(board, events=[old, claim, dict(loop, payload=bad), comment])
+                self.assertEqual(core.board_refusal(wait, changed), "block_mismatch")
+            grant = core.Grant("todo", 40)
+            specified = _event(40, "specified")
+            queued = dict(board, task=dict(task, status="todo"), events=[*events, specified])
+            self.assertTrue(core.released_event(wait, queued, grant))
+            self.assertTrue(core.promotion_allowed(wait, queued, grant, "ready"))
+            self.assertFalse(core.promotion_allowed(wait, queued, grant, "review"))
+            for wrong in (dict(specified, kind="unblocked"), dict(specified, payload={"changed_fields": ["title"]}),
+                          dict(specified, run_id=7), dict(specified, id=41)):
+                changed = dict(queued, events=[*events, wrong])
+                self.assertFalse(core.released_event(wait, changed, grant))
+                self.assertFalse(core.promotion_allowed(wait, changed, grant, "ready"))
+
     def test_landing_and_receipt_rules(self):
         old, claim, block, comment = self.board["events"]
         review = {**self.board, "events": [old, {**claim, "payload": {"run_id": 7, "source_status": "review"}},

@@ -23,7 +23,7 @@ Scope: moving an existing installation from the old Decision Trail (`trail.db`) 
    git -C "${HERMES_HOME:-$HOME/.hermes}/plugins/factonio" rev-parse HEAD
    ```
 
-   **If you use Factonio in a named profile,** the folder is `~/.hermes/profiles/<name>/plugins/factonio`, and every `hermes` command on this page needs `-p <name>`. Each profile has its own copy of Factonio, so update all of them. They share one history, so you switch once.
+   **If you use Factonio in a named profile,** the folder is `~/.hermes/profiles/<name>/plugins/factonio`, and every `hermes` command on this page needs `-p <name>`. Update every profile that has its own copy. Note the version of each, because they can differ. Leave out the `factonio` profile of the workers: it only links to yours. All profiles share one history, so you switch once.
 
 2. Finish open work and answer what waits for you. `hermes factonio status` lists the Cards. Put away what you no longer need with `hermes factonio archive <workstream>`.
 3. Close Hermes Desktop and stop the gateway with `hermes gateway stop`, so that no old process keeps writing. Do this for every profile that has Factonio.
@@ -56,7 +56,7 @@ You can go back as long as nothing has landed since the switch.
    hermes factonio ledger switch-back
    ```
 
-3. Install the version you noted. For v0.5.2 that is `1dd42ab2001653e820db777133d9358c82c7193e`. In a linked checkout, use `git switch --detach <old commit>` instead.
+3. Install the version you noted. For v0.5.2 that is `1dd42ab2001653e820db777133d9358c82c7193e`. Give every profile that has its own copy the version you noted for it. In a linked checkout, use `git switch --detach <old commit>` instead.
 
    ```bash
    hermes plugins install --force --enable --ref <old commit> https://github.com/omnim-ai/factonio
@@ -75,4 +75,4 @@ hermes plugins install --force --enable --ref <new commit> https://github.com/om
 
 ## Automatic updates
 
-Hermes updates plugins by itself. Hermes v0.23.0 or later holds this update until you approve it, because it adds a tool. `hermes --version` shows which one you have. An older one may install it without asking if you installed Factonio from Git. Factonio then starts no work and names the switch command, and nothing is lost.
+Hermes updates plugins by itself, but holds this update until you approve it, because it adds a tool. Factonio needs Hermes v0.23.0 or later, so update Hermes first. `hermes --version` shows which one you have.

@@ -58,7 +58,6 @@ def _due(stream: str, card: Any, card_id: str) -> tuple[str, dict[str, Any] | No
         request = amendment_request(events, card_id)
         if request and request.data["reason"] in DIGEST_REASONS:
             return "promise_change", repair_facts(stream, "promise_change", card_id, request.data["unit"], local=True)
-    if card["status"] == "blocked":
         from .worker_questions import worker_facts
 
         return "worker_question", worker_facts(stream, card_id)

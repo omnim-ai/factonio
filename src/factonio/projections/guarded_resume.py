@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any, Literal, Optional
 
 from ..foundation.vocabulary import WORKER_PROFILE
@@ -33,8 +33,8 @@ def _positive(value: Any) -> bool:
 
 
 @dataclass(frozen=True)
-class SavedWait:
-    """The original wait a saved, already authorized answer addressed. ``board`` is the real path of its `kanban.db`,
+class WorkerWait:
+    """The wait a worker question addresses. ``board`` is the real path of its `kanban.db`,
     ``generation`` its `store_kanban.board_mark` and ``device`` its ``st_dev``, all as saved with the answer.
     ``ValueError`` names a malformed field, never its value."""
 
@@ -47,20 +47,27 @@ class SavedWait:
     run_id: int
     request_id: str
     terms_digest: str
-    comment_id: int
+    recurrences: int = field(default=1, kw_only=True)
 
     def __post_init__(self) -> None:
-        for field in fields(self):
-            value = getattr(self, field.name)
+        for item in fields(self):
+            value = getattr(self, item.name)
             text = type(value) is str and bool(value.strip()) and "\0" not in value
-            if not (text if field.type == "str" else _positive(value)):
-                raise ValueError(f"{field.name}: malformed saved wait evidence")
+            if not (text if item.type == "str" else _positive(value)):
+                raise ValueError(f"{item.name}: malformed saved wait evidence")
+
+
+@dataclass(frozen=True)
+class SavedWait(WorkerWait):
+    """Only a wait with its answer on the Card can be released."""
+
+    comment_id: int
 
 
 @dataclass(frozen=True)
 class ResumeOutcome:
     """``released``: this attempt released the wait (``landing``: where Hermes put the Card, never that a worker
-    started; ``event_id``: its one ``unblocked`` event). ``refused``: this attempt changed nothing. ``unknown``: it may
+    started; ``event_id``: its one ``unblocked`` or ``specified`` event). ``refused``: this attempt changed nothing. ``unknown``: it may
     have released the wait, so it must not be retried automatically. The saved answer is untouched in every case."""
 
     state: Literal["released", "refused", "unknown"]
@@ -85,17 +92,17 @@ def terms_digest(request: iv.Request) -> str:
 # --- the board -------------------------------------------------------------------------------------------------------
 
 
-def _card_refusal(wait: SavedWait, task: Optional[Row], skills: Sequence[str]) -> Optional[str]:
+def _card_refusal(wait: WorkerWait, task: Optional[Row], skills: Sequence[str]) -> Optional[str]:
     if task is None or task["id"] != wait.card_id or task["workstream"] != wait.workstream:
         return "card_mismatch"
     if task["assignee"] != WORKER_PROFILE or not iv.factonio_card(skills):
         return "not_a_worker_card"
-    if task["status"] != "blocked" or task["block_kind"] != "needs_input":
+    if task["status"] not in ("blocked", "triage") or task["block_kind"] != "needs_input":
         return "not_waiting"
     return "card_active" if any(task[c] is not None for c in _IDLE_COLUMNS) else None
 
 
-def _run_refusal(wait: SavedWait, runs: Sequence[Row]) -> Optional[str]:
+def _run_refusal(wait: WorkerWait, runs: Sequence[Row]) -> Optional[str]:
     """The wait's run is the Card's newest and ended blocked, and no run of the Card is open."""
     if not runs or runs[-1]["id"] != wait.run_id or any(not _positive(r["ended_at"]) for r in runs):
         return "run_mismatch"
@@ -108,17 +115,24 @@ def _one(events: Sequence[Row], kind: str, run_id: int) -> Optional[Row]:
     return found[0] if len(found) == 1 and isinstance(found[0]["payload"], Mapping) else None
 
 
-def _block(wait: SavedWait, events: Sequence[Row]) -> Optional[Row]:
-    """The payload of the wait's own ``blocked`` event: the only one of its run, after that run's only claim, shaped
-    exactly as a worker's ``needs_input`` block (a reclassified or rerouted one carries other keys)."""
-    block, claim = _one(events, "blocked", wait.run_id), _one(events, "claimed", wait.run_id)
-    if block is None or claim is None or not claim["id"] < block["id"] == wait.block_event_id:
+def _block(wait: WorkerWait, events: Sequence[Row]) -> Optional[Row]:
+    """One direct needs-input stop after the run's only claim. All qualified hosts route at two."""
+    blocks = [e for e in events if e["kind"] in iv.BLOCK_KINDS and e["run_id"] == wait.run_id]
+    claim = _one(events, "claimed", wait.run_id)
+    if len(blocks) != 1 or claim is None or not claim["id"] < blocks[0]["id"] == wait.block_event_id:
         return None
-    payload: Row = block["payload"]
+    payload = blocks[0]["payload"]
+    if not isinstance(payload, Mapping) or type(payload.get("recurrences")) is not int or payload["recurrences"] != wait.recurrences:
+        return None
+    if blocks[0]["kind"] == "block_loop_detected":
+        if (set(payload) != _BLOCK_PAYLOAD | {"limit"} or type(payload["limit"]) is not int
+                or payload["limit"] != 2 or payload["recurrences"] < payload["limit"]):
+            return None
+    elif set(payload) != _BLOCK_PAYLOAD or payload["recurrences"] != 1:
+        return None
     source = claim["payload"].get("source_status", "ready")
-    exact = (set(payload) == _BLOCK_PAYLOAD and payload["kind"] == "needs_input" and _positive(payload["recurrences"])
-             and source in ("ready", "review") and payload["source_status"] == source
-             and claim["payload"].get("run_id") == wait.run_id)
+    exact = (payload["kind"] == "needs_input" and source in ("ready", "review") and payload["source_status"] == source
+             and type(claim["payload"].get("run_id")) is int and claim["payload"]["run_id"] == wait.run_id)
     return payload if exact else None
 
 
@@ -130,7 +144,7 @@ def _holder(event: Row) -> Optional[tuple[int, str]]:
     return payload["pid"], payload["claim_lock"]
 
 
-def _ended_turn(wait: SavedWait, events: Sequence[Row]) -> Optional[Row]:
+def _ended_turn(wait: WorkerWait, events: Sequence[Row]) -> Optional[Row]:
     """The one ``worker_result`` Hermes appends when the worker that asked ends its turn: after the block, from the
     interpreter last bound to the wait's run under that run's claim. Hermes changes no Card or run with it."""
     claim = _one(events, "claimed", wait.run_id)
@@ -144,7 +158,7 @@ def _ended_turn(wait: SavedWait, events: Sequence[Row]) -> Optional[Row]:
     return ended[0] if own else None
 
 
-def _moves_wait(wait: SavedWait, event: Row, ended: Optional[Row]) -> bool:
+def _moves_wait(wait: WorkerWait, event: Row, ended: Optional[Row]) -> bool:
     if event["kind"] == "worker_result":
         return event is not ended
     if event["kind"] == "terminal_worker_reaped":
@@ -156,13 +170,13 @@ def _moves_wait(wait: SavedWait, event: Row, ended: Optional[Row]) -> bool:
                 and payload["child"] == wait.card_id)
 
 
-def _moves(wait: SavedWait, events: Sequence[Row]) -> list[Row]:
+def _moves(wait: WorkerWait, events: Sequence[Row]) -> list[Row]:
     """Every event after the block that is not plain evidence, in durable event order."""
     ended = _ended_turn(wait, events)
     return [e for e in events if e["id"] > wait.block_event_id and _moves_wait(wait, e, ended)]
 
 
-def board_refusal(wait: SavedWait, board: Row) -> Optional[str]:
+def board_refusal(wait: WorkerWait, board: Row) -> Optional[str]:
     """Why ``board`` (``task``, ``skills``, the Card's whole ``events`` and ``runs`` by id, ``comment``) does not hold
     exactly ``wait``, or ``None``."""
     task, events, comment = board["task"], board["events"], board["comment"]
@@ -170,44 +184,65 @@ def board_refusal(wait: SavedWait, board: Row) -> Optional[str]:
     if refusal is not None:
         return refusal
     block = _block(wait, events)
-    if block is None or block["recurrences"] != task["block_recurrences"]:
+    if (block is None or block["recurrences"] != task["block_recurrences"]
+            or ("limit" in block) != (task["status"] == "triage")):
         return "block_mismatch"
     if _moves(wait, events):
         return "wait_changed"
-    if comment is None or (comment["id"], comment["task_id"]) != (wait.comment_id, wait.card_id):
+    if isinstance(wait, SavedWait) and (comment is None or (comment["id"], comment["task_id"]) != (wait.comment_id, wait.card_id)):
         return "answer_missing"
     return None
 
 
-def landing_allowed(wait: SavedWait, board: Row, landing: Any) -> bool:
-    """Whether Hermes may move the wait to ``landing``: back to the phase its run was claimed from, or ``todo`` behind
-    an unfinished parent."""
+def landing_allowed(wait: WorkerWait, board: Row, landing: Any) -> bool:
+    """A repeated stop always goes through the parent-gated queue first."""
     block = _block(wait, board["events"])
-    return block is not None and landing in ("todo", block["source_status"])
+    return block is not None and (landing == "todo" or "limit" not in block and landing == block["source_status"])
 
 
-def released_event(wait: SavedWait, board: Row, grant: Grant) -> bool:
-    """Whether ``board``, read afterwards, holds exactly the ``unblocked`` event ``grant`` allowed as the first event
-    that moved the wait. What follows it (a claim, a new block) does not matter."""
+def first_release(wait: WorkerWait, board: Row) -> Grant | None:
+    """Only the first move of this stop can confirm a release, even after an interrupted receipt."""
     block, moves = _block(wait, board["events"]), _moves(wait, board["events"])
-    if block is None or not moves:
-        return False
+    if block is None or not moves or moves[0]["run_id"] is not None:
+        return None
     source, first = block["source_status"], moves[0]
-    payload = None if grant.landing == source == "ready" else {"status": grant.landing, "resume_status": source}
-    return (first["id"], first["kind"], first["run_id"], first["payload"]) == (grant.event_id, "unblocked", None,
-                                                                              payload)
+    if "limit" in block:
+        if first["kind"] == "specified" and first["payload"] is None:
+            return Grant("todo", first["id"])
+    elif first["kind"] == "unblocked":
+        for landing in (source, "todo"):
+            payload = None if landing == source == "ready" else {"status": landing, "resume_status": source}
+            if first["payload"] == payload:
+                return Grant(landing, first["id"])
+    return None
+
+
+def released_event(wait: WorkerWait, board: Row, grant: Grant) -> bool:
+    return first_release(wait, board) == grant
+
+
+def promotion_allowed(wait: SavedWait, board: Row, grant: Grant, landing: Any) -> bool:
+    """Hermes checks readiness in a second transaction. Only our own just-specified Card may move."""
+    block, task = _block(wait, board["events"]), board["task"]
+    if (block is None or "limit" not in block or landing != block["source_status"]
+            or task["status"] != "todo" or not released_event(wait, board, grant)):
+        return False
+    # Recheck the whole wait except for the one transition we just proved.
+    prior = dict(board, task=dict(task, status="triage"),
+                 events=[e for e in board["events"] if e["id"] != grant.event_id])
+    return board_refusal(wait, prior) is None
 
 
 # --- the Decision Trail ----------------------------------------------------------------------------------------------
 
 
-def _earlier_run(wait: SavedWait, row: Row) -> bool:
+def _earlier_run(wait: WorkerWait, row: Row) -> bool:
     """A row of an earlier run of the Card. An unreadable or later run id is never one, so it must match and cannot."""
     run_id = row["evidence"].get("run_id")
     return _positive(run_id) and run_id < wait.run_id
 
 
-def _is_revision(wait: SavedWait, row: Row, previous: Optional[Row], following: Optional[Row]) -> bool:
+def _is_revision(wait: WorkerWait, row: Row, previous: Optional[Row], following: Optional[Row]) -> bool:
     """``row`` is a worker request of the wait's run at its place in one unforked supersession chain."""
     request, _ = iv.validate_request(row["evidence"])
     return (request is not None and request["run_id"] == wait.run_id and row["decision"] == iv.REQUEST_DECISION
@@ -216,7 +251,7 @@ def _is_revision(wait: SavedWait, row: Row, previous: Optional[Row], following: 
             and row["superseded_by"] == ([] if following is None else [following["id"]]))
 
 
-def trail_refusal(wait: SavedWait, trail: Row) -> Optional[str]:
+def trail_refusal(wait: WorkerWait, trail: Row) -> Optional[str]:
     """Why ``trail`` (``boards``: every origin, pause and resume row of the Workstream; ``requests``: every request
     and role-drift row of the Card with its supersession; both in append order) does not prove ``wait``'s board and
     current request revision, or ``None``. A row that names no board never means this one."""

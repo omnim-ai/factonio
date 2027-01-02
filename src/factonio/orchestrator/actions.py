@@ -16,7 +16,7 @@ from ..foundation.store_kanban import WorkstreamOnOtherBoard, gate_state, open_b
 from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, New
 from ..repos import FinishLand, Landing, Publication
-from . import Repair, SpecialistAttempt, WorkerRelease, guarded_resume
+from . import Repair, SpecialistAttempt, WorkerRelease
 from ..runtime.decision_host import keyed_route
 
 
@@ -265,12 +265,14 @@ def receipt(stream: str, decision: str, replayed: bool) -> dict[str, Any]:
     phase = {"plan": "Define", "design": "Design"}.get(kind)
     if kind == "worker_question":
         if state == "pending":
-            said = ("The Card is waiting. Factonio will try again automatically." if guarded_resume.host_supported()
-                    else guarded_resume.WAIT_FOR_HOST)
+            from ..projections.worker_wait import waiting
+            said = waiting(request, events)
         else:
             said = "The Card resumed." if state == "done" else "The Card no longer waits for this answer."
     elif kind == "tell_session":
         said = f"The session{'s were' if len(started) > 1 else ' was'} notified." if state == "done" else "Notification is pending. You can continue in that Workstream's chat."
+        if any(r.data["kind"] == "worker_question" and s and s.data["outcome"] == "done" for r, s in started):
+            said = "The Card resumed. " + said
     elif kind == "land" and end and end.data.get("result", {}).get("forge_message"):
         said = end.data["result"]["error"]
     elif state == "pending":

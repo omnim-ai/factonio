@@ -10,8 +10,8 @@ from ..foundation.vocabulary import StateUnknown
 from ..ledger import Event, read
 from ..ledger.events import recorded
 from ..ledger.questions import questions
-from ..projections import intervention_reads, interventions
-from ..projections.guarded_resume import SavedWait, terms_digest
+from ..projections import intervention_reads, interventions, worker_wait
+from ..projections.guarded_resume import SavedWait, first_release, terms_digest
 from . import guarded_resume as guard
 from .common import facade, require_active_board
 
@@ -26,15 +26,18 @@ def worker_terms(f: dict[str, Any]) -> dict[str, Any]:
 
 
 def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | None = None) -> dict[str, Any] | None:
-    from .. import ledger
-    require_active_board(stream, ledger.read(stream), conn)
+    history = read(stream)
+    require_active_board(stream, history, conn)
     task = conn.execute(f"SELECT status, {WORKSTREAM_SELECT} FROM tasks WHERE id=?", (card,)).fetchone()
-    if not task or task[0] != "blocked" or task[1] != stream:
+    if not task or task[0] not in ("blocked", "triage") or task[1] != stream:
         return None
     event = intervention_reads.current_block(conn, card)
-    if not event or event["kind"] != "blocked" or event["payload"].get("kind") != "needs_input":
+    if not event or event["kind"] != ("blocked" if task[0] == "blocked" else "block_loop_detected"):
         return None
-    rows = intervention_reads.observations(read(stream), {card})
+    count = event["payload"].get("recurrences")
+    if event["payload"].get("kind") != "needs_input" or type(count) is not int or count < 1:
+        return None
+    rows = intervention_reads.observations(history, {card})
     row = interventions.bind(event, rows)
     if not row or row["decision"] != interventions.REQUEST_DECISION:
         return None
@@ -46,12 +49,12 @@ def _read(conn: sqlite3.Connection, stream: str, card: str, mark: list[Any] | No
     brief = interventions.reply_brief(task[0], card, None, {"event": event, "rows": rows}, None, None, (repo["path"],))
     if brief["provenance"] != "structured":
         return None
-    if mark is not None and not continues_from(conn, mark):
-        return None
-    return recorded(dict(card_id=card, run_id=event["run_id"], block=event["id"], request_id=row["id"], key=brief["request_key"],
-                board=board_id(), board_mark=mark if mark is not None else board_mark(conn),
-                slug=repo["slug"], repository=repo["repo"], unit=unit, terms=terms_digest(request),
-                **{k: brief[k] for k in ("headline", "why", "options", "recommendation")}))
+    facts = recorded(dict(card_id=card, run_id=event["run_id"], block=event["id"], request_id=row["id"], key=brief["request_key"],
+                          board=board_id(), board_mark=mark if mark is not None else board_mark(conn),
+                          **({"recurrences": count} if count > 1 else {}),  # a first stop reads as it did before #980
+                          slug=repo["slug"], repository=repo["repo"], unit=unit, terms=terms_digest(request),
+                          **{k: brief[k] for k in ("headline", "why", "options", "recommendation")}))
+    return facts if worker_wait.proven(conn, history, stream, facts) else None
 
 
 def _worker_scope(stream: str, card: str) -> tuple[str | None, str | None]:
@@ -99,26 +102,31 @@ class WorkerRelease:
                      + (f"Note: {note}\n" if note else "") + f"Recorded as decision {decision.id}.")
         self.result: dict[str, Any] = {}
 
-    def _went_on(self) -> bool:
-        """This answer is on the Card and the Card left that stop since: it was released before the record could say so."""
-        try:
-            with open_board_ro() as conn, read_snapshot(conn):
-                if board_id() != self.facts["board"] or not continues_from(conn, self.facts["board_mark"]):
-                    return False
-                return bool(conn.execute(
-                    "SELECT EXISTS(SELECT 1 FROM task_comments WHERE task_id=? AND author='owner' AND body=?) AND "
-                    "EXISTS(SELECT 1 FROM task_events WHERE task_id=? AND kind='unblocked' AND id>?)",
-                    (self.card, self.body, self.card, self.facts["block"])).fetchone()[0])
-        except (sqlite3.Error, OSError) as exc:
-            raise StateUnknown("Cannot check whether the Card went on. Try again.", self.stream) from exc
+    def _after_release(self) -> str:
+        """Recover a committed release, never by looking at a later stop's event."""
+        with open_board_ro() as conn, read_snapshot(conn):
+            if board_id() == self.facts["board"] and continues_from(conn, self.facts["board_mark"]):
+                wait = worker_wait.worker_wait(conn, self.stream, self.facts)
+                board = worker_wait.board_facts(conn, wait)
+                release = first_release(wait, board)
+                if release and board["task"] and board["runs"] and conn.execute(
+                        "SELECT 1 FROM task_comments WHERE task_id=? AND author='owner' AND body=?",
+                        (self.card, self.body)).fetchone():
+                    self.result = {"card_id": self.card, "event": release.event_id}
+                    if (release.landing == "todo" and board["task"]["status"] == "todo"
+                            and board["runs"][-1]["id"] == wait.run_id):
+                        parent = conn.execute("SELECT 1 FROM task_links l JOIN tasks p ON p.id=l.parent_id "
+                                              "WHERE l.child_id=? AND p.status NOT IN ('done','archived') LIMIT 1", (self.card,)).fetchone()
+                        self.result["error"] = ("The Card is waiting for its parent Card to finish." if parent else
+                                                "The Card is queued for Hermes to check readiness.")
+                        return "wait"
+                    return "done"
+        self.result = {"error": "The Card no longer waits for this answer."}
+        return "refused"
 
     def look(self) -> str:
         if worker_facts(self.stream, self.card, self.facts["board_mark"]) != self.facts:
-            if self._went_on():
-                self.result = {"card_id": self.card}
-                return "done"
-            self.result = {"error": "The Card no longer waits for this answer."}
-            return "refused"
+            return self._after_release()
         if not guard.host_supported():
             self.result = {"error": guard.WAIT_FOR_HOST}
             return "wait"
@@ -138,14 +146,15 @@ class WorkerRelease:
                 sql = "SELECT id FROM task_comments WHERE task_id=? AND author='owner' AND body=?"
                 row = conn.execute(sql, (self.card, self.body)).fetchone()
                 comment = row[0] if row else add_comment(conn, self.card, "owner", self.body)
-                wait = SavedWait(*board, self.stream, self.card, f["block"], f["run_id"], f["request_id"], f["terms"], comment)
+                wait = SavedWait(*board, self.stream, self.card, f["block"], f["run_id"], f["request_id"],
+                                 f["terms"], comment, recurrences=f.get("recurrences", 1))
                 if not conn.execute(sql + " AND id=?", (self.card, self.body, comment)).fetchone() or guard.wait_refusal(conn, wait):
                     raise guard.Refused("wait_changed")
         except guard.Refused:
             # Never run the board health check while holding its writer.
             return self.look()
         outcome = guard.resume_saved_wait(wait)
-        if outcome.state == "released":
+        if outcome.state == "released" and outcome.landing != "todo":
             self.result = {"card_id": self.card, "event": outcome.event_id}
             return "done"
         return self.look()

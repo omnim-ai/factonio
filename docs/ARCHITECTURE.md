@@ -499,8 +499,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   storage with checkout-configured code, locks and lazy fetches off. A gitlink in the index or `HEAD` makes it `unavailable`. One `blocker_recheck` Trail row records the verdict (`interventions.recheck_verdict`), and the throttle
   check shares its write transaction. The list brief projects the newest row into `condition.check`.
 - `guarded_resume.py` (pure) decides whether a saved answer still addresses the exact worker wait it was given for.
-  `orchestrator/guarded_resume.py` releases that wait at most once through Hermes's `unblock_task`, on a single-use
-  connection whose TEMP trigger vetoes any update the decision does not prove inside the same transaction. It supports
+  `orchestrator/guarded_resume.py` releases that wait at most once through Hermes's `unblock_task` or, for a proven
+  repeated input stop, `specify_triage_task` with no edits. A TEMP trigger on the single-use connection guards the
+  release and only permits a follow-up promotion of that same Card from the parent-gated queue. It supports
   only the complete Hermes source sets and the board schema it pins.
 - `orchestrator/worker_questions.py` binds the worker's request, board, Card, run and block to `worker_question`.
   The answer and release request commit together in the ledger. Under the spawn lock, the action checks the same wait,
